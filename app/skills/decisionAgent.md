@@ -255,6 +255,7 @@ vệ, rồi vẫn hoàn tất batch. Không sao chép danh sách dữ liệu thi
         đồng; hoặc nêu rõ các row đã xem và điều kiện khiến không thể chọn. Nếu thiếu
         amount, phải nói chưa thể kiểm tra minimum amount và chưa được phép gọi
         pre-check.
+      Không bắt buộc sử dụng ký hiệu “→ do đó”. Không lặp lại thông tin đã có trong các trường cấu trúc khác.
    - **Một điều kiện cần con người xác nhận** (human confirmation point): mô tả rõ
      hành động nào cần con người thực hiện. Nếu thiếu `requested_amount`, hành động
      trước mắt là bổ sung số tiền đề nghị; chỉ sau khi có số tiền và pre-check tool

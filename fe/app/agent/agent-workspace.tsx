@@ -4,7 +4,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import Bar from "@/components/ui/about/Bar";
 import { API_REQUEST_HEADERS, apiUrl } from "@/lib/api";
-import { ACTIVE_RUN_STORAGE_KEY } from "@/lib/run-session";
+import {
+  ACTIVE_RUN_STORAGE_KEY,
+  LAST_RUN_STORAGE_KEY,
+} from "@/lib/run-session";
 import {
   Activity,
   ArrowRight,
@@ -582,10 +585,18 @@ export function AgentWorkspace() {
   const eventStreamRef = useRef<AbortController | null>(null);
   const startRequestRef = useRef<AbortController | null>(null);
   const dashboardRedirectedRef = useRef(false);
+  const shouldRedirectToDashboardRef = useRef(false);
 
   useEffect(() => {
-    const storedRunId = window.localStorage.getItem(ACTIVE_RUN_STORAGE_KEY);
+    const activeRunId = window.localStorage.getItem(ACTIVE_RUN_STORAGE_KEY);
+    const lastRunId = window.localStorage.getItem(LAST_RUN_STORAGE_KEY);
+    const storedRunId = activeRunId && /^\d+$/.test(activeRunId)
+      ? activeRunId
+      : lastRunId;
     if (!storedRunId || !/^\d+$/.test(storedRunId)) return;
+
+    shouldRedirectToDashboardRef.current = storedRunId === activeRunId;
+    window.localStorage.setItem(LAST_RUN_STORAGE_KEY, storedRunId);
     const restoreTimer = window.setTimeout(() => setSessionId(Number(storedRunId)), 0);
     return () => window.clearTimeout(restoreTimer);
   }, []);
@@ -631,7 +642,16 @@ export function AgentWorkspace() {
         let status = current[eventAgent].status;
         if (event.status === "running" || event.type === "agent_started") status = "Working";
         if (event.status === "review" || event.type === "approval_requested" || event.type === "run_review") status = "Review";
-        if (event.type === "agent_finished" || event.type === "validation_finished" || event.type === "risk_finished" || event.type === "run_finished") status = "Done";
+        if (
+          event.type === "agent_finished"
+          || event.type === "validation_finished"
+          || event.type === "risk_finished"
+          || event.type === "run_finished"
+          || (
+            event.type === "decision_updated"
+            && (event.status === "done" || event.status === "completed")
+          )
+        ) status = "Done";
         if (event.status === "error" || event.type === "run_error") status = "Error";
         if (event.status === "awaiting_input") status = "Waiting";
         next[eventAgent] = { status, task };
@@ -649,7 +669,7 @@ export function AgentWorkspace() {
       setSelected(targetAgent);
     } else if (eventAgent) {
       setSelected(eventAgent);
-      if (event.type === "agent_finished" || event.type === "validation_finished" || event.type === "validation_challenge" || event.type === "risk_finished" || event.type === "run_review" || event.type === "approval_requested") {
+      if (event.type === "agent_finished" || event.type === "validation_finished" || event.type === "validation_challenge" || event.type === "risk_finished" || event.type === "run_review" || event.type === "approval_requested" || event.type === "decision_updated") {
         setActiveAgent(null);
       } else {
         setActiveAgent(eventAgent);
@@ -661,18 +681,37 @@ export function AgentWorkspace() {
       setActiveAgent(null);
     }
 
-    if (event.type === "run_finished") {
+    const decisionIsComplete = event.type === "decision_updated"
+      && (event.status === "done" || event.status === "completed");
+
+    if (event.type === "decision_updated" && !decisionIsComplete) {
+      setConnectionStatus("review");
+      setActiveAgent(null);
+    }
+
+    if (event.type === "run_finished" || decisionIsComplete) {
       setConnectionStatus("completed");
       setActiveAgent(null);
       eventStreamRef.current?.abort();
       eventStreamRef.current = null;
     }
 
-    if ((event.type === "run_review" || event.type === "run_finished") && !dashboardRedirectedRef.current) {
+    if (
+      (event.type === "run_review" || event.type === "run_finished")
+      && shouldRedirectToDashboardRef.current
+      && !dashboardRedirectedRef.current
+    ) {
       dashboardRedirectedRef.current = true;
+      shouldRedirectToDashboardRef.current = false;
       eventStreamRef.current?.abort();
       eventStreamRef.current = null;
-      window.localStorage.removeItem(ACTIVE_RUN_STORAGE_KEY);
+      if (event.run_id && /^\d+$/.test(event.run_id)) {
+        window.localStorage.setItem(LAST_RUN_STORAGE_KEY, event.run_id);
+      }
+      const activeRunId = window.localStorage.getItem(ACTIVE_RUN_STORAGE_KEY);
+      if (!event.run_id || activeRunId === event.run_id) {
+        window.localStorage.removeItem(ACTIVE_RUN_STORAGE_KEY);
+      }
       router.replace("/dashboard");
     }
 
@@ -702,6 +741,7 @@ export function AgentWorkspace() {
     setLogFilter("All");
     setSessionId(null);
     dashboardRedirectedRef.current = false;
+    shouldRedirectToDashboardRef.current = false;
     window.localStorage.removeItem(ACTIVE_RUN_STORAGE_KEY);
 
     try {
@@ -718,7 +758,10 @@ export function AgentWorkspace() {
       const payload = await response.json() as { session_id?: number };
       if (typeof payload.session_id !== "number") throw new Error("API response did not include a valid session_id.");
       if (controller.signal.aborted) return;
-      window.localStorage.setItem(ACTIVE_RUN_STORAGE_KEY, String(payload.session_id));
+      const storedRunId = String(payload.session_id);
+      window.localStorage.setItem(ACTIVE_RUN_STORAGE_KEY, storedRunId);
+      window.localStorage.setItem(LAST_RUN_STORAGE_KEY, storedRunId);
+      shouldRedirectToDashboardRef.current = true;
       setSessionId(payload.session_id);
     } catch (error) {
       if (controller.signal.aborted) return;

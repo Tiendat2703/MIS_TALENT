@@ -1,4 +1,18 @@
-from app.tools.ValidatorAgent.evidence import STAGE_POLICY
+import pytest
+
+from app.Agent import validated_pipeline
+from app.Agent.bus import AgentEventBus
+from app.Agent.hooks import AppContext
+from app.schema.validatorAgent import (
+    ChallengeTicket,
+    ChecklistItemResult,
+    ValidationReport,
+)
+from app.tools.ValidatorAgent.evidence import (
+    STAGE_POLICY,
+    _derive_run_log,
+    _stage_events,
+)
 
 
 def test_risk_validator_treats_rr_005_as_active_rule() -> None:
@@ -15,3 +29,169 @@ def test_risk_validator_prompt_does_not_force_rr_005_inactive() -> None:
 
     assert "RR-005 là rule hoạt động" in evaluation_note
     assert "không được ép thành RULE_INACTIVE" in evaluation_note
+
+
+def _validation_report(verdict: str, attempt: int) -> ValidationReport:
+    passed = verdict == "PASS"
+    tickets = []
+    if not passed:
+        tickets.append(
+            ChallengeTicket(
+                ticket_id=f"FIN-{attempt}-01",
+                stage="finance",
+                target_agent="Finance_Agent",
+                category="PROCESS",
+                checklist_item="FIN-02",
+                severity="HIGH",
+                verdict=verdict,
+                finding="Thiếu bước đối chiếu hóa đơn và giao dịch ngân hàng.",
+                evidence="run_log.tools_called không có reconcile_bank.",
+                required_action="Chạy lại reconcile_bank trước khi tạo Finance Pack.",
+            )
+        )
+    return ValidationReport(
+        session_id=77,
+        stage="finance",
+        attempt=attempt,
+        validated_agent="Finance_Agent",
+        verdict=verdict,
+        checklist_results=[
+            ChecklistItemResult(
+                item_id="FIN-02",
+                description="Có đối chiếu invoice và bank transaction",
+                category="PROCESS",
+                passed=passed,
+                evidence=(
+                    "reconcile_bank đã được gọi"
+                    if passed
+                    else "reconcile_bank chưa được gọi"
+                ),
+            )
+        ],
+        challenge_tickets=tickets,
+        summary="PASS" if passed else "Finance cần chạy lại reconciliation.",
+    )
+
+
+@pytest.mark.asyncio
+async def test_stage_rework_sends_tickets_back_then_revalidates(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    bus = AgentEventBus(log_dir=tmp_path)
+    monkeypatch.setattr(validated_pipeline, "event_bus", bus)
+    reports: list[ValidationReport] = []
+    gate_verdicts = ["REWORK_REQUIRED", "PASS"]
+    stage_calls: list[tuple[int, list[str]]] = []
+
+    async def fake_gate(session_id, stage, context, report_list, attempt):
+        report = _validation_report(gate_verdicts.pop(0), attempt)
+        report_list.append(report)
+        return report
+
+    async def run_stage(attempt, feedback):
+        stage_calls.append((attempt, [ticket.ticket_id for ticket in feedback]))
+        return {"attempt": attempt}
+
+    monkeypatch.setattr(validated_pipeline, "_gate", fake_gate)
+    context = AppContext(
+        document_id="BATCH-77",
+        original_input="{}",
+        run_id=77,
+        contract_ids=["CON-004"],
+    )
+
+    output, report = await validated_pipeline._run_stage_with_rework(
+        77,
+        "finance",
+        context,
+        reports,
+        run_stage,
+        max_attempts=3,
+    )
+
+    assert output == {"attempt": 2}
+    assert report.verdict == "PASS"
+    assert [item.verdict for item in reports] == ["REWORK_REQUIRED", "PASS"]
+    assert stage_calls == [(1, []), (2, ["FIN-1-01"])]
+    events = bus.get_snapshot(77)["events"]
+    assert [event["type"] for event in events].count("stage_rework_requested") == 1
+    second_attempt = [
+        event
+        for event in events
+        if event["type"] == "stage_attempt_started"
+        and event["data"]["attempt"] == 2
+    ][0]
+    assert second_attempt["target_agent"] == "Finance_Agent"
+    assert second_attempt["data"]["validation_feedback"][0]["ticket_id"] == "FIN-1-01"
+    assert events[-1]["type"] == "stage_rework_completed"
+
+
+def test_validator_evidence_uses_latest_stage_attempt_only() -> None:
+    snapshot = {
+        "events": [
+            {
+                "run_id": "77",
+                "ts": "2026-07-29T01:00:00+00:00",
+                "type": "stage_attempt_started",
+                "agent": "Pipeline",
+                "target_agent": "Finance_Agent",
+                "data": {"stage": "finance", "attempt": 1},
+            },
+            {
+                "run_id": "77",
+                "ts": "2026-07-29T01:00:01+00:00",
+                "type": "tool_started",
+                "agent": "Finance_Agent",
+                "tool_name": "load_and_validate",
+                "data_sources": [],
+            },
+            {
+                "run_id": "77",
+                "ts": "2026-07-29T01:00:02+00:00",
+                "type": "validation_challenge",
+                "agent": "Validator_Agent",
+                "target_agent": "Finance_Agent",
+            },
+            {
+                "run_id": "77",
+                "ts": "2026-07-29T01:00:03+00:00",
+                "type": "stage_attempt_started",
+                "agent": "Pipeline",
+                "target_agent": "Finance_Agent",
+                "data": {
+                    "stage": "finance",
+                    "attempt": 2,
+                    "validation_feedback": [{"ticket_id": "FIN-1-01"}],
+                },
+            },
+            {
+                "run_id": "77",
+                "ts": "2026-07-29T01:00:04+00:00",
+                "type": "tool_started",
+                "agent": "Finance_Agent",
+                "tool_name": "reconcile_bank",
+                "task": "Reconcile invoices and bank transactions",
+                "data_sources": [
+                    {"label": "07_INVOICES"},
+                    {"label": "08_BANK_TXN"},
+                ],
+            },
+            {
+                "run_id": "77",
+                "ts": "2026-07-29T01:00:05+00:00",
+                "type": "stage_attempt_finished",
+                "agent": "Finance_Agent",
+                "data": {"stage": "finance", "attempt": 2},
+            },
+        ]
+    }
+
+    latest_events = _stage_events(snapshot, "Finance_Agent", "finance")
+    run_log = _derive_run_log(latest_events, "Finance_Agent")
+
+    assert run_log["attempt"] == 2
+    assert run_log["tools_called"] == ["reconcile_bank"]
+    assert run_log["input_sources_used"] == ["07_INVOICES", "08_BANK_TXN"]
+    assert run_log["validation_feedback_received"] == [{"ticket_id": "FIN-1-01"}]
+    assert run_log["status"] == "completed"

@@ -109,8 +109,9 @@ async def start_validated_pipeline_run(
 ) -> dict[str, Any]:
     """Như start_pipeline_run nhưng chạy pipeline CÓ CỔNG QC (validator sau mỗi stage).
 
-    Dừng tại cổng đầu tiên không PASS; validation event phát trên cùng session_id nên
-    dashboard xem được qua SSE /runs/{id}/events như thường.
+    Nếu một cổng không PASS, challenge ticket được log và gửi về agent trước để làm
+    lại trong giới hạn attempt. Chỉ dừng khi hết giới hạn mà vẫn chưa PASS;
+    validation/rework event phát trên cùng session_id để dashboard xem qua SSE.
     """
     from app.Agent.validated_pipeline import run_validated_pipeline
 

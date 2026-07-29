@@ -159,8 +159,8 @@ async def create_validated_run(
     contract: ContractUploadPackage | None = None,
     contract_id: str | None = None,
 ):
-    # Finance → Validate → Risk → Validate → Decision → Validate. Dừng tại cổng đầu
-    # tiên không PASS. Validation event phát trên cùng session_id (xem qua SSE).
+    # Finance ↔ Validate → Risk ↔ Validate → Decision ↔ Validate. Verdict không PASS
+    # được log và gửi về agent trước để làm lại; chỉ dừng khi hết giới hạn attempt.
     if contract is not None and contract_id is not None:
         raise HTTPException(
             status_code=400,

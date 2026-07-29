@@ -16,14 +16,8 @@ from agents import RunContextWrapper, function_tool
 from app.Agent.bus import event_bus
 from app.Agent.hooks import AppContext
 from app.database.context_store import fetch_context_row
+from app.schema.validatorAgent import STAGE_AGENT
 
-
-# Ai sở hữu stage nào (để lọc event_bus và gán target cho challenge ticket).
-STAGE_AGENT = {
-    "finance": "Finance_Agent",
-    "risk": "Risk_Agent",
-    "decision": "Decision_Agent",
-}
 
 # Khóa cột pack trong bảng public.context tương ứng mỗi stage.
 STAGE_PACK_KEY = {
@@ -152,26 +146,77 @@ def _get_snapshot(session_id: int) -> dict[str, Any]:
     return snapshot or {"events": []}
 
 
-def _stage_events(snapshot: dict[str, Any], agent_name: str) -> list[dict[str, Any]]:
-    return [
+def _stage_events(
+    snapshot: dict[str, Any],
+    agent_name: str,
+    stage: str,
+) -> list[dict[str, Any]]:
+    """Return evidence for the latest attempt of one stage only.
+
+    A failed attempt remains in the audit log, but must not contaminate the next
+    validation pass after the challenged agent has rerun.
+    """
+    events = [
         event
         for event in snapshot.get("events", [])
         if event.get("agent") == agent_name or event.get("target_agent") == agent_name
     ]
+    latest_attempt_index = next(
+        (
+            index
+            for index in range(len(events) - 1, -1, -1)
+            if events[index].get("type") == "stage_attempt_started"
+            and (events[index].get("data") or {}).get("stage") == stage
+        ),
+        None,
+    )
+    if latest_attempt_index is not None:
+        return events[latest_attempt_index:]
+    return events
 
 
-def _derive_run_log(events: list[dict[str, Any]]) -> dict[str, Any]:
+def _derive_run_log(
+    events: list[dict[str, Any]],
+    agent_name: str,
+) -> dict[str, Any]:
     """Bóc tools_called / process_steps / handoffs / errors từ event thô."""
     tools_called: list[str] = []
+    tool_calls: list[dict[str, Any]] = []
+    input_sources_used: list[str] = []
     process_steps: list[str] = []
     handoffs: list[dict[str, str]] = []
     errors: list[dict[str, Any]] = []
+    attempt = 1
+    validation_feedback: list[dict[str, Any]] = []
     for event in events:
         etype = event.get("type")
-        if etype == "tool_started":
+        if etype == "stage_attempt_started":
+            data = event.get("data") or {}
+            attempt = int(data.get("attempt") or attempt)
+            feedback = data.get("validation_feedback")
+            if isinstance(feedback, list):
+                validation_feedback = feedback
+        elif etype == "tool_started":
             name = event.get("tool_name")
             if name and name not in tools_called:
                 tools_called.append(name)
+            sources = event.get("data_sources") or []
+            labels = [
+                source.get("label")
+                for source in sources
+                if isinstance(source, dict) and source.get("label")
+            ]
+            for label in labels:
+                if label not in input_sources_used:
+                    input_sources_used.append(label)
+            if name:
+                tool_calls.append(
+                    {
+                        "tool_name": name,
+                        "purpose": event.get("task") or "",
+                        "data_sources": labels,
+                    }
+                )
         elif etype in {"finance_step", "data_supplemented", "data_request_required"}:
             task = event.get("task")
             if task:
@@ -186,11 +231,27 @@ def _derive_run_log(events: list[dict[str, Any]]) -> dict[str, Any]:
         elif etype in {"run_error", "decision_update_rejected"}:
             errors.append(event.get("data") or {"message": event.get("task")})
     return {
+        "run_id": events[0].get("run_id") if events else None,
+        "agent_name": agent_name,
+        "started_at": events[0].get("ts") if events else None,
+        "completed_at": events[-1].get("ts") if events else None,
+        "status": (
+            "completed"
+            if any(
+                event.get("type") in {"stage_attempt_finished", "agent_finished"}
+                for event in events
+            )
+            else "running"
+        ),
+        "input_sources_used": input_sources_used,
         "tools_called": tools_called,
+        "tool_calls": tool_calls,
         "process_steps_observed": process_steps,
         "handoffs": handoffs,
         "errors": errors,
         "event_count": len(events),
+        "attempt": attempt,
+        "validation_feedback_received": validation_feedback,
     }
 
 
@@ -206,7 +267,7 @@ def collect_stage_evidence(session_id: int, stage: str) -> dict[str, Any]:
 
     output_pack = row.get(STAGE_PACK_KEY[stage])
     snapshot = _get_snapshot(session_id)
-    events = _stage_events(snapshot, agent_name)
+    events = _stage_events(snapshot, agent_name, stage)
 
     return {
         "session_id": session_id,
@@ -215,7 +276,7 @@ def collect_stage_evidence(session_id: int, stage: str) -> dict[str, Any]:
         "policy": STAGE_POLICY[stage],
         "output_pack": output_pack,
         "output_pack_present": output_pack is not None,
-        "run_log": _derive_run_log(events),
+        "run_log": _derive_run_log(events, agent_name),
         "raw_events": events,
         "run_status": snapshot.get("status"),
     }

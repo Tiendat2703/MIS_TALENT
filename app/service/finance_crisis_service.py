@@ -1641,6 +1641,7 @@ def recalculate_finance_crisis_batch(
             ),
             allocation=item.allocation,
             payment_terms=item.payment_terms,
+            planner_change_id=item.change.planner_change_id,
         )
         for sequence, item in enumerate(planned, start=1)
     ]

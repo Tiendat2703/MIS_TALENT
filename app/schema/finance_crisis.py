@@ -16,6 +16,9 @@ from app.schema.calculation_graph import ChangeOperation, CrisisField
 from app.schema.handoff_packs import StrictModel
 
 
+MAX_FINANCE_CRISIS_CHANGES = 101
+
+
 class FinanceCrisisChange(StrictModel):
     """One resolved change ready to be applied to Finance baseline inputs."""
 
@@ -32,6 +35,9 @@ class FinanceCrisisChange(StrictModel):
     )
     source_text: str | None = None
     parse_confidence: float | None = Field(default=None, ge=0, le=1)
+    # Preserve the logical Planner change when one user change expands into
+    # multiple graph targets.
+    planner_change_id: str | None = Field(default=None, min_length=1)
 
 
 class FinanceCrisisRequest(StrictModel):
@@ -47,7 +53,10 @@ class FinanceCrisisBatchRequest(StrictModel):
 
     baseline_session_id: int = Field(gt=0)
     graph_id: str = Field(min_length=1)
-    changes: list[FinanceCrisisChange] = Field(min_length=1, max_length=20)
+    changes: list[FinanceCrisisChange] = Field(
+        min_length=1,
+        max_length=MAX_FINANCE_CRISIS_CHANGES,
+    )
     allow_stacked_cost_effects: bool = False
 
     @model_validator(mode="after")
@@ -138,6 +147,7 @@ class FinanceAppliedChangeResult(StrictModel):
     scenario_after: str | int | float
     allocation: CrisisCostAllocation | None = None
     payment_terms: PaymentTermsRecalculation | None = None
+    planner_change_id: str | None = Field(default=None, min_length=1)
 
 
 class FinanceCrisisBatchSnapshot(StrictModel):
@@ -195,7 +205,10 @@ class FinanceCrisisBatchResult(StrictModel):
     # single replay and never invoke Runner.run() or the SDK Finance_Agent.
     finance_sdk_agent_called: Literal[False] = False
     requires_confirmation: bool = False
-    changes: list[FinanceAppliedChangeResult] = Field(min_length=1, max_length=20)
+    changes: list[FinanceAppliedChangeResult] = Field(
+        min_length=1,
+        max_length=MAX_FINANCE_CRISIS_CHANGES,
+    )
     calculators_run: list[str] = Field(min_length=1)
     calculation_trace: list[FinanceCalculationStep] = Field(min_length=1)
     before: FinanceCrisisBatchSnapshot
@@ -220,6 +233,7 @@ __all__ = [
     "FinanceCrisisRequest",
     "FinanceCrisisResult",
     "FinanceCrisisSnapshot",
+    "MAX_FINANCE_CRISIS_CHANGES",
     "MonthlyCostAllocation",
     "PaymentTermsRecalculation",
 ]

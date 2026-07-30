@@ -12,26 +12,59 @@ from app.service import planner_service
 client = TestClient(app)
 
 
-def test_execute_endpoint_accepts_only_execution_context(monkeypatch) -> None:
+def _execution_result(
+    draft_id: str,
+    baseline_session_id: int,
+) -> PlannerScenarioExecutionResult:
+    return PlannerScenarioExecutionResult(
+        draft_id=draft_id,
+        scenario_id="CRISIS-PLN-001",
+        baseline_session_id=baseline_session_id,
+        graph_id=f"CALC-RUN-{baseline_session_id}",
+        calculators_run=["margin_analysis", "liquidity_funding"],
+        status="COMPLETE",
+    )
+
+
+def test_confirm_endpoint_accepts_baseline_and_auto_executes(monkeypatch) -> None:
     captured = {}
 
-    async def execute(draft_id, *, baseline_session_id, reference_date):
+    async def confirm(draft_id, *, baseline_session_id):
         captured.update({
             "draft_id": draft_id,
             "baseline_session_id": baseline_session_id,
-            "reference_date": reference_date,
         })
-        return PlannerScenarioExecutionResult(
-            draft_id=draft_id,
-            scenario_id="CRISIS-PLN-001",
-            baseline_session_id=baseline_session_id,
-            after_session_id=901,
-            status="RUNNING",
-        )
+        return _execution_result(draft_id, baseline_session_id)
+
+    monkeypatch.setattr(planner_service, "confirm_planner_draft", confirm)
+
+    response = client.post(
+        "/planner/drafts/draft-001/confirm",
+        json={"baseline_session_id": 82},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "COMPLETE"
+    assert response.json()["tool_called"] == "create_crisis_scenario"
+    assert response.json()["graph_id"] == "CALC-RUN-82"
+    assert captured["draft_id"] == "draft-001"
+    assert captured["baseline_session_id"] == 82
+
+
+def test_execute_endpoint_is_retry_and_rejects_reference_date(monkeypatch) -> None:
+    calls: list[tuple[str, int]] = []
+
+    async def execute(draft_id, *, baseline_session_id):
+        calls.append((draft_id, baseline_session_id))
+        return _execution_result(draft_id, baseline_session_id)
 
     monkeypatch.setattr(planner_service, "execute_planner_draft", execute)
 
     response = client.post(
+        "/planner/drafts/draft-001/execute",
+        json={"baseline_session_id": 82},
+    )
+    rejected = client.post(
         "/planner/drafts/draft-001/execute",
         json={
             "baseline_session_id": 82,
@@ -39,11 +72,10 @@ def test_execute_endpoint_accepts_only_execution_context(monkeypatch) -> None:
         },
     )
 
-    assert response.status_code == 202
-    assert response.json()["tool_called"] == "create_crisis_scenario"
-    assert captured["draft_id"] == "draft-001"
-    assert captured["baseline_session_id"] == 82
-    assert captured["reference_date"].isoformat() == "2026-07-30"
+    assert response.status_code == 200
+    assert response.json()["status"] == "COMPLETE"
+    assert calls == [("draft-001", 82)]
+    assert rejected.status_code == 422
 
 
 def test_audit_endpoint_returns_field_level_changes(monkeypatch) -> None:

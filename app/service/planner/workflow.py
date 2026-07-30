@@ -21,6 +21,7 @@ from app.schema.plannerAgent import (
     CrisisPlannerOutput,
     PlannerChatResponse,
     PlannerContractCandidate,
+    PlannerContractBaseline,
     RoutedPlannerOutput,
 )
 from app.service.planner.catalog import ContractCatalogSnapshot
@@ -69,12 +70,18 @@ class PlannerWorkflow:
         output: CrisisPlannerOutput,
         *,
         expected_version: int,
+        baseline: PlannerContractBaseline | None = None,
     ) -> CrisisDraft:
+        update_kwargs: dict[str, Any] = {
+            "expected_version": expected_version,
+        }
+        if baseline is not None:
+            update_kwargs["baseline"] = baseline
         try:
             return await asyncio.to_thread(
                 self.store.update_draft,
                 output,
-                expected_version=expected_version,
+                **update_kwargs,
             )
         except self.store.PlannerStoreNotFoundError as exc:
             raise PlannerDraftNotFoundError(output.draft_id) from exc

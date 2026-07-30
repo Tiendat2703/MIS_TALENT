@@ -39,6 +39,7 @@ ChangeScope = Literal[
     "CONTRACT",
     "REMAINING_ORDERS",
     "SPECIFIC_ORDERS",
+    "SPECIFIC_CASHFLOW_MONTHS",
     "UNPAID_INVOICES",
     "SPECIFIC_INVOICES",
     "FUNDING_REQUEST",
@@ -77,7 +78,12 @@ class CrisisChange(StrictModel):
             "cost": (
                 {"SET", "INCREASE_BY", "DECREASE_BY"},
                 {"VND", "PERCENT"},
-                {"CONTRACT", "REMAINING_ORDERS", "SPECIFIC_ORDERS"},
+                {
+                    "CONTRACT",
+                    "REMAINING_ORDERS",
+                    "SPECIFIC_ORDERS",
+                    "SPECIFIC_CASHFLOW_MONTHS",
+                },
             ),
             "payment": (
                 {
@@ -88,8 +94,8 @@ class CrisisChange(StrictModel):
                     "ADVANCE_BY",
                     "REPLACE_SCHEDULE",
                 },
-                {"DAYS", "DATE", "VND", "PERCENT", "SCHEDULE"},
-                {"UNPAID_INVOICES", "SPECIFIC_INVOICES"},
+                {"DAYS", "DATE", "VND", "PERCENT", "SCHEDULE", "TEXT"},
+                {"CONTRACT", "UNPAID_INVOICES", "SPECIFIC_INVOICES"},
             ),
             "funding_need": (
                 {"SET", "INCREASE_BY", "DECREASE_BY"},
@@ -108,6 +114,7 @@ class CrisisChange(StrictModel):
             raise ValueError("value must not be blank")
         specific_scope = self.scope in {
             "SPECIFIC_ORDERS",
+            "SPECIFIC_CASHFLOW_MONTHS",
             "SPECIFIC_INVOICES",
         }
         if specific_scope and not self.target_record_ids:
@@ -251,6 +258,8 @@ class PlannerContractBaseline(StrictModel):
     orders: list[PlannerOrderBaseline] = Field(default_factory=list)
     invoices: list[PlannerInvoiceBaseline] = Field(default_factory=list)
     funding_requests: list[PlannerFundingBaseline] = Field(default_factory=list)
+    execution_baseline_session_id: int | None = Field(default=None, gt=0)
+    execution_baseline_hash: str | None = Field(default=None, min_length=1)
 
 
 class CrisisDraft(StrictModel):
@@ -294,14 +303,14 @@ class PlannerExecuteRequest(StrictModel):
     """Minimal execution input; changes always come from the confirmed draft."""
 
     baseline_session_id: int = Field(gt=0)
-    reference_date: date | None = None
 
 
 class PlannerScenarioExecutionResult(StrictModel):
     draft_id: str = Field(min_length=1, max_length=100)
     scenario_id: str = Field(min_length=1, max_length=100)
     baseline_session_id: int = Field(gt=0)
-    after_session_id: int = Field(gt=0)
+    graph_id: str = Field(min_length=1)
+    calculators_run: list[str] = Field(min_length=1)
     status: PlannerExecutionStatus
     tool_called: Literal["create_crisis_scenario"] = "create_crisis_scenario"
 

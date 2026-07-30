@@ -116,6 +116,7 @@ def update_draft(
     output: CrisisPlannerOutput,
     *,
     expected_version: int,
+    baseline: PlannerContractBaseline | None = None,
 ) -> CrisisDraft:
     rows = query_db(
         f"""
@@ -125,6 +126,7 @@ def update_draft(
             changes = %s,
             missing_fields = %s,
             requires_confirmation = %s,
+            baseline = COALESCE(%s, baseline),
             version = version + 1,
             updated_at = now()
         WHERE draft_id = %s
@@ -137,6 +139,11 @@ def update_draft(
             Json([change.model_dump(mode="json") for change in output.changes]),
             Json(output.missing_fields),
             output.requires_confirmation,
+            (
+                Json(baseline.model_dump(mode="json"))
+                if baseline is not None
+                else None
+            ),
             output.draft_id,
             expected_version,
         ),

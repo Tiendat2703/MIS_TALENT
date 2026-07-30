@@ -154,6 +154,12 @@ def test_save_batch_scenario_preserves_all_changes_and_combined_inputs(
         result_payload={
             "scenario_kind": "BATCH",
             "created_at": "2026-07-30T00:00:00Z",
+            "finance_pack": {
+                "baseline_inputs": {
+                    "orders": [{"order_id": "ORD-007"}],
+                    "cashflow": [{"month": "2026-07"}],
+                },
+            },
             "finance_result": {
                 "changes": [
                     {"change_id": "CHG-001"},
@@ -175,7 +181,7 @@ def test_save_batch_scenario_preserves_all_changes_and_combined_inputs(
         for item in entry["result_payload"]["finance_result"]["changes"]
     ] == ["CHG-001", "CHG-002"]
     assert entry["comparison"]["changed_path"] == (
-        "result_payload.finance_result.scenario_inputs"
+        "result_payload.finance_pack.baseline_inputs"
     )
 
 
@@ -230,6 +236,33 @@ def test_load_crisis_scenario_finds_entry_across_context_rows(
     scenario = crisis_scenario_store.load_crisis_scenario("CRISIS-001")
 
     assert scenario["baseline_session_id"] == 82
+
+
+def test_load_scenario_inputs_accepts_pack_and_rejects_divergence(
+    monkeypatch,
+) -> None:
+    scenario_inputs = {"orders": [{"order_id": "ORD-007"}]}
+    entry = {
+        "result_payload": {
+            "finance_pack": {"baseline_inputs": scenario_inputs},
+            "finance_result": {"scenario_inputs": scenario_inputs},
+        },
+    }
+    monkeypatch.setattr(
+        crisis_scenario_store,
+        "load_crisis_scenario",
+        lambda _scenario_id: entry,
+    )
+
+    assert crisis_scenario_store.load_crisis_scenario_inputs(
+        "CRISIS-001"
+    ) == scenario_inputs
+
+    entry["result_payload"]["finance_result"]["scenario_inputs"] = {
+        "orders": [{"order_id": "ORD-999"}],
+    }
+    with pytest.raises(ValueError, match="do not match"):
+        crisis_scenario_store.load_crisis_scenario_inputs("CRISIS-001")
 
 
 def test_scenario_and_field_audits_share_one_transaction(monkeypatch) -> None:

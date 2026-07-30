@@ -50,6 +50,8 @@ def _raise_service_error(service: Any, exc: Exception) -> None:
         raise HTTPException(status_code=504, detail=str(exc)) from exc
     if isinstance(exc, service.PlannerAgentExecutionError):
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+    if isinstance(exc, LookupError):
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     if isinstance(exc, ValueError):
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     raise exc
@@ -110,11 +112,20 @@ async def add_message(
         raise
 
 
-@router.post("/drafts/{draft_id}/confirm", response_model=CrisisPlannerOutput)
-async def confirm_draft(draft_id: str) -> CrisisPlannerOutput:
+@router.post(
+    "/drafts/{draft_id}/confirm",
+    response_model=PlannerScenarioExecutionResult,
+)
+async def confirm_draft(
+    draft_id: str,
+    payload: PlannerExecuteRequest,
+) -> PlannerScenarioExecutionResult:
     service = _planner_service()
     try:
-        return await service.confirm_planner_draft(draft_id)
+        return await service.confirm_planner_draft(
+            draft_id,
+            baseline_session_id=payload.baseline_session_id,
+        )
     except Exception as exc:
         _raise_service_error(service, exc)
         raise
@@ -123,7 +134,6 @@ async def confirm_draft(draft_id: str) -> CrisisPlannerOutput:
 @router.post(
     "/drafts/{draft_id}/execute",
     response_model=PlannerScenarioExecutionResult,
-    status_code=status.HTTP_202_ACCEPTED,
 )
 async def execute_draft(
     draft_id: str,
@@ -134,7 +144,6 @@ async def execute_draft(
         return await service.execute_planner_draft(
             draft_id,
             baseline_session_id=payload.baseline_session_id,
-            reference_date=payload.reference_date,
         )
     except Exception as exc:
         _raise_service_error(service, exc)

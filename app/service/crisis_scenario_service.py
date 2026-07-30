@@ -43,6 +43,9 @@ from app.service.finance_crisis_service import (
     recalculate_finance_crisis,
     recalculate_finance_crisis_batch,
 )
+from app.service.finance_scenario_pack_service import (
+    build_scenario_finance_pack,
+)
 from app.tools.writeLogs import verify_finance_baseline_snapshot
 
 
@@ -483,6 +486,14 @@ def create_crisis_batch_scenario(
     )
 
     baseline_inputs, baseline_metadata = _finance_baseline(record)
+    if (
+        request.baseline_hash is not None
+        and request.baseline_hash
+        != baseline_metadata["source_snapshot_hash"]
+    ):
+        raise ValueError(
+            "baseline_hash does not match the selected Finance baseline"
+        )
     _append_trace(
         execution_steps,
         stage="VERIFY_BASELINE",
@@ -635,6 +646,27 @@ def create_crisis_batch_scenario(
     )
 
     scenario_id = request.scenario_id or f"CRISIS-{uuid4().hex.upper()}"
+    finance_pack = build_scenario_finance_pack(
+        record.finance_pack,
+        finance_result,
+        scenario_id,
+    )
+    _append_trace(
+        execution_steps,
+        stage="BUILD_FINANCE_PACK",
+        component=(
+            "app.service.finance_scenario_pack_service."
+            "build_scenario_finance_pack"
+        ),
+        details={
+            "scenario_id": scenario_id,
+            "baseline_hash": baseline_metadata["source_snapshot_hash"],
+            "scenario_hash": finance_pack.baseline_metadata[
+                "source_snapshot_hash"
+            ],
+            "contract_ids": finance_pack.contract_ids,
+        },
+    )
     _append_trace(
         execution_steps,
         stage="PERSIST_SCENARIO",
@@ -664,6 +696,12 @@ def create_crisis_batch_scenario(
         changes=request.changes,
         graph_impact=graph_impact,
         finance_result=finance_result,
+        calculators_run=finance_result.calculators_run,
+        calculation_trace=[
+            item.model_dump(mode="json")
+            for item in finance_result.calculation_trace
+        ],
+        finance_pack=finance_pack,
         execution=CrisisExecution(steps=execution_steps),
     )
     if persist:

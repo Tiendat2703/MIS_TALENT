@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import defaultdict
 from datetime import UTC, datetime
 from itertools import combinations
+from types import SimpleNamespace
 
-import pytest
+from agents import Runner
 from fastapi.testclient import TestClient
 from openai import AsyncOpenAI
 from pydantic import ValidationError
+import pytest
 
 from app.Agent import config as agent_config
 from app.Agent import plannerAgent as planner_agent
@@ -25,9 +28,14 @@ from app.schema.plannerAgent import (
     PlannerContractPayload,
     PlannerInvoiceBaseline,
     PlannerOrderBaseline,
+    PlannerScenarioExecutionResult,
     RoutedPlannerOutput,
 )
-from app.service import finance_completeness_service, planner_service
+from app.service import (
+    finance_completeness_service,
+    planner_execution_service,
+    planner_service,
+)
 from app.service.planner.catalog import build_contract_catalog_snapshot
 from app.service.planner.draft_rules import (
     normalize_candidate,
@@ -88,6 +96,7 @@ def fake_planner_persistence(monkeypatch):
         output: CrisisPlannerOutput,
         *,
         expected_version: int,
+        baseline: PlannerContractBaseline | None = None,
     ) -> CrisisDraft:
         current = load_draft(output.draft_id)
         if current.version != expected_version:
@@ -95,6 +104,11 @@ def fake_planner_persistence(monkeypatch):
         updated = current.model_copy(
             update={
                 "output": output.model_copy(deep=True),
+                "baseline": (
+                    baseline.model_copy(deep=True)
+                    if baseline is not None
+                    else current.baseline
+                ),
                 "version": current.version + 1,
                 "updated_at": datetime.now(UTC),
             },
@@ -224,6 +238,20 @@ def _change(category: str, change_id: str = "change-1", **overrides) -> CrisisCh
         **overrides,
     }
     return CrisisChange.model_validate(payload)
+
+
+def _scenario_result(
+    draft_id: str,
+    baseline_session_id: int = 82,
+) -> PlannerScenarioExecutionResult:
+    return PlannerScenarioExecutionResult(
+        draft_id=draft_id,
+        scenario_id="CRISIS-PLN-TEST",
+        baseline_session_id=baseline_session_id,
+        graph_id=f"CALC-RUN-{baseline_session_id}",
+        calculators_run=["margin_analysis", "liquidity_funding"],
+        status="COMPLETE",
+    )
 
 
 def _ready_output(
@@ -396,6 +424,68 @@ def test_planner_priority_and_token_settings_are_isolated(monkeypatch) -> None:
 
     assert agent.model_settings.max_tokens == 500
     assert agent.model_settings.extra_args["service_tier"] == "priority"
+
+
+@pytest.mark.asyncio
+async def test_execution_agent_returns_authoritative_tool_result(
+    monkeypatch,
+) -> None:
+    expected = _scenario_result("draft-001", 82)
+    hallucinated = expected.model_copy(
+        update={
+            "scenario_id": "CRISIS-PLN-HALLUCINATED",
+            "graph_id": "WRONG-GRAPH",
+        }
+    )
+
+    async def fake_run(_agent, *, input, context, max_turns):
+        assert input
+        assert max_turns == 3
+        context.tool_calls = 1
+        context.tool_result = expected
+        return SimpleNamespace(final_output=hallucinated)
+
+    monkeypatch.setattr(Runner, "run", fake_run)
+    monkeypatch.setattr(
+        planner_agent,
+        "get_planner_execution_agent",
+        lambda: object(),
+    )
+
+    result = await planner_agent.run_planner_execution(
+        draft_id="draft-001",
+        baseline_session_id=82,
+    )
+
+    assert result == expected
+
+
+@pytest.mark.asyncio
+async def test_execution_agent_keeps_committed_tool_result_if_runner_fails(
+    monkeypatch,
+) -> None:
+    expected = _scenario_result("draft-001", 82)
+
+    async def fake_run(_agent, *, input, context, max_turns):
+        assert input
+        assert max_turns == 3
+        context.tool_calls = 1
+        context.tool_result = expected
+        raise RuntimeError("model failed after the tool completed")
+
+    monkeypatch.setattr(Runner, "run", fake_run)
+    monkeypatch.setattr(
+        planner_agent,
+        "get_planner_execution_agent",
+        lambda: object(),
+    )
+
+    result = await planner_agent.run_planner_execution(
+        draft_id="draft-001",
+        baseline_session_id=82,
+    )
+
+    assert result == expected
 
 
 @pytest.mark.asyncio
@@ -747,11 +837,141 @@ async def test_multiturn_add_and_correction_preserve_change_identity(
     assert all(call[2].session_id == first.draft_id for call in calls)
     assert all(call[2].session_settings.limit == 12 for call in calls)
 
-    confirmed = await planner_service.confirm_planner_draft(first.draft_id)
-    assert confirmed.status == "CONFIRMED"
-    assert "Chưa chạy pipeline" in confirmed.assistant_message
+    async def validate(*_args, **_kwargs):
+        return "test-baseline-hash"
+
+    async def find_existing(**_kwargs):
+        return None
+
+    async def execute(*, draft_id, baseline_session_id):
+        return _scenario_result(draft_id, baseline_session_id)
+
+    monkeypatch.setattr(
+        planner_execution_service,
+        "validate_planner_draft_execution",
+        validate,
+    )
+    monkeypatch.setattr(
+        planner_execution_service,
+        "find_existing_planner_execution",
+        find_existing,
+    )
+    monkeypatch.setattr(planner_service, "run_planner_execution", execute)
+
+    confirmed = await planner_service.confirm_planner_draft(
+        first.draft_id,
+        baseline_session_id=82,
+    )
+    assert confirmed.status == "COMPLETE"
+    confirmed_draft = await planner_service.get_planner_draft(first.draft_id)
+    assert confirmed_draft.status == "CONFIRMED"
+    assert "Chưa chạy full pipeline" in confirmed_draft.assistant_message
     with pytest.raises(planner_service.PlannerDraftConflictError):
         await planner_service.process_planner_message(first.draft_id, "Thêm nữa")
+
+
+@pytest.mark.asyncio
+async def test_confirm_auto_calls_execution_once_and_retry_reuses_scenario(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(planner_service, "load_planner_baseline", _baseline)
+    draft = await planner_service.create_planner_draft(
+        "Hợp đồng CON-025 có chi phí tăng 15%.",
+    )
+    executions: list[PlannerScenarioExecutionResult] = []
+
+    async def validate(*_args, **_kwargs):
+        return "test-baseline-hash"
+
+    async def find_existing(*, draft_id, baseline_session_id):
+        return executions[0] if executions else None
+
+    async def execute(*, draft_id, baseline_session_id):
+        result = _scenario_result(draft_id, baseline_session_id)
+        executions.append(result)
+        return result
+
+    monkeypatch.setattr(
+        planner_execution_service,
+        "validate_planner_draft_execution",
+        validate,
+    )
+    monkeypatch.setattr(
+        planner_execution_service,
+        "find_existing_planner_execution",
+        find_existing,
+    )
+    monkeypatch.setattr(planner_service, "run_planner_execution", execute)
+
+    first = await planner_service.confirm_planner_draft(
+        draft.draft_id,
+        baseline_session_id=82,
+    )
+    persisted = planner_store.load_draft(draft.draft_id)
+    retried = await planner_service.confirm_planner_draft(
+        draft.draft_id,
+        baseline_session_id=82,
+    )
+
+    assert retried == first
+    assert len(executions) == 1
+    assert persisted.baseline.execution_baseline_session_id == 82
+    assert persisted.baseline.execution_baseline_hash == "test-baseline-hash"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_execute_calls_agent_only_once(monkeypatch) -> None:
+    monkeypatch.setattr(planner_service, "load_planner_baseline", _baseline)
+    created = await planner_service.create_planner_draft(
+        "Hợp đồng CON-025 có chi phí tăng 15%.",
+    )
+    stored = planner_store.load_draft(created.draft_id)
+    planner_store.update_draft(
+        stored.output.model_copy(
+            update={
+                "status": "CONFIRMED",
+                "requires_confirmation": False,
+            }
+        ),
+        expected_version=stored.version,
+        baseline=stored.baseline.model_copy(
+            update={
+                "execution_baseline_session_id": 82,
+                "execution_baseline_hash": "test-baseline-hash",
+            }
+        ),
+    )
+    executions: list[PlannerScenarioExecutionResult] = []
+
+    async def find_existing(*, draft_id, baseline_session_id):
+        return executions[0] if executions else None
+
+    async def execute(*, draft_id, baseline_session_id):
+        await asyncio.sleep(0.01)
+        result = _scenario_result(draft_id, baseline_session_id)
+        executions.append(result)
+        return result
+
+    monkeypatch.setattr(
+        planner_execution_service,
+        "find_existing_planner_execution",
+        find_existing,
+    )
+    monkeypatch.setattr(planner_service, "run_planner_execution", execute)
+
+    first, second = await asyncio.gather(
+        planner_service.execute_planner_draft(
+            created.draft_id,
+            baseline_session_id=82,
+        ),
+        planner_service.execute_planner_draft(
+            created.draft_id,
+            baseline_session_id=82,
+        ),
+    )
+
+    assert first == second
+    assert len(executions) == 1
 
 
 @pytest.mark.asyncio
@@ -1050,13 +1270,34 @@ def test_planner_api_lifecycle(monkeypatch) -> None:
     monkeypatch.setattr(planner_service, "load_planner_baseline", _baseline)
 
     async def fake_run(message, *, current_draft, session):
-        return _ready_output(current_draft, [_change("deadline")])
+        return _ready_output(current_draft, [_change("cost")])
 
     monkeypatch.setattr(planner_service, "run_planner_agent", fake_run)
 
+    async def validate(*_args, **_kwargs):
+        return "test-baseline-hash"
+
+    async def find_existing(**_kwargs):
+        return None
+
+    async def execute(*, draft_id, baseline_session_id):
+        return _scenario_result(draft_id, baseline_session_id)
+
+    monkeypatch.setattr(
+        planner_execution_service,
+        "validate_planner_draft_execution",
+        validate,
+    )
+    monkeypatch.setattr(
+        planner_execution_service,
+        "find_existing_planner_execution",
+        find_existing,
+    )
+    monkeypatch.setattr(planner_service, "run_planner_execution", execute)
+
     created = client.post(
         "/planner/drafts",
-        json={"message": "Hợp đồng CON-025 có tiến độ trễ 10 ngày."},
+        json={"message": "Hợp đồng CON-025 có chi phí tăng 15%."},
     )
     assert created.status_code == 201
     assert created.json()["status"] == "READY_FOR_CONFIRMATION"
@@ -1065,15 +1306,20 @@ def test_planner_api_lifecycle(monkeypatch) -> None:
 
     message = client.post(
         f"/planner/drafts/{draft_id}/messages",
-        json={"message": "Tiến độ trễ 10 ngày."},
+        json={"message": "Chi phí tăng 15%."},
     )
     assert message.status_code == 200
     assert message.json()["status"] == "READY_FOR_CONFIRMATION"
 
-    confirmed = client.post(f"/planner/drafts/{draft_id}/confirm")
+    confirmed = client.post(
+        f"/planner/drafts/{draft_id}/confirm",
+        json={"baseline_session_id": 82},
+    )
     assert confirmed.status_code == 200
-    assert confirmed.json()["status"] == "CONFIRMED"
-    assert client.get(f"/planner/drafts/{draft_id}").status_code == 200
+    assert confirmed.json()["status"] == "COMPLETE"
+    loaded = client.get(f"/planner/drafts/{draft_id}")
+    assert loaded.status_code == 200
+    assert loaded.json()["status"] == "CONFIRMED"
 
     reset = client.post(f"/planner/drafts/{draft_id}/reset")
     assert reset.status_code == 200

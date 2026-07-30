@@ -11,8 +11,9 @@ from app.schema.finance_crisis import (
     FinanceCrisisBatchResult,
     FinanceCrisisChange,
     FinanceCrisisResult,
+    MAX_FINANCE_CRISIS_CHANGES,
 )
-from app.schema.handoff_packs import StrictModel
+from app.schema.handoff_packs import FinanceBatchPack, StrictModel
 
 
 class CrisisImpactRequest(StrictModel):
@@ -36,9 +37,15 @@ class CrisisBatchScenarioCreateRequest(StrictModel):
     scenario_id: str | None = Field(default=None, min_length=1)
     baseline_session_id: int = Field(gt=0)
     graph_id: str = Field(min_length=1)
-    changes: list[FinanceCrisisChange] = Field(min_length=1, max_length=20)
+    changes: list[FinanceCrisisChange] = Field(
+        min_length=1,
+        max_length=MAX_FINANCE_CRISIS_CHANGES,
+    )
     allow_stacked_cost_effects: bool = False
     max_depth: int = Field(default=6, ge=1, le=12)
+    draft_id: str | None = Field(default=None, min_length=1)
+    draft_version: int | None = Field(default=None, ge=0)
+    baseline_hash: str | None = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
     def validate_unique_changes(self) -> "CrisisBatchScenarioCreateRequest":
@@ -91,9 +98,15 @@ class CrisisBatchScenarioEnvelope(StrictModel):
     graph_id: str = Field(min_length=1)
     created_at: datetime
     baseline_metadata: dict[str, Any]
-    changes: list[FinanceCrisisChange] = Field(min_length=1, max_length=20)
+    changes: list[FinanceCrisisChange] = Field(
+        min_length=1,
+        max_length=MAX_FINANCE_CRISIS_CHANGES,
+    )
     graph_impact: dict[str, Any]
     finance_result: FinanceCrisisBatchResult
+    calculators_run: list[str] = Field(min_length=1)
+    calculation_trace: list[dict[str, Any]] = Field(min_length=1)
+    finance_pack: FinanceBatchPack
     execution: CrisisExecution
 
 

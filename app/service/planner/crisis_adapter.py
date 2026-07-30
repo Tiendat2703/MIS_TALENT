@@ -1,0 +1,331 @@
+"""Map one confirmed Planner draft to graph-addressable Finance changes."""
+
+from __future__ import annotations
+
+import math
+import re
+from typing import Any
+
+from app.schema.calculation_graph import ChangeOperation, CrisisField
+from app.schema.crisis_scenario import CrisisBatchScenarioCreateRequest
+from app.schema.finance_crisis import (
+    FinanceCrisisChange,
+    MAX_FINANCE_CRISIS_CHANGES,
+)
+from app.schema.handoff_packs import FinanceBatchPack
+from app.schema.plannerAgent import CrisisChange, CrisisDraft
+from app.service.finance_crisis_service import apply_change_value
+
+
+_CLOSED_ORDER_STATUSES = {
+    "cancelled",
+    "canceled",
+    "completed",
+    "delivered",
+    "closed",
+}
+
+
+def _number(value: str | float, *, change_id: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{change_id} value must be numeric")
+    try:
+        result = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{change_id} value must be numeric") from exc
+    if not math.isfinite(result):
+        raise ValueError(f"{change_id} value must be finite")
+    return result
+
+
+def _cost_operation(change: CrisisChange) -> ChangeOperation:
+    if change.operation == "SET":
+        return ChangeOperation.SET
+    if change.operation == "INCREASE_BY":
+        return (
+            ChangeOperation.INCREASE_PERCENT
+            if change.unit == "PERCENT"
+            else ChangeOperation.ADD
+        )
+    if change.operation == "DECREASE_BY":
+        return (
+            ChangeOperation.DECREASE_PERCENT
+            if change.unit == "PERCENT"
+            else ChangeOperation.SUBTRACT
+        )
+    raise ValueError(
+        f"{change.change_id} uses unsupported cost operation "
+        f"{change.operation!r}"
+    )
+
+
+def _baseline_rows(
+    finance_pack: FinanceBatchPack,
+    section: str,
+) -> list[dict[str, Any]]:
+    value = finance_pack.baseline_inputs.get(section)
+    if not isinstance(value, list) or not all(
+        isinstance(row, dict) for row in value
+    ):
+        raise ValueError(
+            f"selected Finance baseline is missing {section}"
+        )
+    return value
+
+
+def _selected_cost_orders(
+    change: CrisisChange,
+    *,
+    contract_id: str,
+    finance_pack: FinanceBatchPack,
+) -> list[dict[str, Any]]:
+    contract_orders = [
+        row
+        for row in _baseline_rows(finance_pack, "orders")
+        if str(row.get("contract_id") or "") == contract_id
+    ]
+    by_id = {
+        str(row["order_id"]): row
+        for row in contract_orders
+        if row.get("order_id")
+    }
+    if change.scope == "SPECIFIC_ORDERS":
+        missing = sorted(set(change.target_record_ids) - set(by_id))
+        if missing:
+            raise ValueError(
+                "cost target does not belong to the selected contract/baseline: "
+                + ", ".join(missing)
+            )
+        selected = [by_id[record_id] for record_id in change.target_record_ids]
+    elif change.scope in {"CONTRACT", "REMAINING_ORDERS"}:
+        selected = [
+            row
+            for row in contract_orders
+            if str(row.get("status") or "").strip().casefold()
+            not in _CLOSED_ORDER_STATUSES
+        ]
+    else:
+        raise ValueError(
+            f"{change.change_id} uses unsupported cost scope {change.scope!r}"
+        )
+    if not selected:
+        raise ValueError(
+            f"{change.change_id} has no matching order in the selected baseline"
+        )
+    return sorted(selected, key=lambda row: str(row["order_id"]))
+
+
+def _cost_changes(
+    change: CrisisChange,
+    *,
+    contract_id: str,
+    finance_pack: FinanceBatchPack,
+) -> list[FinanceCrisisChange]:
+    operation = _cost_operation(change)
+    value = _number(change.value, change_id=change.change_id)
+    if change.scope == "SPECIFIC_CASHFLOW_MONTHS":
+        invalid_months = [
+            month
+            for month in change.target_record_ids
+            if re.fullmatch(r"\d{4}-(?:0[1-9]|1[0-2])", month) is None
+        ]
+        if invalid_months:
+            raise ValueError(
+                "cashflow target months must use YYYY-MM: "
+                + ", ".join(invalid_months)
+            )
+        cashflow = {
+            str(row["month"]): row
+            for row in _baseline_rows(finance_pack, "cashflow")
+            if row.get("month")
+        }
+        missing = sorted(set(change.target_record_ids) - set(cashflow))
+        if missing:
+            raise ValueError(
+                "cashflow target does not belong to the selected baseline: "
+                + ", ".join(missing)
+            )
+        changes: list[FinanceCrisisChange] = []
+        for month in sorted(change.target_record_ids):
+            before = cashflow[month].get("direct_cost")
+            after = apply_change_value(
+                before,
+                operation,
+                value,
+                change.unit,
+            )
+            if after == before:
+                raise ValueError(
+                    f"{change.change_id} does not change cashflow {month}"
+                )
+            target_key = f"cashflow:{month}:direct_cost"
+            changes.append(
+                FinanceCrisisChange(
+                    change_id=f"{change.change_id}::{target_key}",
+                    planner_change_id=change.change_id,
+                    target_key=target_key,
+                    operation=operation,
+                    value=value,
+                    unit=change.unit,
+                    crisis_field=CrisisField.COST,
+                    source_text=change.source_text,
+                    parse_confidence=change.confidence,
+                )
+            )
+        return changes
+
+    changes: list[FinanceCrisisChange] = []
+    for order in _selected_cost_orders(
+        change,
+        contract_id=contract_id,
+        finance_pack=finance_pack,
+    ):
+        order_id = str(order["order_id"])
+        before = order.get("estimated_cost")
+        after = apply_change_value(
+            before,
+            operation,
+            value,
+            change.unit,
+        )
+        if after == before:
+            raise ValueError(
+                f"{change.change_id} does not change order {order_id}"
+            )
+        target_key = f"order:{order_id}:estimated_cost"
+        changes.append(
+            FinanceCrisisChange(
+                change_id=f"{change.change_id}::{target_key}",
+                planner_change_id=change.change_id,
+                target_key=target_key,
+                operation=operation,
+                value=value,
+                unit=change.unit,
+                crisis_field=CrisisField.COST,
+                source_text=change.source_text,
+                parse_confidence=change.confidence,
+            )
+        )
+    return changes
+
+
+def _payment_change(
+    change: CrisisChange,
+    *,
+    contract_id: str,
+    finance_pack: FinanceBatchPack,
+) -> FinanceCrisisChange:
+    if (
+        change.operation != "REPLACE_SCHEDULE"
+        or change.unit not in {"SCHEDULE", "TEXT"}
+        or change.scope != "CONTRACT"
+    ):
+        raise ValueError(
+            "MVP payment_change only supports replacing "
+            "contract payment_terms"
+        )
+    contracts = _baseline_rows(finance_pack, "contracts")
+    matches = [
+        row
+        for row in contracts
+        if str(row.get("contract_id") or "") == contract_id
+    ]
+    if len(matches) != 1:
+        raise ValueError(
+            "payment target does not belong to the selected contract/baseline"
+        )
+    before = matches[0].get("payment_terms")
+    if not isinstance(change.value, str):
+        raise ValueError("payment_terms replacement must be text")
+    after = change.value.strip()
+    if not isinstance(before, str) or not before.strip():
+        raise ValueError(
+            f"contract {contract_id} has no payment_terms baseline"
+        )
+    if not after:
+        raise ValueError("payment_terms replacement must not be empty")
+    if after == before:
+        raise ValueError(
+            f"{change.change_id} does not change contract payment_terms"
+        )
+    target_key = f"contract:{contract_id}:payment_terms"
+    return FinanceCrisisChange(
+        change_id=f"{change.change_id}::{target_key}",
+        planner_change_id=change.change_id,
+        target_key=target_key,
+        operation=ChangeOperation.REPLACE,
+        value=after,
+        unit="TEXT",
+        crisis_field=CrisisField.PAYMENT,
+        source_text=change.source_text,
+        parse_confidence=change.confidence,
+    )
+
+
+def build_planner_crisis_request(
+    draft: CrisisDraft,
+    *,
+    baseline_session_id: int,
+    baseline_hash: str,
+    graph_id: str,
+    scenario_id: str,
+    finance_pack: FinanceBatchPack,
+) -> CrisisBatchScenarioCreateRequest:
+    """Resolve Planner categories into one atomic Finance Crisis batch."""
+
+    contract_id = draft.output.contract_id
+    if contract_id not in finance_pack.contract_ids:
+        raise ValueError(
+            "baseline_session_id does not contain the draft contract"
+        )
+
+    resolved: list[FinanceCrisisChange] = []
+    for change in draft.output.changes:
+        if change.category == "cost":
+            resolved.extend(
+                _cost_changes(
+                    change,
+                    contract_id=contract_id,
+                    finance_pack=finance_pack,
+                )
+            )
+        elif change.category == "payment":
+            resolved.append(
+                _payment_change(
+                    change,
+                    contract_id=contract_id,
+                    finance_pack=finance_pack,
+                )
+            )
+        elif change.category == "deadline":
+            raise ValueError("deadline_change is not supported in this MVP")
+        else:
+            raise ValueError(
+                "finance_condition_change is not supported in this MVP"
+            )
+
+    if not resolved:
+        raise ValueError("confirmed Planner draft has no supported changes")
+    if len(resolved) > MAX_FINANCE_CRISIS_CHANGES:
+        raise ValueError(
+            "Planner change expands to more than 101 atomic Finance targets"
+        )
+    return CrisisBatchScenarioCreateRequest(
+        scenario_id=scenario_id,
+        baseline_session_id=baseline_session_id,
+        graph_id=graph_id,
+        changes=resolved,
+        allow_stacked_cost_effects=(
+            sum(
+                item.crisis_field == CrisisField.COST
+                for item in resolved
+            )
+            > 1
+        ),
+        draft_id=draft.output.draft_id,
+        draft_version=draft.version,
+        baseline_hash=baseline_hash,
+    )
+
+
+__all__ = ["build_planner_crisis_request"]

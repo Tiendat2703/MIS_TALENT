@@ -30,10 +30,14 @@ Trả tối đa hai change, mỗi category chỉ xuất hiện một lần:
 - `deadline`: `SET|DELAY_BY|ADVANCE_BY`; `DATE|DAYS`;
   `CONTRACT|REMAINING_ORDERS|SPECIFIC_ORDERS`.
 - `cost`: `SET|INCREASE_BY|DECREASE_BY`; `VND|PERCENT`;
-  `CONTRACT|REMAINING_ORDERS|SPECIFIC_ORDERS`.
+  `CONTRACT|REMAINING_ORDERS|SPECIFIC_ORDERS|SPECIFIC_CASHFLOW_MONTHS`.
+  Với chi phí trực tiếp của tháng cụ thể, dùng `SPECIFIC_CASHFLOW_MONTHS` và
+  đưa tháng dạng `YYYY-MM` vào `target_record_ids`.
 - `payment`: `SET|INCREASE_BY|DECREASE_BY|DELAY_BY|ADVANCE_BY|REPLACE_SCHEDULE`;
-  `DATE|DAYS|VND|PERCENT|SCHEDULE`;
-  `UNPAID_INVOICES|SPECIFIC_INVOICES`.
+  `DATE|DAYS|VND|PERCENT|SCHEDULE|TEXT`;
+  `CONTRACT|UNPAID_INVOICES|SPECIFIC_INVOICES`.
+  Khi người dùng thay điều khoản thanh toán của hợp đồng, dùng
+  `REPLACE_SCHEDULE`, `SCHEDULE` (hoặc `TEXT`) và `CONTRACT`.
 - `funding_need`: `SET|INCREASE_BY|DECREASE_BY`;
   `VND|PERCENT|MONTHS|TEXT`; `FUNDING_REQUEST`.
 
@@ -45,7 +49,8 @@ change thứ ba, giữ hai change hiện tại, thêm `change_to_replace` vào
 value, unit hoặc scope, ghi vào `missing_fields` và chỉ hỏi một câu. Không sinh
 tên bảng/cột, SQL, snapshot patch, preview hoặc chain-of-thought.
 
-Với `SPECIFIC_ORDERS` hoặc `SPECIFIC_INVOICES`, bắt buộc trích xuất các ID được
+Với `SPECIFIC_ORDERS`, `SPECIFIC_CASHFLOW_MONTHS` hoặc `SPECIFIC_INVOICES`,
+bắt buộc trích xuất các ID/tháng được
 người dùng nêu vào `target_record_ids`. Các scope khác phải trả list rỗng. Nếu
 người dùng nói “cụ thể” nhưng chưa cung cấp ID, chưa tạo change hoàn chỉnh; thêm
 `target_record_ids` vào `missing_fields` và hỏi đúng một câu.

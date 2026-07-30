@@ -131,9 +131,8 @@ def save_crisis_scenario(
 ) -> dict[str, Any]:
     """Append one immutable comparison to the baseline context row.
 
-    ``finance_pack.baseline_inputs`` remains the original value. The changed
-    inputs are available at
-    ``result_payload.finance_result.scenario_inputs`` inside FinanceChange.
+    The context's baseline ``finance_pack`` remains unchanged. Scenario inputs
+    live only inside the Finance pack stored in ``FinanceChange``.
     """
 
     normalized_scenario_id = _required_text(scenario_id, "scenario_id")
@@ -141,11 +140,20 @@ def save_crisis_scenario(
     normalized_status = _required_text(status, "status").upper()
     normalized_session_id = _positive_session_id(baseline_session_id)
     safe_result = _json_safe(result_payload)
-    changed_path = (
-        "result_payload.scenario_inputs"
-        if isinstance(safe_result, dict) and "scenario_inputs" in safe_result
-        else "result_payload.finance_result.scenario_inputs"
+    finance_pack = (
+        safe_result.get("finance_pack")
+        if isinstance(safe_result, dict)
+        else None
     )
+    if isinstance(finance_pack, dict) and isinstance(
+        finance_pack.get("baseline_inputs"),
+        dict,
+    ):
+        changed_path = "result_payload.finance_pack.baseline_inputs"
+    elif isinstance(safe_result, dict) and "scenario_inputs" in safe_result:
+        changed_path = "result_payload.scenario_inputs"
+    else:
+        changed_path = "result_payload.finance_result.scenario_inputs"
     entry = {
         "scenario_id": normalized_scenario_id,
         "baseline_session_id": normalized_session_id,
@@ -280,11 +288,26 @@ def load_crisis_scenario_inputs(scenario_id: str) -> dict[str, Any]:
     result = entry.get("result_payload")
     if not isinstance(result, dict):
         raise ValueError("Crisis scenario result_payload must be an object")
-    inputs = result.get("scenario_inputs")
-    if inputs is None:
-        finance = result.get("finance_result")
-        if isinstance(finance, dict):
-            inputs = finance.get("scenario_inputs")
+    finance_pack = result.get("finance_pack")
+    pack_inputs = (
+        finance_pack.get("baseline_inputs")
+        if isinstance(finance_pack, dict)
+        else None
+    )
+    legacy_inputs = result.get("scenario_inputs")
+    finance = result.get("finance_result")
+    if legacy_inputs is None and isinstance(finance, dict):
+        legacy_inputs = finance.get("scenario_inputs")
+    if (
+        isinstance(pack_inputs, dict)
+        and isinstance(legacy_inputs, dict)
+        and _json_safe(pack_inputs) != _json_safe(legacy_inputs)
+    ):
+        raise ValueError(
+            "Crisis scenario Finance pack inputs do not match "
+            "finance_result.scenario_inputs"
+        )
+    inputs = pack_inputs if pack_inputs is not None else legacy_inputs
     if not isinstance(inputs, dict):
         raise ValueError("Crisis scenario does not contain scenario_inputs")
     return _json_safe(inputs)

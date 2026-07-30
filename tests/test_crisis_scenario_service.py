@@ -385,6 +385,13 @@ def test_batch_scenario_unions_graph_and_recalculates_once() -> None:
         "liquidity_funding",
         "margin_analysis",
     ]
+    assert FinanceBatchPack.model_validate(scenario.finance_pack)
+    assert scenario.finance_pack.baseline_inputs["orders"][0][
+        "estimated_cost"
+    ] == 574_000_000
+    assert scenario.finance_pack.baseline_metadata[
+        "source_snapshot_hash"
+    ] != context.finance_pack.baseline_metadata["source_snapshot_hash"]
     assert len(scenario.graph_impact["changed_nodes"]) == 2
     assert len(scenario.graph_impact["by_change"]) == 2
     impacted_ids = [
@@ -432,6 +439,9 @@ def test_batch_scenario_persists_once_and_failure_persists_nothing(
     assert len(captured) == 1
     assert captured[0]["request_payload"].scenario_kind == "BATCH"
     assert captured[0]["result_payload"].scenario_kind == "BATCH"
+    assert FinanceBatchPack.model_validate(
+        captured[0]["result_payload"].finance_pack
+    )
     assert len(
         captured[0]["result_payload"].finance_result.changes
     ) == 2
@@ -447,6 +457,57 @@ def test_batch_scenario_persists_once_and_failure_persists_nothing(
             context_record=_context_record(),
         )
     assert len(captured) == 1
+
+
+def test_missing_required_calculator_or_pack_failure_persists_nothing(
+    monkeypatch,
+) -> None:
+    saved: list[dict] = []
+    real_recalculate = (
+        crisis_scenario_service.recalculate_finance_crisis_batch
+    )
+
+    def incomplete(*args, **kwargs):
+        result = real_recalculate(*args, **kwargs)
+        return result.model_copy(
+            update={"calculators_run": ["liquidity_funding"]}
+        )
+
+    monkeypatch.setattr(
+        crisis_scenario_service,
+        "recalculate_finance_crisis_batch",
+        incomplete,
+    )
+    monkeypatch.setattr(
+        crisis_scenario_service,
+        "save_crisis_scenario",
+        lambda **kwargs: saved.append(kwargs),
+    )
+    with pytest.raises(RuntimeError, match="margin_analysis"):
+        crisis_scenario_service.create_crisis_batch_scenario(
+            _batch_scenario_request(),
+            context_record=_context_record(),
+        )
+    assert saved == []
+
+    monkeypatch.setattr(
+        crisis_scenario_service,
+        "recalculate_finance_crisis_batch",
+        real_recalculate,
+    )
+    monkeypatch.setattr(
+        crisis_scenario_service,
+        "build_scenario_finance_pack",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            ValueError("invalid scenario FinanceBatchPack")
+        ),
+    )
+    with pytest.raises(ValueError, match="invalid scenario FinanceBatchPack"):
+        crisis_scenario_service.create_crisis_batch_scenario(
+            _batch_scenario_request(),
+            context_record=_context_record(),
+        )
+    assert saved == []
 
 
 def test_scenario_rejects_modified_or_wrong_graph_baseline() -> None:

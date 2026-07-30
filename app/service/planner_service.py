@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from threading import Lock
 from time import monotonic
 
@@ -49,7 +51,41 @@ from app.service.planner_session import SupabasePlannerSession
 _MEMORY_MESSAGE_LIMIT = 12
 _contract_catalog_lock = Lock()
 _contract_catalog_cache: tuple[float, ContractCatalogSnapshot] | None = None
+_execution_lock_guard = Lock()
+_execution_locks: dict[str, tuple[asyncio.Lock, int]] = {}
 logger = logging.getLogger("uvicorn.error.planner")
+
+
+@asynccontextmanager
+async def _planner_execution_lock(draft_id: str) -> AsyncIterator[None]:
+    """Serialize retries for one draft within the running backend process."""
+
+    with _execution_lock_guard:
+        lock, users = _execution_locks.get(
+            draft_id,
+            (asyncio.Lock(), 0),
+        )
+        _execution_locks[draft_id] = (lock, users + 1)
+
+    acquired = False
+    try:
+        await lock.acquire()
+        acquired = True
+        yield
+    finally:
+        if acquired:
+            lock.release()
+        with _execution_lock_guard:
+            current = _execution_locks.get(draft_id)
+            if current is not None and current[0] is lock:
+                if current[1] == 1:
+                    _execution_locks.pop(draft_id, None)
+                else:
+                    _execution_locks[draft_id] = (
+                        lock,
+                        current[1] - 1,
+                    )
+
 
 def _normalize_message(message: str) -> str:
     normalized = message.strip()
@@ -194,54 +230,90 @@ async def process_planner_message(
     return response.draft
 
 
-async def confirm_planner_draft(draft_id: str) -> CrisisPlannerOutput:
-    """Freeze a ready draft without invoking the analysis pipeline."""
+async def confirm_planner_draft(
+    draft_id: str,
+    *,
+    baseline_session_id: int,
+) -> PlannerScenarioExecutionResult:
+    """Freeze a ready draft, then create its Finance scenario."""
 
     workflow = _workflow()
     draft = await workflow.load_draft(draft_id)
     current = draft.output
     if current.status == "CONFIRMED":
-        return current
+        return await execute_planner_draft(
+            draft_id,
+            baseline_session_id=baseline_session_id,
+        )
     if current.status != "READY_FOR_CONFIRMATION":
         raise PlannerDraftConflictError(
             "draft must be READY_FOR_CONFIRMATION before confirm"
         )
 
+    from app.service.planner_execution_service import (
+        validate_planner_draft_execution,
+    )
+
+    baseline_hash = await validate_planner_draft_execution(
+        draft,
+        baseline_session_id=baseline_session_id,
+    )
+    bound_baseline = draft.baseline.model_copy(
+        update={
+            "execution_baseline_session_id": baseline_session_id,
+            "execution_baseline_hash": baseline_hash,
+        },
+        deep=True,
+    )
     confirmed = CrisisPlannerOutput(
         draft_id=current.draft_id,
         contract_id=current.contract_id,
         status="CONFIRMED",
-        assistant_message="Đã xác nhận mapping. Chưa chạy pipeline.",
+        assistant_message=(
+            "Đã xác nhận mapping. Chưa chạy full pipeline."
+        ),
         changes=current.changes,
         missing_fields=[],
         requires_confirmation=False,
     )
-    return (
-        await workflow.save_output(
-            confirmed,
-            expected_version=draft.version,
-        )
-    ).output
+    await workflow.save_output(
+        confirmed,
+        expected_version=draft.version,
+        baseline=bound_baseline,
+    )
+    return await execute_planner_draft(
+        draft_id,
+        baseline_session_id=baseline_session_id,
+    )
 
 
 async def execute_planner_draft(
     draft_id: str,
     *,
     baseline_session_id: int,
-    reference_date,
 ) -> PlannerScenarioExecutionResult:
     """Run the isolated post-confirmation Planner tool turn."""
 
-    draft = await _workflow().load_draft(draft_id)
-    if draft.output.status != "CONFIRMED":
-        raise PlannerDraftConflictError(
-            "draft must be CONFIRMED before scenario execution"
+    async with _planner_execution_lock(draft_id):
+        draft = await _workflow().load_draft(draft_id)
+        if draft.output.status != "CONFIRMED":
+            raise PlannerDraftConflictError(
+                "draft must be CONFIRMED before scenario execution"
+            )
+        from app.service.planner_execution_service import (
+            find_existing_planner_execution,
         )
-    return await run_planner_execution(
-        draft_id=draft_id,
-        baseline_session_id=baseline_session_id,
-        reference_date=reference_date,
-    )
+
+        existing = await find_existing_planner_execution(
+            draft_id=draft_id,
+            baseline_session_id=baseline_session_id,
+        )
+        if existing is not None:
+            return existing
+        return await run_planner_execution(
+            draft_id=draft_id,
+            baseline_session_id=baseline_session_id,
+        )
 
 
 async def reset_planner_draft(draft_id: str) -> None:

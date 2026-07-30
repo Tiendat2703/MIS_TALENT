@@ -1,11 +1,13 @@
 from __future__ import annotations
 
-from datetime import UTC, date, datetime
-from types import SimpleNamespace
+from copy import deepcopy
+from datetime import UTC, datetime
+from unittest.mock import AsyncMock
 
 import pytest
 
 from app.database import planner_store
+from app.schema.handoff_packs import FinanceBatchPack
 from app.schema.plannerAgent import (
     CrisisChange,
     CrisisDraft,
@@ -13,65 +15,100 @@ from app.schema.plannerAgent import (
     PlannerContractBaseline,
     PlannerOrderBaseline,
 )
-from app.service import planner_execution_service
-from app.tools.writeLogs import build_finance_baseline_snapshot
+from app.service import (
+    crisis_scenario_service,
+    pipeline_service,
+    planner_execution_service,
+)
+from tests.test_crisis_scenario_service import _context_record
 
 
-def _source_data() -> dict:
-    return {
-        "contracts": [{
-            "contract_id": "CON-005",
-            "end_date": "2026-12-31",
-            "status": "ACTIVE",
-        }],
-        "orders": [{
-            "order_id": "ORD-007",
-            "contract_id": "CON-005",
-            "order_date": "2026-07-01",
-            "due_date": "2026-09-15",
-            "status": "In progress",
-            "order_revenue": 800_000_000,
-            "estimated_cost": 568_000_000,
-        }],
-        "invoices": [],
-        "bank_txn": [],
-        "cashflow": [{
-            "month": "2026-09",
-            "expected_cash_in": 500_000_000,
-            "expected_cash_out": 300_000_000,
-            "direct_cost": 150_000_000,
-            "opex": 90_000_000,
-            "cash_reserve_minimum": 550_000_000,
-            "projected_closing_cash": 250_000_000,
-        }],
-        "customers": [],
-        "services": [],
-        "profile": {"target_gross_margin": 0.28},
-        "source": "database",
-        "scenario": None,
-    }
-
-
-def _draft() -> CrisisDraft:
+def _draft(
+    *,
+    category: str = "cost",
+    target_record_ids: list[str] | None = None,
+    payment_terms: str | float = "Working capital 40%",
+) -> CrisisDraft:
     now = datetime.now(UTC)
+    if category == "cost":
+        change = CrisisChange(
+            change_id="change-1",
+            category="cost",
+            operation="INCREASE_BY",
+            value=15,
+            unit="PERCENT",
+            scope=(
+                "SPECIFIC_ORDERS"
+                if target_record_ids is not None
+                else "REMAINING_ORDERS"
+            ),
+            target_record_ids=target_record_ids or [],
+            source_text="Chi phí các đơn còn lại tăng 15%",
+            confidence=0.99,
+        )
+    elif category == "cashflow_cost":
+        change = CrisisChange(
+            change_id="change-1",
+            category="cost",
+            operation="INCREASE_BY",
+            value=5_000_000,
+            unit="VND",
+            scope="SPECIFIC_CASHFLOW_MONTHS",
+            target_record_ids=["2026-07"],
+            source_text="Chi phí trực tiếp tháng 2026-07 tăng 5 triệu",
+            confidence=0.99,
+        )
+    elif category == "payment":
+        change = CrisisChange(
+            change_id="change-1",
+            category="payment",
+            operation="REPLACE_SCHEDULE",
+            value=payment_terms,
+            unit="SCHEDULE",
+            scope="CONTRACT",
+            source_text="Đổi điều khoản thanh toán thành working capital 40%",
+            confidence=0.99,
+        )
+    elif category == "funding_need":
+        change = CrisisChange(
+            change_id="change-1",
+            category="funding_need",
+            operation="SET",
+            value=2_000_000_000,
+            unit="VND",
+            scope="FUNDING_REQUEST",
+            source_text="Cần thêm 2 tỷ vốn",
+            confidence=0.99,
+        )
+    elif category == "invoice_payment":
+        change = CrisisChange(
+            change_id="change-1",
+            category="payment",
+            operation="DELAY_BY",
+            value=30,
+            unit="DAYS",
+            scope="UNPAID_INVOICES",
+            source_text="Lùi invoice chưa trả 30 ngày",
+            confidence=0.99,
+        )
+    else:
+        change = CrisisChange(
+            change_id="change-1",
+            category="deadline",
+            operation="DELAY_BY",
+            value=10,
+            unit="DAYS",
+            scope="REMAINING_ORDERS",
+            source_text="Lùi tiến độ 10 ngày",
+            confidence=0.99,
+        )
     return CrisisDraft(
         output=CrisisPlannerOutput(
             draft_id="draft-001",
             contract_id="CON-005",
             status="CONFIRMED",
             assistant_message="Confirmed",
-            changes=[
-                CrisisChange(
-                    change_id="change-1",
-                    category="deadline",
-                    operation="DELAY_BY",
-                    value=10,
-                    unit="DAYS",
-                    scope="REMAINING_ORDERS",
-                    source_text="Delay remaining work by 10 days",
-                    confidence=0.99,
-                )
-            ],
+            changes=[change],
         ),
         baseline=PlannerContractBaseline(
             contract_id="CON-005",
@@ -91,133 +128,463 @@ def _draft() -> CrisisDraft:
     )
 
 
-@pytest.mark.asyncio
-async def test_execute_creates_snapshot_audit_and_starts_validated_pipeline(
+def _wire_context(
     monkeypatch,
-) -> None:
-    source = _source_data()
-    snapshot = build_finance_baseline_snapshot(source)
-    saved: dict = {}
-    audit_updates: list[dict] = []
-
-    monkeypatch.setattr(planner_store, "load_draft", lambda _draft_id: _draft())
+    draft: CrisisDraft,
+    *,
+    baseline_payment_terms: str = "Possible LC/trade finance",
+):
+    context = _context_record(payment_terms=baseline_payment_terms)
+    draft = draft.model_copy(
+        update={
+            "baseline": draft.baseline.model_copy(
+                update={
+                    "execution_baseline_session_id": 82,
+                    "execution_baseline_hash": context.finance_pack.baseline_metadata[
+                        "source_snapshot_hash"
+                    ],
+                },
+                deep=True,
+            )
+        },
+        deep=True,
+    )
+    monkeypatch.setattr(planner_store, "load_draft", lambda _draft_id: draft)
     monkeypatch.setattr(
         planner_execution_service,
         "load_pipeline_context",
-        lambda _session_id: SimpleNamespace(
-            finance_pack=SimpleNamespace(
-                contract_ids=["CON-005"],
-                baseline_inputs=snapshot["baseline_inputs"],
-                baseline_metadata=snapshot["baseline_metadata"],
-            )
-        ),
-    )
-    monkeypatch.setattr(
-        planner_execution_service,
-        "load_all",
-        lambda: source,
+        lambda _session_id: context,
     )
     monkeypatch.setattr(
         planner_execution_service,
         "_load_existing",
         lambda _scenario_id: None,
     )
-
-    def save(**kwargs):
-        saved.update(kwargs)
-        return kwargs
-
-    async def start(**kwargs):
-        saved["pipeline"] = kwargs
-        return {"session_id": 901, "status": "running"}
-
-    def update(scenario_id, **kwargs):
-        audit_updates.append({"scenario_id": scenario_id, **kwargs})
-
-    monkeypatch.setattr(
-        planner_execution_service,
-        "save_crisis_scenario",
-        save,
-    )
-    monkeypatch.setattr(
-        planner_execution_service,
-        "start_validated_pipeline_run",
-        start,
-    )
-    monkeypatch.setattr(
-        planner_execution_service,
-        "update_scenario_execution",
-        update,
-    )
-
-    result = await planner_execution_service.execute_confirmed_planner_draft(
-        draft_id="draft-001",
-        baseline_session_id=82,
-        reference_date=date(2026, 7, 30),
-    )
-
-    assert result.after_session_id == 901
-    assert result.status == "RUNNING"
-    assert saved["audit_rows"][0]["target_column"] == "due_date"
-    assert saved["result_payload"]["scenario_inputs"]["orders"][0][
-        "due_date"
-    ] == "2026-09-25"
-    assert saved["pipeline"] == {
-        "existing_contract_id": "CON-005",
-        "scenario": result.scenario_id,
-        "reference_date": date(2026, 7, 30),
-    }
-    assert audit_updates == [{
-        "scenario_id": result.scenario_id,
-        "status": "RUNNING",
-        "after_session_id": 901,
-    }]
+    return context
 
 
 @pytest.mark.asyncio
-async def test_execute_is_idempotent_after_pipeline_was_started(monkeypatch) -> None:
-    source = _source_data()
-    snapshot = build_finance_baseline_snapshot(source)
-    monkeypatch.setattr(planner_store, "load_draft", lambda _draft_id: _draft())
-    monkeypatch.setattr(
-        planner_execution_service,
-        "load_pipeline_context",
-        lambda _session_id: SimpleNamespace(
-            finance_pack=SimpleNamespace(
-                contract_ids=["CON-005"],
-                baseline_inputs=snapshot["baseline_inputs"],
-                baseline_metadata=snapshot["baseline_metadata"],
-            )
-        ),
+async def test_execute_cost_builds_finance_pack_without_starting_pipeline(
+    monkeypatch,
+) -> None:
+    context = _wire_context(monkeypatch, _draft())
+    original = deepcopy(context.model_dump(mode="json"))
+    saved: list[dict] = []
+    start_pipeline = AsyncMock(
+        side_effect=AssertionError("full pipeline must not start")
     )
     monkeypatch.setattr(
-        planner_execution_service,
-        "_load_existing",
-        lambda scenario_id: {"scenario_id": scenario_id},
-    )
-    monkeypatch.setattr(
-        planner_execution_service,
-        "list_change_audits",
-        lambda _scenario_id: [{
-            "after_session_id": 901,
-            "execution_status": "COMPLETE",
-        }],
-    )
-
-    async def must_not_start(**_kwargs):
-        raise AssertionError("idempotent execution must not start another run")
-
-    monkeypatch.setattr(
-        planner_execution_service,
+        pipeline_service,
         "start_validated_pipeline_run",
-        must_not_start,
+        start_pipeline,
+    )
+    monkeypatch.setattr(
+        crisis_scenario_service,
+        "save_crisis_scenario",
+        lambda **kwargs: saved.append(kwargs) or kwargs,
     )
 
     result = await planner_execution_service.execute_confirmed_planner_draft(
         draft_id="draft-001",
         baseline_session_id=82,
-        reference_date=date(2026, 7, 30),
     )
 
-    assert result.after_session_id == 901
     assert result.status == "COMPLETE"
+    assert result.graph_id == "CALC-RUN-82"
+    assert result.calculators_run == [
+        "margin_analysis",
+        "liquidity_funding",
+    ]
+    assert len(saved) == 1
+    envelope = saved[0]["result_payload"]
+    scenario_pack = FinanceBatchPack.model_validate(envelope.finance_pack)
+    assert scenario_pack.baseline_inputs["orders"][0][
+        "estimated_cost"
+    ] == 653_200_000
+    assert (
+        scenario_pack.baseline_metadata["baseline_hash"]
+        == context.finance_pack.baseline_metadata["source_snapshot_hash"]
+    )
+    assert scenario_pack.baseline_metadata["scenario_id"] == result.scenario_id
+    assert context.model_dump(mode="json") == original
+    start_pipeline.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_execute_payment_replaces_terms_in_valid_finance_pack(
+    monkeypatch,
+) -> None:
+    _wire_context(monkeypatch, _draft(category="payment"))
+    saved: list[dict] = []
+    monkeypatch.setattr(
+        crisis_scenario_service,
+        "save_crisis_scenario",
+        lambda **kwargs: saved.append(kwargs) or kwargs,
+    )
+
+    result = await planner_execution_service.execute_confirmed_planner_draft(
+        draft_id="draft-001",
+        baseline_session_id=82,
+    )
+
+    scenario_pack = FinanceBatchPack.model_validate(
+        saved[0]["result_payload"].finance_pack
+    )
+    assert result.status == "COMPLETE"
+    assert result.calculators_run == [
+        "payment_terms_mapping",
+        "liquidity_funding",
+    ]
+    assert scenario_pack.baseline_inputs["contracts"][0][
+        "payment_terms"
+    ] == "Working capital 40%"
+    assert scenario_pack.packs[0].finance_details[
+        "payment_terms"
+    ] == "Working capital 40%"
+
+
+@pytest.mark.asyncio
+async def test_payment_fallback_does_not_invent_database_funding_amount(
+    monkeypatch,
+) -> None:
+    context = _wire_context(
+        monkeypatch,
+        _draft(category="payment", payment_terms="Trade finance"),
+    )
+    saved: list[dict] = []
+    monkeypatch.setattr(
+        crisis_scenario_service,
+        "save_crisis_scenario",
+        lambda **kwargs: saved.append(kwargs) or kwargs,
+    )
+
+    await planner_execution_service.execute_confirmed_planner_draft(
+        draft_id="draft-001",
+        baseline_session_id=82,
+    )
+
+    scenario_pack = FinanceBatchPack.model_validate(
+        saved[0]["result_payload"].finance_pack
+    )
+    scenario_contract = scenario_pack.packs[0]
+    assert context.finance_pack.baseline_metadata["source"] == "database"
+    assert scenario_contract.requested_amount is None
+    assert scenario_contract.finance_details["funding_need"][
+        "requested_amount_source"
+    ] == "missing"
+
+
+@pytest.mark.asyncio
+async def test_payment_terms_preserve_explicit_contract_funding_amount(
+    monkeypatch,
+) -> None:
+    context = _wire_context(
+        monkeypatch,
+        _draft(
+            category="payment",
+            payment_terms="Performance bond 10%",
+        ),
+    )
+    baseline_pack = context.finance_pack.packs[0]
+    baseline_pack.requested_amount = 123_000_000
+    baseline_pack.finance_details["funding_need"].update({
+        "requested_amount_source": "contract",
+        "requested_amount_status": "PROVIDED",
+    })
+    saved: list[dict] = []
+    monkeypatch.setattr(
+        crisis_scenario_service,
+        "save_crisis_scenario",
+        lambda **kwargs: saved.append(kwargs) or kwargs,
+    )
+
+    await planner_execution_service.execute_confirmed_planner_draft(
+        draft_id="draft-001",
+        baseline_session_id=82,
+    )
+
+    scenario_pack = FinanceBatchPack.model_validate(
+        saved[0]["result_payload"].finance_pack
+    )
+    scenario_contract = scenario_pack.packs[0]
+    assert scenario_contract.requested_amount == 123_000_000
+    assert scenario_contract.finance_details["funding_need"][
+        "requested_amount_source"
+    ] == "contract"
+    assert scenario_contract.finance_details["funding_need"][
+        "requested_amount_term"
+    ] == "performance_bond"
+    assert scenario_contract.finance_details["funding_need"][
+        "requested_amount_percentage"
+    ] == 10.0
+    assert scenario_contract.finance_details["funding_need"][
+        "performance_bond_percentage"
+    ] == 10.0
+
+
+@pytest.mark.asyncio
+async def test_payment_terms_clear_stale_performance_bond_percentage(
+    monkeypatch,
+) -> None:
+    context = _wire_context(
+        monkeypatch,
+        _draft(category="payment"),
+        baseline_payment_terms="Performance bond 10%",
+    )
+    baseline_pack = context.finance_pack.packs[0]
+    baseline_pack.requested_amount = 100_000_000
+    funding = baseline_pack.finance_details["funding_need"]
+    funding.update({
+        "requested_amount_source": "payment_terms_percentage",
+        "requested_amount_status": "CALCULATED",
+        "requested_amount_percentage": 10.0,
+        "requested_amount_term": "performance_bond",
+        "performance_bond_percentage": 10.0,
+    })
+    baseline_pack.finance_details["contract_finance"] = {
+        "funding_need": deepcopy(funding),
+    }
+    saved: list[dict] = []
+    monkeypatch.setattr(
+        crisis_scenario_service,
+        "save_crisis_scenario",
+        lambda **kwargs: saved.append(kwargs) or kwargs,
+    )
+
+    await planner_execution_service.execute_confirmed_planner_draft(
+        draft_id="draft-001",
+        baseline_session_id=82,
+    )
+
+    scenario_pack = FinanceBatchPack.model_validate(
+        saved[0]["result_payload"].finance_pack
+    )
+    details = scenario_pack.packs[0].finance_details
+    assert details["funding_need"]["performance_bond_percentage"] is None
+    assert details["contract_finance"]["funding_need"][
+        "performance_bond_percentage"
+    ] is None
+
+
+@pytest.mark.asyncio
+async def test_payment_terms_set_performance_bond_percentage(
+    monkeypatch,
+) -> None:
+    _wire_context(
+        monkeypatch,
+        _draft(
+            category="payment",
+            payment_terms="Performance bond 10%",
+        ),
+    )
+    saved: list[dict] = []
+    monkeypatch.setattr(
+        crisis_scenario_service,
+        "save_crisis_scenario",
+        lambda **kwargs: saved.append(kwargs) or kwargs,
+    )
+
+    await planner_execution_service.execute_confirmed_planner_draft(
+        draft_id="draft-001",
+        baseline_session_id=82,
+    )
+
+    scenario_pack = FinanceBatchPack.model_validate(
+        saved[0]["result_payload"].finance_pack
+    )
+    funding = scenario_pack.packs[0].finance_details["funding_need"]
+    assert funding["performance_bond_percentage"] == 10.0
+    assert funding["requested_amount_term"] == "performance_bond"
+
+
+@pytest.mark.asyncio
+async def test_cost_change_refreshes_finance_status_and_summary(
+    monkeypatch,
+) -> None:
+    context = _wire_context(monkeypatch, _draft())
+    details = context.finance_pack.packs[0].finance_details
+    execution = {
+        "finance_status": "ON_TRACK",
+        "missing_metrics": [],
+        "invoice_totals": {},
+    }
+    details["finance_status"] = "ON_TRACK"
+    details["execution_finance"] = deepcopy(execution)
+    details["contract_finance"] = {
+        "execution_finance": deepcopy(execution),
+        "invoice_metrics": {},
+        "funding_need": deepcopy(details["funding_need"]),
+    }
+    saved: list[dict] = []
+    monkeypatch.setattr(
+        crisis_scenario_service,
+        "save_crisis_scenario",
+        lambda **kwargs: saved.append(kwargs) or kwargs,
+    )
+
+    result = await planner_execution_service.execute_confirmed_planner_draft(
+        draft_id="draft-001",
+        baseline_session_id=82,
+    )
+
+    scenario_pack = FinanceBatchPack.model_validate(
+        saved[0]["result_payload"].finance_pack
+    )
+    scenario_contract = scenario_pack.packs[0]
+    scenario_details = scenario_contract.finance_details
+    assert scenario_details["contract_margin"]["below_target"] is True
+    assert scenario_details["finance_status"] == "ACTION_REQUIRED"
+    assert scenario_details["execution_finance"]["finance_status"] == (
+        "ACTION_REQUIRED"
+    )
+    assert scenario_details["contract_finance"]["execution_finance"][
+        "finance_status"
+    ] == "ACTION_REQUIRED"
+    assert result.scenario_id in scenario_contract.handoff_summary
+    assert "ACTION_REQUIRED" in scenario_contract.handoff_summary
+
+
+@pytest.mark.asyncio
+async def test_execute_cashflow_cost_uses_direct_cost_graph_target(
+    monkeypatch,
+) -> None:
+    _wire_context(monkeypatch, _draft(category="cashflow_cost"))
+    saved: list[dict] = []
+    monkeypatch.setattr(
+        crisis_scenario_service,
+        "save_crisis_scenario",
+        lambda **kwargs: saved.append(kwargs) or kwargs,
+    )
+
+    result = await planner_execution_service.execute_confirmed_planner_draft(
+        draft_id="draft-001",
+        baseline_session_id=82,
+    )
+
+    request = saved[0]["request_payload"]
+    scenario_pack = saved[0]["result_payload"].finance_pack
+    july = next(
+        row
+        for row in scenario_pack.baseline_inputs["cashflow"]
+        if row["month"] == "2026-07"
+    )
+    assert result.calculators_run == ["liquidity_funding"]
+    assert july["direct_cost"] == 205_000_000
+    assert request.changes[0].target_key == (
+        "cashflow:2026-07:direct_cost"
+    )
+    assert request.changes[0].planner_change_id == "change-1"
+
+
+@pytest.mark.asyncio
+async def test_execute_retry_returns_existing_without_recalculation(
+    monkeypatch,
+) -> None:
+    context = _wire_context(monkeypatch, _draft())
+    captured: dict = {}
+
+    def save(**kwargs):
+        captured.update(kwargs)
+        return kwargs
+
+    monkeypatch.setattr(
+        crisis_scenario_service,
+        "save_crisis_scenario",
+        save,
+    )
+    first = await planner_execution_service.execute_confirmed_planner_draft(
+        draft_id="draft-001",
+        baseline_session_id=82,
+    )
+    entry = {
+        "scenario_id": first.scenario_id,
+        "baseline_session_id": 82,
+        "graph_id": first.graph_id,
+        "status": "COMPLETE",
+        "request_payload": captured["request_payload"].model_dump(mode="json"),
+        "result_payload": captured["result_payload"].model_dump(mode="json"),
+    }
+    monkeypatch.setattr(
+        planner_execution_service,
+        "_load_existing",
+        lambda _scenario_id: entry,
+    )
+    monkeypatch.setattr(
+        crisis_scenario_service,
+        "create_crisis_batch_scenario",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("retry must not recalculate")
+        ),
+    )
+
+    second = await planner_execution_service.execute_confirmed_planner_draft(
+        draft_id="draft-001",
+        baseline_session_id=82,
+    )
+
+    assert second == first
+    assert context.finance_pack.baseline_inputs["orders"][0][
+        "estimated_cost"
+    ] == 568_000_000
+
+
+@pytest.mark.asyncio
+async def test_confirmed_draft_cannot_switch_baseline_session(
+    monkeypatch,
+) -> None:
+    _wire_context(monkeypatch, _draft())
+    create = AsyncMock()
+    monkeypatch.setattr(
+        crisis_scenario_service,
+        "create_crisis_batch_scenario",
+        create,
+    )
+
+    with pytest.raises(
+        planner_execution_service.PlannerDraftConflictError,
+        match="bound to another baseline_session_id",
+    ):
+        await planner_execution_service.execute_confirmed_planner_draft(
+            draft_id="draft-001",
+            baseline_session_id=83,
+        )
+
+    create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("draft", "message"),
+    [
+        (_draft(category="deadline"), "deadline_change"),
+        (_draft(category="funding_need"), "finance_condition_change"),
+        (_draft(category="invoice_payment"), "only supports replacing"),
+        (
+            _draft(category="payment", payment_terms=40.0),
+            "must be text",
+        ),
+        (
+            _draft(target_record_ids=["ORD-999"]),
+            "does not belong",
+        ),
+    ],
+)
+async def test_unsupported_or_foreign_change_fails_before_persistence(
+    monkeypatch,
+    draft,
+    message,
+) -> None:
+    _wire_context(monkeypatch, draft)
+    save = AsyncMock()
+    monkeypatch.setattr(
+        crisis_scenario_service,
+        "create_crisis_batch_scenario",
+        save,
+    )
+
+    with pytest.raises(ValueError, match=message):
+        await planner_execution_service.execute_confirmed_planner_draft(
+            draft_id="draft-001",
+            baseline_session_id=82,
+        )
+    save.assert_not_awaited()

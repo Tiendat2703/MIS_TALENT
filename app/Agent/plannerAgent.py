@@ -8,7 +8,6 @@ import logging
 import os
 import re
 from dataclasses import dataclass
-from datetime import date
 from functools import lru_cache
 from typing import Any
 
@@ -167,15 +166,11 @@ def get_planner_agent():
 
 def _execution_instructions(run_context: Any, _agent: Any) -> str:
     context: PlannerExecutionContext = run_context.context
-    reference = (
-        context.reference_date.isoformat() if context.reference_date else None
-    )
     return (
         "You execute an already-confirmed Crisis Planner draft. "
         "Call create_crisis_scenario exactly once using the exact backend values "
         f"draft_id={context.draft_id!r}, "
-        f"baseline_session_id={context.baseline_session_id!r}, "
-        f"reference_date={reference!r}. "
+        f"baseline_session_id={context.baseline_session_id!r}. "
         "Do not infer or alter any change. Return the tool result unchanged."
     )
 
@@ -214,7 +209,6 @@ async def run_planner_execution(
     *,
     draft_id: str,
     baseline_session_id: int,
-    reference_date: date | None,
 ) -> PlannerScenarioExecutionResult:
     """Run the separate post-confirmation turn that owns the one tool call."""
 
@@ -223,7 +217,6 @@ async def run_planner_execution(
     context = PlannerExecutionContext(
         draft_id=draft_id,
         baseline_session_id=baseline_session_id,
-        reference_date=reference_date,
     )
     try:
         result = await Runner.run(
@@ -233,6 +226,8 @@ async def run_planner_execution(
             max_turns=3,
         )
     except Exception as exc:
+        if context.tool_calls == 1 and context.tool_result is not None:
+            return context.tool_result
         raise PlannerAgentExecutionError(
             "Planner không thể tạo scenario từ draft đã xác nhận."
         ) from exc
@@ -240,9 +235,11 @@ async def run_planner_execution(
         raise PlannerAgentExecutionError(
             "Planner execution must call create_crisis_scenario exactly once."
         )
-    if isinstance(result.final_output, PlannerScenarioExecutionResult):
-        return result.final_output
-    return PlannerScenarioExecutionResult.model_validate(result.final_output)
+    if context.tool_result is None:
+        raise PlannerAgentExecutionError(
+            "Planner execution tool did not return a scenario result."
+        )
+    return context.tool_result
 
 
 def _to_run_result(result: Any) -> PlannerRunResult:

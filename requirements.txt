@@ -8,6 +8,7 @@ python-dotenv==1.2.2
 requests>=2.32.0,<3
 
 langgraph>=0.2.0
+neo4j==6.2.0
 fastapi>=0.110.0
 uvicorn>=0.27.0
 pyngrok==8.1.2

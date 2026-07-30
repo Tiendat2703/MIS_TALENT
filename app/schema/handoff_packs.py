@@ -65,6 +65,11 @@ class FinanceBatchPack(StrictModel):
     contract_ids: list[str] = Field(min_length=1)
     packs: list[FinanceFeaturePack] = Field(min_length=1)
     portfolio_analysis: dict[str, Any] = Field(default_factory=dict)
+    # Immutable Finance calculator inputs persisted with the authoritative
+    # context handoff. Empty defaults allow historical context rows to load;
+    # new Finance runs always populate both fields before persistence.
+    baseline_inputs: dict[str, Any] = Field(default_factory=dict)
+    baseline_metadata: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def validate_contracts(self) -> "FinanceBatchPack":

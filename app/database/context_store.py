@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from copy import deepcopy
 from typing import Any
 
 from pydantic import Field
 
-from app.database.repository import query_db
+from app.database.repository import query_db, transaction_cursor
 from app.schema.decisionAgent import DecisionBatchOutput
 from app.schema.handoff_packs import (
     FinanceBatchPack,
@@ -20,6 +21,9 @@ from app.service.credit_profile import (
     load_contract_credit_profiles,
     resolve_contract_funding_need,
 )
+from app.service.decision_financing import build_product_financing_scenarios
+from app.tools.DecisionAgent.GetBankProduct import load_bank_product_catalog
+from app.tools.writeLogs import verify_finance_baseline_snapshot
 
 
 class PipelineContextRecord(StrictModel):
@@ -106,6 +110,72 @@ def load_pipeline_context(session_id: int) -> PipelineContextRecord:
 
 def load_finance_pack(session_id: int) -> FinanceBatchPack:
     return load_pipeline_context(session_id).finance_pack
+
+
+def backfill_finance_baseline(
+    session_id: int,
+    *,
+    baseline_inputs: Mapping[str, Any],
+    baseline_metadata: Mapping[str, Any],
+) -> FinanceBatchPack:
+    """Attach a verified baseline to one legacy context row exactly once.
+
+    The row lock prevents two Crisis commands from observing an empty baseline
+    and overwriting each other. Existing or partially populated baselines are
+    never replaced because their original provenance must remain auditable.
+    """
+
+    if session_id <= 0:
+        raise ValueError("session_id must be greater than zero")
+
+    inputs = deepcopy(dict(baseline_inputs))
+    metadata = deepcopy(dict(baseline_metadata))
+    verify_finance_baseline_snapshot({
+        "baseline_inputs": inputs,
+        "baseline_metadata": metadata,
+    })
+
+    with transaction_cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT finance_pack
+            FROM public.context
+            WHERE session_id = %s
+            FOR UPDATE
+            """,
+            (session_id,),
+        )
+        row = cursor.fetchone()
+        if not row:
+            raise LookupError(
+                f"Pipeline context not found: session_id={session_id}"
+            )
+
+        finance_pack = FinanceBatchPack.model_validate(
+            _as_json_obj(row["finance_pack"])
+        )
+        if finance_pack.baseline_inputs or finance_pack.baseline_metadata:
+            raise ValueError(
+                "Finance baseline already exists or is partially populated; "
+                "refusing to overwrite it"
+            )
+
+        finance_pack.baseline_inputs = inputs
+        finance_pack.baseline_metadata = metadata
+        cursor.execute(
+            """
+            UPDATE public.context
+            SET finance_pack = %s::json
+            WHERE session_id = %s
+            RETURNING session_id
+            """,
+            (finance_pack.model_dump_json(), session_id),
+        )
+        saved = cursor.fetchone()
+        if not saved or int(saved["session_id"]) != session_id:
+            raise RuntimeError("Finance baseline backfill was not persisted")
+
+    return finance_pack
 
 
 def _as_json_obj(value: Any) -> Any:
@@ -271,6 +341,7 @@ def decision_input_payload(session_id: int) -> dict[str, Any]:
     finance_pack, risk_pack = load_decision_inputs(session_id)
     risk_by_contract = {pack.contract_id: pack for pack in risk_pack.packs}
     credit_profiles = load_contract_credit_profiles(finance_pack.contract_ids)
+    product_catalog: list[dict[str, Any]] | None = None
     portfolio_finance = deepcopy(finance_pack.portfolio_analysis)
     reconciliation = portfolio_finance.get("bank_reconciliation_summary")
     if isinstance(reconciliation, dict) and "confirmed_cash_total" in reconciliation:
@@ -279,6 +350,7 @@ def decision_input_payload(session_id: int) -> dict[str, Any]:
         )
 
     def build_case(pack: FinanceFeaturePack) -> dict[str, Any]:
+        nonlocal product_catalog
         details = pack.finance_details or {}
         contract_lifecycle = str(details.get("contract_lifecycle") or "UNKNOWN")
         assessment_type = str(
@@ -297,31 +369,52 @@ def decision_input_payload(session_id: int) -> dict[str, Any]:
             pack,
             profile,
         )
+        requested_amount = (
+            funding_need.get("requested_amount") if funding_need else None
+        )
+        contract_financials = {
+            "contract_value": pack.contract_value,
+            "expected_gross_margin_rate": (
+                details.get("contract_economics") or {}
+            ).get("expected_gross_margin_rate"),
+            "expected_gross_margin_amount": (
+                details.get("contract_economics") or {}
+            ).get("expected_gross_margin_amount"),
+            "order_allocation": details.get("order_allocation"),
+        }
+        if requested_amount is not None and product_catalog is None:
+            product_catalog = load_bank_product_catalog()
+        financing_scenarios = build_product_financing_scenarios(
+            requested_amount=requested_amount,
+            contract_financials=contract_financials,
+            products=product_catalog or [],
+        )
         return {
             "contract_lifecycle": contract_lifecycle,
             "assessment_type": assessment_type,
             "finance": finance_payload,
             "risk": risk_by_contract[pack.contract_id].model_dump(mode="json"),
             "credit_profile": credit_profile_payload(profile),
-            "contract_financials": {
-                "contract_value": pack.contract_value,
-                "expected_gross_margin_rate": (
-                    details.get("contract_economics") or {}
-                ).get("expected_gross_margin_rate"),
-                "expected_gross_margin_amount": (
-                    details.get("contract_economics") or {}
-                ).get("expected_gross_margin_amount"),
-                "order_allocation": details.get("order_allocation"),
-            },
+            "contract_financials": contract_financials,
             "execution_finance": details.get("execution_finance"),
             "portfolio_context": details.get("portfolio_context"),
             "funding_need": funding_need,
             "product_search": {
-                "requested_amount": (
-                    funding_need.get("requested_amount") if funding_need else None
-                ),
+                "requested_amount": requested_amount,
                 "payment_terms": details.get("payment_terms"),
                 "tenor": pack.tenor,
+                "financing_scenarios": financing_scenarios,
+                "financing_scenario_note": (
+                    "Each scenario is calculated deterministically on a one-year "
+                    "full-drawdown basis plus a one-time processing fee. Match the "
+                    "selected bank_product_id exactly and do not recalculate."
+                    if financing_scenarios
+                    else (
+                        "No scenario is available because requested_amount is missing."
+                        if requested_amount is None
+                        else "No bank products are available for scenario calculation."
+                    )
+                ),
             },
             "scope_rules": [
                 "contract_value is the authoritative full contract value",
@@ -374,6 +467,7 @@ def decision_input_payload(session_id: int) -> dict[str, Any]:
 __all__ = [
     "PipelineContextRecord",
     "allocate_session_id",
+    "backfill_finance_baseline",
     "count_pipeline_contexts",
     "decision_input_payload",
     "fetch_context_row",

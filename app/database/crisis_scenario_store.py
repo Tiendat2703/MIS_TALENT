@@ -1,0 +1,259 @@
+"""Store Finance Crisis comparisons in ``public.context."FinanceChange"``."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, is_dataclass
+from datetime import UTC, datetime
+from enum import Enum
+from typing import Any
+
+from pydantic import BaseModel
+
+from app.database.repository import query_db, transaction_cursor
+
+
+FINANCE_CHANGE_SCHEMA_VERSION = "finance-change-v1"
+
+
+def _json_default(value: Any) -> Any:
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json")
+    if is_dataclass(value) and not isinstance(value, type):
+        return asdict(value)
+    if isinstance(value, Enum):
+        return value.value
+    return str(value)
+
+
+def _json_safe(value: Any) -> Any:
+    return json.loads(
+        json.dumps(value, ensure_ascii=False, default=_json_default)
+    )
+
+
+def _required_text(value: Any, field: str) -> str:
+    normalized = str(value or "").strip()
+    if not normalized:
+        raise ValueError(f"{field} must not be empty")
+    return normalized
+
+
+def _positive_session_id(value: Any) -> int:
+    if isinstance(value, bool):
+        raise ValueError("baseline_session_id must be positive")
+    try:
+        normalized = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("baseline_session_id must be positive") from exc
+    if normalized <= 0:
+        raise ValueError("baseline_session_id must be positive")
+    return normalized
+
+
+def _empty_document() -> dict[str, Any]:
+    return {
+        "schema_version": FINANCE_CHANGE_SCHEMA_VERSION,
+        "latest_scenario_id": None,
+        "scenarios": [],
+    }
+
+
+def _parse_document(value: Any) -> dict[str, Any]:
+    """Normalize current and legacy text JSON without silently losing data."""
+
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return _empty_document()
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                'context."FinanceChange" contains invalid JSON text'
+            ) from exc
+
+    if isinstance(value, list):
+        document = {
+            **_empty_document(),
+            "scenarios": value,
+        }
+    elif isinstance(value, dict) and isinstance(value.get("scenarios"), list):
+        document = dict(value)
+        version = document.get("schema_version")
+        if version not in (None, FINANCE_CHANGE_SCHEMA_VERSION):
+            raise ValueError(
+                f"Unsupported FinanceChange schema version: {version!r}"
+            )
+        document["schema_version"] = FINANCE_CHANGE_SCHEMA_VERSION
+    elif isinstance(value, dict) and value.get("scenario_id"):
+        # Compatibility with a manually stored single-scenario object.
+        document = {
+            **_empty_document(),
+            "latest_scenario_id": value["scenario_id"],
+            "scenarios": [value],
+        }
+    else:
+        raise ValueError(
+            'context."FinanceChange" must contain a scenario object or history'
+        )
+
+    scenarios = document["scenarios"]
+    if not all(
+        isinstance(item, dict) and str(item.get("scenario_id") or "").strip()
+        for item in scenarios
+    ):
+        raise ValueError("FinanceChange scenarios must have scenario_id")
+    scenario_ids = [str(item["scenario_id"]) for item in scenarios]
+    if len(scenario_ids) != len(set(scenario_ids)):
+        raise ValueError("FinanceChange contains duplicate scenario_id values")
+    if scenarios and not document.get("latest_scenario_id"):
+        document["latest_scenario_id"] = scenario_ids[-1]
+    return document
+
+
+def _created_at(result_payload: Any) -> str:
+    payload = _json_safe(result_payload)
+    if isinstance(payload, dict) and payload.get("created_at"):
+        return str(payload["created_at"])
+    return datetime.now(UTC).isoformat()
+
+
+def save_crisis_scenario(
+    *,
+    scenario_id: str,
+    baseline_session_id: int,
+    graph_id: str,
+    request_payload: Any,
+    result_payload: Any,
+    status: str = "COMPLETE",
+) -> dict[str, Any]:
+    """Append one immutable comparison to the baseline context row.
+
+    ``finance_pack.baseline_inputs`` remains the original value. The changed
+    inputs are available at
+    ``result_payload.finance_result.scenario_inputs`` inside FinanceChange.
+    """
+
+    normalized_scenario_id = _required_text(scenario_id, "scenario_id")
+    normalized_graph_id = _required_text(graph_id, "graph_id")
+    normalized_status = _required_text(status, "status").upper()
+    normalized_session_id = _positive_session_id(baseline_session_id)
+    entry = {
+        "scenario_id": normalized_scenario_id,
+        "baseline_session_id": normalized_session_id,
+        "graph_id": normalized_graph_id,
+        "status": normalized_status,
+        "created_at": _created_at(result_payload),
+        "comparison": {
+            "baseline_path": "finance_pack.baseline_inputs",
+            "changed_path": (
+                "result_payload.finance_result.scenario_inputs"
+            ),
+        },
+        "request_payload": _json_safe(request_payload),
+        "result_payload": _json_safe(result_payload),
+    }
+
+    with transaction_cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT "FinanceChange" AS finance_change
+            FROM public.context
+            WHERE session_id = %s
+            FOR UPDATE
+            """,
+            (normalized_session_id,),
+        )
+        row = cursor.fetchone()
+        if row is None:
+            raise LookupError(
+                "Pipeline context not found: "
+                f"session_id={normalized_session_id}"
+            )
+        document = _parse_document(row.get("finance_change"))
+        if any(
+            item["scenario_id"] == normalized_scenario_id
+            for item in document["scenarios"]
+        ):
+            raise ValueError(
+                f"Crisis scenario already exists: {normalized_scenario_id}"
+            )
+
+        document["scenarios"].append(entry)
+        document["latest_scenario_id"] = normalized_scenario_id
+        serialized = json.dumps(
+            document,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        cursor.execute(
+            """
+            UPDATE public.context
+            SET "FinanceChange" = %s
+            WHERE session_id = %s
+            RETURNING session_id
+            """,
+            (serialized, normalized_session_id),
+        )
+        updated = cursor.fetchone()
+        if updated is None:
+            raise RuntimeError("FinanceChange update returned no row")
+    return entry
+
+
+def load_crisis_scenario(scenario_id: str) -> dict[str, Any]:
+    normalized_scenario_id = _required_text(scenario_id, "scenario_id")
+    rows = query_db(
+        """
+        SELECT session_id, "FinanceChange" AS finance_change
+        FROM public.context
+        WHERE "FinanceChange" IS NOT NULL
+        """
+    )
+    matches: list[dict[str, Any]] = []
+    for row in rows or []:
+        document = _parse_document(row.get("finance_change"))
+        matches.extend(
+            item
+            for item in document["scenarios"]
+            if item["scenario_id"] == normalized_scenario_id
+        )
+    if not matches:
+        raise LookupError(f"Crisis scenario not found: {normalized_scenario_id}")
+    if len(matches) > 1:
+        raise RuntimeError(
+            f"Duplicate Crisis scenario across context rows: {normalized_scenario_id}"
+        )
+    return matches[0]
+
+
+def list_crisis_scenarios(
+    baseline_session_id: int,
+    *,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    normalized_session_id = _positive_session_id(baseline_session_id)
+    rows = query_db(
+        """
+        SELECT "FinanceChange" AS finance_change
+        FROM public.context
+        WHERE session_id = %s
+        """,
+        (normalized_session_id,),
+    )
+    if not rows:
+        raise LookupError(
+            f"Pipeline context not found: session_id={normalized_session_id}"
+        )
+    scenarios = list(_parse_document(rows[0].get("finance_change"))["scenarios"])
+    scenarios.reverse()
+    return scenarios[: max(1, min(int(limit), 500))]
+
+
+__all__ = [
+    "FINANCE_CHANGE_SCHEMA_VERSION",
+    "list_crisis_scenarios",
+    "load_crisis_scenario",
+    "save_crisis_scenario",
+]

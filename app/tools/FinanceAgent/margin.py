@@ -40,7 +40,10 @@ def analyze_margin(orders: list[dict], contracts: list[dict],
             "contract_id": o.get("contract_id"),
             "status": o.get("status"),
             "revenue": rev,
-            "cost": cost,
+            # Preserve the source-field name in the order-level log. Aggregate
+            # outputs below intentionally keep their business metric names
+            # (for example portfolio_cost and by_contract[].cost).
+            "estimated_cost": cost,
             "margin_amount": margin,
             "margin_pct": _pct(margin, rev),
         })

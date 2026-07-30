@@ -431,7 +431,11 @@ async def run_validated_pipeline(
         if event_bus.get_snapshot(session_id) is not None:
             path = event_bus.persist_snapshot(session_id)
             print(f"Agent log saved to: {path}")
-        await asyncio.to_thread(_persist_available_stage_logs, session_id)
+        await asyncio.to_thread(
+            _persist_available_stage_logs,
+            session_id,
+            finance_data=context.finance_store.get("data"),
+        )
 
 
 async def _emit_blocked(

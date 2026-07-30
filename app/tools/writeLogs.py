@@ -1,7 +1,10 @@
 import json
 import os
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, is_dataclass
+from decimal import Decimal
 from enum import Enum
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Literal
 
@@ -21,6 +24,38 @@ DB_LOG_COLUMNS = {
     "decisionlog": "DecisionLogs",
     "validatorlogs": "ValidatorLogs",
 }
+
+FINANCE_BASELINE_SCHEMA_VERSION = "finance-baseline-v1"
+FINANCE_FORMULA_VERSION = "finance-formulas-v1"
+
+_FINANCE_ORDER_BASELINE_FIELDS = (
+    "order_id",
+    "contract_id",
+    "service_id",
+    "order_date",
+    "due_date",
+    "status",
+    # Keep Finance's source-field name.  ``revenue`` is retained only when a
+    # legacy source actually supplied it; it is never renamed into
+    # ``order_revenue`` here.
+    "order_revenue",
+    "revenue",
+    "estimated_cost",
+)
+_FINANCE_CASHFLOW_BASELINE_FIELDS = (
+    "month",
+    "expected_cash_in",
+    "expected_cash_out",
+    "direct_cost",
+    "opex",
+    "cash_reserve_minimum",
+    "projected_closing_cash",
+)
+_FINANCE_PROFILE_BASELINE_FIELDS = (
+    # ``analyze_margin`` currently reads this field. ``analyze_liquidity`` gets
+    # its reserve threshold from each cashflow row and reads no profile field.
+    "target_gross_margin",
+)
 
 
 def _normalize_log_value(value: Any) -> Any:
@@ -43,6 +78,8 @@ def _json_default(value: Any) -> Any:
         return asdict(value)
     if isinstance(value, Enum):
         return value.value
+    if isinstance(value, Decimal):
+        return int(value) if value == value.to_integral_value() else float(value)
     if isinstance(value, Path):
         return str(value)
     if isinstance(value, BaseModel):
@@ -56,10 +93,156 @@ def _json_safe(value: Any) -> Any:
     )
 
 
+def finance_baseline_hash(baseline_inputs: Mapping[str, Any]) -> str:
+    """Return the canonical digest used to bind a scenario to its baseline."""
+
+    if not isinstance(baseline_inputs, Mapping):
+        raise TypeError("baseline_inputs must be an object")
+    canonical_snapshot = json.dumps(
+        _json_safe(dict(baseline_inputs)),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return f"sha256:{sha256(canonical_snapshot).hexdigest()}"
+
+
+def verify_finance_baseline_snapshot(
+    finance_log: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Validate baseline version and detect any post-persistence modification."""
+
+    if not isinstance(finance_log, Mapping):
+        raise TypeError("finance_log must be an object")
+    baseline_inputs = finance_log.get("baseline_inputs")
+    metadata = finance_log.get("baseline_metadata")
+    if not isinstance(baseline_inputs, Mapping):
+        raise ValueError("FinanceLogs does not contain baseline_inputs")
+    if not isinstance(metadata, Mapping):
+        raise ValueError("FinanceLogs does not contain baseline_metadata")
+    if metadata.get("schema_version") != FINANCE_BASELINE_SCHEMA_VERSION:
+        raise ValueError(
+            "Unsupported Finance baseline schema version: "
+            f"{metadata.get('schema_version')!r}"
+        )
+    if metadata.get("finance_formula_version") != FINANCE_FORMULA_VERSION:
+        raise ValueError(
+            "Unsupported Finance formula version: "
+            f"{metadata.get('finance_formula_version')!r}"
+        )
+    observed_hash = finance_baseline_hash(baseline_inputs)
+    expected_hash = metadata.get("source_snapshot_hash")
+    if observed_hash != expected_hash:
+        raise ValueError(
+            "Finance baseline hash mismatch; the persisted baseline was modified"
+        )
+    return {
+        "schema_version": metadata["schema_version"],
+        "finance_formula_version": metadata["finance_formula_version"],
+        "source_snapshot_hash": observed_hash,
+    }
+
+
+def _project_finance_rows(
+    value: Any,
+    *,
+    fields: tuple[str, ...],
+    identity_field: str,
+) -> list[dict[str, Any]]:
+    """Select crisis-replay fields and make database row order deterministic."""
+    if value is None:
+        return []
+    if (
+        not isinstance(value, Sequence)
+        or isinstance(value, (str, bytes, bytearray))
+    ):
+        raise TypeError(f"Finance baseline section {identity_field!r} must be a list")
+
+    rows: list[dict[str, Any]] = []
+    for index, item in enumerate(value):
+        if not isinstance(item, Mapping):
+            raise TypeError(
+                f"Finance baseline row {identity_field!r}[{index}] must be an object"
+            )
+        # Omit fields that were absent in the source, but preserve explicit null
+        # values because missing and null have different audit meanings.
+        rows.append({
+            field: item[field]
+            for field in fields
+            if field in item
+        })
+    rows.sort(
+        key=lambda row: (
+            str(row.get(identity_field) or ""),
+            json.dumps(
+                _json_safe(row),
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+        )
+    )
+    return _json_safe(rows)
+
+
+def build_finance_baseline_snapshot(
+    finance_data: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Build the durable, minimal Finance input snapshot used by Crisis runs.
+
+    This deliberately excludes invoices, bank transactions, customers and free
+    text notes.  The current margin/liquidity calculators can be replayed from
+    orders, cashflow and the one profile target below. Contracts/services are
+    not copied because those calculators currently do not read their contents.
+    """
+    if not isinstance(finance_data, Mapping):
+        raise TypeError("finance_data must be an object")
+
+    raw_profile = finance_data.get("profile") or {}
+    if not isinstance(raw_profile, Mapping):
+        raise TypeError("Finance baseline profile must be an object")
+
+    baseline_inputs = {
+        "orders": _project_finance_rows(
+            finance_data.get("orders"),
+            fields=_FINANCE_ORDER_BASELINE_FIELDS,
+            identity_field="order_id",
+        ),
+        "cashflow": _project_finance_rows(
+            finance_data.get("cashflow"),
+            fields=_FINANCE_CASHFLOW_BASELINE_FIELDS,
+            identity_field="month",
+        ),
+        "profile": _json_safe({
+            field: raw_profile[field]
+            for field in _FINANCE_PROFILE_BASELINE_FIELDS
+            if field in raw_profile
+        }),
+    }
+    snapshot_hash = finance_baseline_hash(baseline_inputs)
+
+    return {
+        "baseline_inputs": baseline_inputs,
+        "baseline_metadata": {
+            "schema_version": FINANCE_BASELINE_SCHEMA_VERSION,
+            "finance_formula_version": FINANCE_FORMULA_VERSION,
+            "source_snapshot_hash": snapshot_hash,
+            "source": _json_safe(finance_data.get("source")),
+            "scenario": _json_safe(finance_data.get("scenario")),
+            "record_counts": {
+                "orders": len(baseline_inputs["orders"]),
+                "cashflow": len(baseline_inputs["cashflow"]),
+            },
+        },
+    }
+
+
 def build_agent_log_payload(
     session_id: int,
     stage: Literal["finance", "risk", "decision", "validator"],
     response: Any,
+    *,
+    finance_data: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build one stage-owned log from real hook events and its structured output."""
     snapshot = event_bus.get_snapshot(session_id)
@@ -86,7 +269,7 @@ def build_agent_log_payload(
         if event.get("agent") == agent_name
         or event.get("target_agent") == agent_name
     ]
-    return {
+    payload = {
         "session_id": session_id,
         "stage": stage,
         "agent_log": {
@@ -96,6 +279,9 @@ def build_agent_log_payload(
         },
         "response": _json_safe(normalized_response),
     }
+    if stage == "finance" and finance_data is not None:
+        payload.update(build_finance_baseline_snapshot(finance_data))
+    return payload
 
 
 def build_decision_log_payload(run_id: int, response: Any) -> dict[str, Any]:
@@ -310,9 +496,16 @@ def persist_agent_stage_log(
     session_id: int,
     stage: Literal["finance", "risk", "decision", "validator"],
     response: Any,
+    *,
+    finance_data: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Application-owned persistence path; it never depends on an LLM tool call."""
-    payload = build_agent_log_payload(session_id, stage, response)
+    payload = build_agent_log_payload(
+        session_id,
+        stage,
+        response,
+        finance_data=finance_data,
+    )
     if stage == "decision":
         try:
             from app.Agent.state_store import read_approval_state_snapshot
@@ -349,10 +542,13 @@ def fetch_decision_log(session_id: int) -> dict[str, Any] | None:
 __all__ = [
     "build_agent_log_payload",
     "build_decision_log_payload",
+    "build_finance_baseline_snapshot",
+    "finance_baseline_hash",
     "fetch_decision_log",
     "persist_agent_stage_log",
     "read_agent_logs",
     "upsert_agent_logs",
     "upsert_agent_logs_partial",
+    "verify_finance_baseline_snapshot",
     "write_logs",
 ]

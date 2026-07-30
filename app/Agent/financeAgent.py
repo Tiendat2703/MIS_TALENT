@@ -493,7 +493,7 @@ async def run_finance_agent(
     run_log.append({"synthesis_source": source})
 
     # Dựng form yêu cầu bổ sung từ các trường THẬT đang thiếu.
-    form = build_data_request_form(store["validation"], run_id)
+    form = build_data_request_form(store["validation"], str(run_id))
     status = "AWAITING_INPUT" if form.fields else "COMPLETE"
     if form.fields:
         await _emit(run_id, {"type": "data_request_required", "agent": "Finance_Agent",
@@ -516,12 +516,15 @@ async def run_finance_agent(
         from app.database.context_store import insert_finance_pack
         from app.schema.handoff_packs import FinanceBatchPack
         from app.service.finance_handoff import build_finance_handoff
+        from app.tools.writeLogs import build_finance_baseline_snapshot
 
         handoff_pack = build_finance_handoff(contract_id, pack, store["data"])
+        baseline_snapshot = build_finance_baseline_snapshot(store["data"])
         persisted_finance_pack = FinanceBatchPack(
             contract_ids=[contract_id],
             packs=[handoff_pack],
             portfolio_analysis=pack.model_dump(mode="json"),
+            **baseline_snapshot,
         )
         insert_finance_pack(run_id, persisted_finance_pack)
 
@@ -536,7 +539,12 @@ async def run_finance_agent(
         try:
             from app.tools.writeLogs import persist_agent_stage_log
 
-            persist_agent_stage_log(run_id, "finance", persisted_finance_pack)
+            persist_agent_stage_log(
+                run_id,
+                "finance",
+                persisted_finance_pack,
+                finance_data=store["data"],
+            )
         except Exception as exc:
             print(f"[finance] Could not persist FinanceLogs: {type(exc).__name__}: {exc}")
     return pack

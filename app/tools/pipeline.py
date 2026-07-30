@@ -17,6 +17,7 @@ from app.schema.financeAgent import FinanceSynthesis
 from app.schema.handoff_packs import FinanceBatchPack, RiskBatchPack
 from app.tools.FinanceAgent.data_request import build_data_request_form
 from app.tools.RiskAgent.BuildRiskReport import build_risk_pack_impl
+from app.tools.writeLogs import build_finance_baseline_snapshot
 
 
 def _require_session(context: AppContext, session_id: int) -> None:
@@ -78,10 +79,12 @@ async def prepare_finance_handoff(
         build_finance_handoff(contract_id, analysis, store["data"])
         for contract_id in contract_ids
     ]
+    baseline_snapshot = build_finance_baseline_snapshot(store["data"])
     finance_pack = FinanceBatchPack(
         contract_ids=contract_ids,
         packs=packs,
         portfolio_analysis=analysis.model_dump(mode="json"),
+        **baseline_snapshot,
     )
     await asyncio.to_thread(insert_finance_pack, session_id, finance_pack)
     store["analysis_pack"] = analysis

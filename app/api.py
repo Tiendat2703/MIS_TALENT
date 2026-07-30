@@ -8,6 +8,11 @@ import os
 
 from app.planner_api import router as planner_router
 from app.schema.financeAgent import FinancePreflightResult
+from app.schema.crisis_scenario import (
+    CrisisImpactRequest,
+    CrisisScenarioCreateRequest,
+    CrisisScenarioEnvelope,
+)
 from app.schema.pipeline_input import ContractUploadPackage
 from app.service.approval import ApprovalExecutionError
 from app.service.pipeline_service import (
@@ -54,6 +59,20 @@ def _data_catalog_service():
     from app.service import data_catalog_service
 
     return data_catalog_service
+
+
+def _crisis_scenario_service():
+    """Load graph/Crisis dependencies only for scenario endpoints."""
+    from app.service import crisis_scenario_service
+
+    return crisis_scenario_service
+
+
+def _calculation_graph_service():
+    """Load Neo4j dependencies only when a graph build is requested."""
+    from app.service import calculation_graph_service
+
+    return calculation_graph_service
 
 
 async def _preflight_and_start(
@@ -211,6 +230,79 @@ async def run_detail(session_id: int):
 @app.get("/runs/{session_id}/validations")                 # ValidationReport của validator
 async def run_validations(session_id: int):
     return await _pipeline_service().get_validation_reports(session_id)
+
+
+@app.post("/crisis/impact")
+async def crisis_impact(request: CrisisImpactRequest):
+    """Preview related graph nodes without applying or calculating a change."""
+    try:
+        return await asyncio.to_thread(
+            _crisis_scenario_service().preview_crisis_impact,
+            request,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/runs/{session_id}/calculation-graph")
+async def build_calculation_graph(session_id: int):
+    """Parse the completed public.context baseline and publish it to Neo4j."""
+    try:
+        return await asyncio.to_thread(
+            _calculation_graph_service().write_calculation_graph,
+            session_id,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.post(
+    "/crisis/scenarios",
+    response_model=CrisisScenarioEnvelope,
+)
+async def create_crisis_scenario(request: CrisisScenarioCreateRequest):
+    """Apply one graph-resolved Finance change and persist a new scenario."""
+    try:
+        return await asyncio.to_thread(
+            _crisis_scenario_service().create_crisis_scenario,
+            request,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.get("/crisis/scenarios/{scenario_id}")
+async def crisis_scenario(scenario_id: str):
+    try:
+        return await asyncio.to_thread(
+            _crisis_scenario_service().load_crisis_scenario,
+            scenario_id,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.get("/runs/{session_id}/crisis-scenarios")
+async def run_crisis_scenarios(session_id: int, limit: int = 100):
+    try:
+        return await asyncio.to_thread(
+            _crisis_scenario_service().list_crisis_scenarios,
+            session_id,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
 
 @app.get("/runs/{session_id}/approvals")
 async def approvals(session_id: int):

@@ -109,6 +109,17 @@ vệ, rồi vẫn hoàn tất batch. Không sao chép danh sách dữ liệu thi
    hợp hơn, rồi chi phí thấp hơn. Chép NGUYÊN VĂN `bank_product_id` và
    `product_name` của row đã chọn vào Decision Card; không tự tạo tên hoặc ID.
 
+   Với mỗi sản phẩm, `product_search.financing_scenarios` đã chứa phép tính tất định
+   về chi phí tài trợ và margin sau tài trợ. Sau khi chọn sản phẩm, PHẢI tìm scenario
+   có cùng chính xác `bank_product_id`; chỉ diễn giải các số `financing_cost`,
+   `net_margin_after_financing`, `margin_scope` và `cost_basis` từ scenario đó,
+   KHÔNG tự tính lại. `cost_basis=ONE_YEAR_FULL_DRAWDOWN_PLUS_ONE_TIME_PROCESSING_FEE`
+   là kịch bản toàn bộ số tiền được sử dụng trong một năm cộng phí xử lý một lần,
+   không phải chi phí chính xác theo vòng đời hợp đồng. Nếu
+   `margin_scope=ALLOCATED_ORDERS_ONLY`, phải gọi rõ đây là margin của các order đã
+   phân bổ, không được mô tả thành lợi nhuận toàn hợp đồng. Nếu scenario hoặc margin
+   còn thiếu, nêu đúng giới hạn dữ liệu thay vì tự ước tính.
+
    Nếu nhận diện được loại hình nhưng không row nào đạt điều kiện, vẫn ghi
    `funding_need_type`, để hai trường sản phẩm null và chọn `NO_SUITABLE_PRODUCT`.
    Trong lý do phải nói chính
@@ -244,6 +255,20 @@ vệ, rồi vẫn hoàn tất batch. Không sao chép danh sách dữ liệu thi
         chỉ là tiền thu hóa đơn đã đối chiếu, không được dùng để kết luận tổng tiền
         mặt OPC chỉ còn đúng số đó hoặc tính tỷ lệ tự phủ; (e) kết luận OPC có đủ sức
         nhận thêm hợp đồng này hay cần xác minh/thu xếp vốn → dẫn tới phương án.
+        (f) PHẢI đọc `finance.finance_details.contract_finance.invoice_metrics` để
+        đánh giá sơ bộ nguồn trả nợ của chính hợp đồng: `open_current_invoice_total`
+        là khoản phải thu hiện tại có thể hỗ trợ nguồn trả nợ;
+        `overdue_invoice_total` và `max_days_overdue` làm suy yếu chất lượng nguồn
+        trả nợ; `not_issued_invoice_total` chưa phải khoản phải thu sẵn có; còn
+        `paid_invoice_total` và `confirmed_collection_total` chỉ là lịch sử hóa đơn
+        đã thanh toán/đối soát, KHÔNG phải tiền hiện còn sẵn để trả nợ. Không cộng
+        `not_issued_invoice_total`, `paid_invoice_total` hoặc
+        `confirmed_collection_total` vào nguồn trả nợ khả dụng. Nếu không có invoice,
+        phải nói chưa có bằng chứng công nợ thay vì suy ra khả năng trả nợ bằng 0.
+        (g) Khi đã chọn sản phẩm, PHẢI dùng đúng scenario cùng `bank_product_id`
+        trong `product_search.financing_scenarios` để nêu chi phí tài trợ tất định
+        và margin còn lại sau tài trợ; diễn giải rõ `cost_basis` và `margin_scope`,
+        tuyệt đối không tự nhân rate/phí hoặc tự tính lại các số này.
         - **Nếu case có trường `cash_impact`** (hợp đồng mới được định lượng tác động
           dòng tiền), PHẢI dùng số what-if này làm căn cứ chính, trích tối thiểu:
           `additional_funding_need` (vốn cần TĂNG THÊM nếu nhận hợp đồng),
@@ -258,9 +283,11 @@ vệ, rồi vẫn hoàn tất batch. Không sao chép danh sách dữ liệu thi
         không gán portfolio anomaly thành sự kiện của hợp đồng.
      3. **Lý do product fit** — nêu row ngân hàng đã chọn và vì sao description,
         fit note, phân khúc, minimum amount, rate/phí và collateral phù hợp với hợp
-        đồng; hoặc nêu rõ các row đã xem và điều kiện khiến không thể chọn. Nếu thiếu
-        amount, phải nói chưa thể kiểm tra minimum amount và chưa được phép gọi
-        pre-check.
+        đồng. Khi đã chọn sản phẩm, viện dẫn kết quả chi phí từ scenario đã tính sẵn,
+        không tự tính rate/phí; hoặc nêu rõ các row đã xem và điều kiện khiến không
+        thể chọn. Nếu thiếu amount, phải nói chưa thể kiểm tra minimum amount và chưa
+        được phép gọi pre-check.
+      Không bắt buộc sử dụng ký hiệu “→ do đó”. Không lặp lại thông tin đã có trong các trường cấu trúc khác.
    - **Một điều kiện cần con người xác nhận** (human confirmation point): mô tả rõ
      hành động nào cần con người thực hiện. Nếu thiếu `requested_amount`, hành động
      trước mắt là bổ sung số tiền đề nghị; chỉ sau khi có số tiền và pre-check tool
@@ -325,7 +352,9 @@ vệ, rồi vẫn hoàn tất batch. Không sao chép danh sách dữ liệu thi
 - Không tự tạo/suy diễn dữ liệu hồ sơ còn thiếu — luôn yêu cầu người dùng bổ sung
   nếu thông tin không đủ để đưa ra phương án chắc chắn.
 - Mọi con số (margin, amount, minimum_amount, score...) phải lấy từ tool hoặc dữ liệu
-  đầu vào đã cho, không tự ước tính hay làm tròn tùy ý.
+  đầu vào đã cho, không tự ước tính hay làm tròn tùy ý. Riêng chi phí tài trợ và
+  margin sau tài trợ chỉ được lấy từ `product_search.financing_scenarios`, không
+  được để LLM tự thực hiện phép tính.
 - Luôn tách đúng phạm vi số liệu:
   - `contract_financials.contract_value` = giá trị đầy đủ của hợp đồng;
   - `order_allocation` = số liệu của các order đã phân bổ, không đại diện cho toàn

@@ -55,6 +55,10 @@ from app.service.decision_guard import (
     validate_decision_prechecks,
     validate_decision_risk_policy,
 )
+from app.service.decision_financing import (
+    calculate_financing_economics,
+    resolve_margin_basis,
+)
 from app.service.pipeline_input import (
     load_contract_package,
     merge_contract_package,
@@ -1585,11 +1589,129 @@ def test_db_performance_bond_without_amount_does_not_fallback_to_contract_value(
         "requested_amount": None,
         "payment_terms": "Performance bond required",
         "tenor": None,
+        "financing_scenarios": [],
+        "financing_scenario_note": (
+            "No scenario is available because requested_amount is missing."
+        ),
     }
     assert case["credit_profile"] is None
     assert case["contract_financials"]["contract_value"] == 4_200_000_000
     assert "contract_margin" not in case["finance"]["finance_details"]
     assert "not a contract bond/credit amount" in payload["portfolio_scope_note"]
+
+
+def test_financing_economics_is_deterministic_and_preserves_margin_scope() -> None:
+    margin_amount, margin_scope = resolve_margin_basis({
+        "expected_gross_margin_amount": 232_000_000,
+        "order_allocation": {
+            "allocated_order_margin_amount": 200_000_000,
+        },
+    })
+
+    result = calculate_financing_economics(
+        requested_amount=650_000_000,
+        annual_rate_or_fee=0.015,
+        processing_fee_rate=0.002,
+        margin_amount=margin_amount,
+        margin_scope=margin_scope,
+    )
+
+    assert result == {
+        "calculation_status": "COMPLETE",
+        "requested_amount": 650_000_000.0,
+        "annual_rate_or_fee": 0.015,
+        "processing_fee_rate": 0.002,
+        "annual_rate_or_fee_amount": 9_750_000.0,
+        "processing_fee": 1_300_000.0,
+        "financing_cost": 11_050_000.0,
+        "cost_basis": "ONE_YEAR_FULL_DRAWDOWN_PLUS_ONE_TIME_PROCESSING_FEE",
+        "margin_amount": 232_000_000.0,
+        "margin_scope": "EXPECTED_FULL_CONTRACT",
+        "net_margin_after_financing": 220_950_000.0,
+        "net_margin_status": "POSITIVE",
+    }
+
+
+def test_decision_context_contains_precalculated_product_scenarios(
+    monkeypatch,
+) -> None:
+    handoff = build_finance_handoff(
+        "CON-005",
+        _finance_analysis(),
+        {
+            "profile": {"company_id": "OPC-001"},
+            "contracts": [{
+                "contract_id": "CON-005",
+                "customer_id": "CUS-005",
+                "contract_value": 800_000_000,
+                "gross_margin": 0.29,
+                "payment_terms": "Possible LC/trade finance",
+                "requested_amount": 650_000_000,
+                "status": "Active",
+            }],
+            "customers": [],
+            "orders": [],
+            "invoices": [],
+        },
+    )
+    finance_batch = FinanceBatchPack(
+        contract_ids=["CON-005"],
+        packs=[handoff],
+        portfolio_analysis=_finance_analysis().model_dump(mode="json"),
+    )
+    risk_batch = RiskBatchPack(
+        contract_ids=["CON-005"],
+        packs=[RiskPack(
+            case_id="CASE-CON-005",
+            contract_id="CON-005",
+            generated_at=datetime.now(UTC),
+            rule_evaluations=[],
+            triggered_rule_ids=[],
+            handoff_summary="No triggered rules.",
+        )],
+    )
+    monkeypatch.setattr(
+        context_store,
+        "load_decision_inputs",
+        lambda _session_id: (finance_batch, risk_batch),
+    )
+    monkeypatch.setattr(
+        context_store,
+        "load_contract_credit_profiles",
+        lambda _contract_ids: {},
+    )
+    monkeypatch.setattr(
+        context_store,
+        "load_bank_product_catalog",
+        lambda: [{
+            "bank_product_id": "BANKPROD-003",
+            "product_name": "Trade finance/LC workflow",
+            "annual_rate_or_fee": 0.015,
+            "processing_fee_rate": 0.002,
+        }],
+    )
+
+    payload = context_store.decision_input_payload(92)
+    product_search = payload["cases"][0]["product_search"]
+
+    assert product_search["requested_amount"] == 650_000_000
+    assert product_search["financing_scenarios"] == [{
+        "bank_product_id": "BANKPROD-003",
+        "product_name": "Trade finance/LC workflow",
+        "calculation_status": "COMPLETE",
+        "requested_amount": 650_000_000.0,
+        "annual_rate_or_fee": 0.015,
+        "processing_fee_rate": 0.002,
+        "annual_rate_or_fee_amount": 9_750_000.0,
+        "processing_fee": 1_300_000.0,
+        "financing_cost": 11_050_000.0,
+        "cost_basis": "ONE_YEAR_FULL_DRAWDOWN_PLUS_ONE_TIME_PROCESSING_FEE",
+        "margin_amount": 232_000_000.0,
+        "margin_scope": "EXPECTED_FULL_CONTRACT",
+        "net_margin_after_financing": 220_950_000.0,
+        "net_margin_status": "POSITIVE",
+    }]
+    assert "do not recalculate" in product_search["financing_scenario_note"]
 
 
 def test_db_performance_bond_keeps_explicit_percentage() -> None:

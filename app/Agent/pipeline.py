@@ -116,7 +116,11 @@ def build_pipeline_agents():
     return finance_agent, risk_agent, decision_agent
 
 
-def _persist_available_stage_logs(session_id: int) -> None:
+def _persist_available_stage_logs(
+    session_id: int,
+    *,
+    finance_data: dict[str, Any] | None = None,
+) -> None:
     """Best-effort DB logging; local event snapshots remain authoritative on error."""
     snapshot = event_bus.get_snapshot(session_id) or {}
     outputs: dict[str, Any] = {}
@@ -154,7 +158,12 @@ def _persist_available_stage_logs(session_id: int) -> None:
             "message": "Stage ended before its handoff pack was persisted.",
         }
         try:
-            persist_agent_stage_log(session_id, stage, output)
+            persist_agent_stage_log(
+                session_id,
+                stage,
+                output,
+                finance_data=finance_data if stage == "finance" else None,
+            )
         except Exception as exc:
             print(
                 f"[pipeline] Could not persist {stage} log: "
@@ -404,7 +413,11 @@ async def run_pipeline(
         if event_bus.get_snapshot(session_id) is not None:
             path = event_bus.persist_snapshot(session_id)
             print(f"Agent log saved to: {path}")
-        await asyncio.to_thread(_persist_available_stage_logs, session_id)
+        await asyncio.to_thread(
+            _persist_available_stage_logs,
+            session_id,
+            finance_data=context.finance_store.get("data"),
+        )
 
 
 async def _main() -> None:

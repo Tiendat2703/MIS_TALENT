@@ -63,6 +63,8 @@ async def main(
     *,
     validation_feedback: Sequence[dict[str, Any]] = (),
     attempt: int = 1,
+    source_data: dict[str, Any] | None = None,
+    reference_date=None,
 ) -> RiskBatchPack:
     """Run Risk for an existing Finance context row."""
     validate_pipeline_schema()
@@ -91,7 +93,14 @@ async def main(
             else None
         ),
         contract_ids=finance_pack.contract_ids,
+        reference_date=(
+            reference_date.isoformat()
+            if hasattr(reference_date, "isoformat")
+            else reference_date
+        ),
     )
+    if source_data is not None:
+        context.finance_store["data"] = source_data
     result = await Runner.run(
         get_risk_agent(),
         input=agent_input,

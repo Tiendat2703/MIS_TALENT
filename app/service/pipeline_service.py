@@ -131,7 +131,13 @@ async def start_validated_pipeline_run(
 
     task = asyncio.create_task(_runner(), name=f"validated-pipeline-{session_id}")
     _RUNS[session_id] = task
-    task.add_done_callback(lambda finished: _on_run_done(session_id, finished))
+    task.add_done_callback(
+        lambda finished: _on_run_done(
+            session_id,
+            finished,
+            scenario=scenario,
+        )
+    )
 
     return {
         "session_id": session_id,
@@ -141,13 +147,42 @@ async def start_validated_pipeline_run(
     }
 
 
-def _on_run_done(session_id: int, task: asyncio.Task) -> None:
+def _on_run_done(
+    session_id: int,
+    task: asyncio.Task,
+    *,
+    scenario: str | None = None,
+) -> None:
     # Đọc exception để không bị "Task exception was never retrieved"; lỗi thật đã được
     # run_pipeline emit thành event run_error cho dashboard.
-    if not task.cancelled():
-        exc = task.exception()
-        if exc is not None:
-            print(f"[pipeline-service] run {session_id} failed: {type(exc).__name__}: {exc}")
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        print(f"[pipeline-service] run {session_id} failed: {type(exc).__name__}: {exc}")
+    if scenario is not None:
+        from app.database.crisis_change_audit_store import (
+            update_scenario_execution,
+        )
+
+        async def _update_audit() -> None:
+            try:
+                await asyncio.to_thread(
+                    update_scenario_execution,
+                    scenario,
+                    status="FAILED" if exc is not None else "COMPLETE",
+                    after_session_id=session_id,
+                    error_message=(
+                        f"{type(exc).__name__}: {exc}" if exc is not None else None
+                    ),
+                )
+            except Exception as audit_exc:
+                print(
+                    "[pipeline-service] could not update crisis audit "
+                    f"{scenario}: {type(audit_exc).__name__}: {audit_exc}"
+                )
+
+        asyncio.create_task(_update_audit())
 
 
 async def run_pipeline_and_wait(

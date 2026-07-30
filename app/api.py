@@ -8,6 +8,7 @@ import os
 
 from app.planner_api import router as planner_router
 from app.schema.financeAgent import FinancePreflightResult
+from app.schema.plannerAgent import CrisisChangeAuditRecord
 from app.schema.crisis_scenario import (
     CrisisImpactRequest,
     CrisisScenarioCreateRequest,
@@ -286,6 +287,24 @@ async def crisis_scenario(scenario_id: str):
             _crisis_scenario_service().load_crisis_scenario,
             scenario_id,
         )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.get(
+    "/crisis/scenarios/{scenario_id}/changes",
+    response_model=list[CrisisChangeAuditRecord],
+)
+async def crisis_scenario_changes(scenario_id: str):
+    from app.database.crisis_change_audit_store import list_change_audits
+
+    try:
+        rows = await asyncio.to_thread(list_change_audits, scenario_id)
+        if not rows:
+            raise LookupError(f"Crisis audit not found: {scenario_id}")
+        return rows
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:

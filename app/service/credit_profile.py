@@ -101,6 +101,30 @@ def load_contract_credit_profiles(
     return map_credit_profiles_to_contracts(profiles, contract_ids)
 
 
+def parse_credit_profile_overrides(
+    value: Any,
+    contract_ids: Sequence[str],
+) -> dict[str, CreditProfile]:
+    """Validate run-local profiles without reading or mutating master data."""
+
+    if value is None:
+        return {}
+    if isinstance(value, Mapping):
+        result: dict[str, CreditProfile] = {}
+        for contract_id, payload in value.items():
+            normalized_id = str(contract_id)
+            if normalized_id not in contract_ids:
+                raise ValueError(
+                    f"credit profile override is outside run scope: {normalized_id}"
+                )
+            result[normalized_id] = CreditProfile.model_validate(payload)
+        return result
+    if not isinstance(value, list):
+        raise ValueError("credit_profiles scenario input must be a list or object")
+    profiles = [CreditProfile.model_validate(item) for item in value]
+    return map_credit_profiles_to_contracts(profiles, contract_ids)
+
+
 def _field(finance: Mapping[str, Any] | Any, name: str) -> Any:
     if isinstance(finance, Mapping):
         return finance.get(name)
@@ -238,6 +262,7 @@ __all__ = [
     "load_contract_credit_profiles",
     "map_credit_profiles_to_contracts",
     "normalize_credit_request_type",
+    "parse_credit_profile_overrides",
     "referenced_contract_ids",
     "resolve_contract_funding_need",
 ]

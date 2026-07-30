@@ -9,6 +9,7 @@ from enum import Enum
 from typing import Any
 
 from pydantic import BaseModel
+from psycopg2.extras import Json
 
 from app.database.repository import query_db, transaction_cursor
 
@@ -126,6 +127,7 @@ def save_crisis_scenario(
     request_payload: Any,
     result_payload: Any,
     status: str = "COMPLETE",
+    audit_rows: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Append one immutable comparison to the baseline context row.
 
@@ -138,6 +140,12 @@ def save_crisis_scenario(
     normalized_graph_id = _required_text(graph_id, "graph_id")
     normalized_status = _required_text(status, "status").upper()
     normalized_session_id = _positive_session_id(baseline_session_id)
+    safe_result = _json_safe(result_payload)
+    changed_path = (
+        "result_payload.scenario_inputs"
+        if isinstance(safe_result, dict) and "scenario_inputs" in safe_result
+        else "result_payload.finance_result.scenario_inputs"
+    )
     entry = {
         "scenario_id": normalized_scenario_id,
         "baseline_session_id": normalized_session_id,
@@ -146,12 +154,10 @@ def save_crisis_scenario(
         "created_at": _created_at(result_payload),
         "comparison": {
             "baseline_path": "finance_pack.baseline_inputs",
-            "changed_path": (
-                "result_payload.finance_result.scenario_inputs"
-            ),
+            "changed_path": changed_path,
         },
         "request_payload": _json_safe(request_payload),
-        "result_payload": _json_safe(result_payload),
+        "result_payload": safe_result,
     }
 
     with transaction_cursor() as cursor:
@@ -199,6 +205,45 @@ def save_crisis_scenario(
         updated = cursor.fetchone()
         if updated is None:
             raise RuntimeError("FinanceChange update returned no row")
+        if audit_rows:
+            cursor.executemany(
+                """
+                INSERT INTO planner_private.crisis_change_audit (
+                    scenario_id, draft_id, baseline_session_id, contract_id,
+                    change_id, crisis_field, business_field, target_table,
+                    target_record_id, target_column, operation, unit,
+                    requested_value, before_value, after_value, source_text,
+                    parse_confidence, baseline_hash, execution_status
+                )
+                VALUES (
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s, %s, %s, %s, 'RUNNING'
+                )
+                """,
+                [
+                    (
+                        normalized_scenario_id,
+                        row["draft_id"],
+                        normalized_session_id,
+                        row["contract_id"],
+                        row["change_id"],
+                        row["crisis_field"],
+                        row["business_field"],
+                        row["target_table"],
+                        row["target_record_id"],
+                        row["target_column"],
+                        row["operation"],
+                        row.get("unit"),
+                        Json(_json_safe(row.get("requested_value"))),
+                        Json(_json_safe(row.get("before_value"))),
+                        Json(_json_safe(row.get("after_value"))),
+                        row["source_text"],
+                        row["parse_confidence"],
+                        row["baseline_hash"],
+                    )
+                    for row in audit_rows
+                ],
+            )
     return entry
 
 
@@ -228,6 +273,23 @@ def load_crisis_scenario(scenario_id: str) -> dict[str, Any]:
     return matches[0]
 
 
+def load_crisis_scenario_inputs(scenario_id: str) -> dict[str, Any]:
+    """Return the immutable run-local data snapshot stored for a scenario."""
+
+    entry = load_crisis_scenario(scenario_id)
+    result = entry.get("result_payload")
+    if not isinstance(result, dict):
+        raise ValueError("Crisis scenario result_payload must be an object")
+    inputs = result.get("scenario_inputs")
+    if inputs is None:
+        finance = result.get("finance_result")
+        if isinstance(finance, dict):
+            inputs = finance.get("scenario_inputs")
+    if not isinstance(inputs, dict):
+        raise ValueError("Crisis scenario does not contain scenario_inputs")
+    return _json_safe(inputs)
+
+
 def list_crisis_scenarios(
     baseline_session_id: int,
     *,
@@ -255,5 +317,6 @@ __all__ = [
     "FINANCE_CHANGE_SCHEMA_VERSION",
     "list_crisis_scenarios",
     "load_crisis_scenario",
+    "load_crisis_scenario_inputs",
     "save_crisis_scenario",
 ]

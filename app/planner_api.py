@@ -12,8 +12,10 @@ from app.schema.plannerAgent import (
     CrisisPlannerOutput,
     PlannerChatRequest,
     PlannerChatResponse,
+    PlannerExecuteRequest,
     PlannerMessageRequest,
     PlannerResetResponse,
+    PlannerScenarioExecutionResult,
 )
 
 router = APIRouter(prefix="/planner", tags=["crisis-planner"])
@@ -113,6 +115,27 @@ async def confirm_draft(draft_id: str) -> CrisisPlannerOutput:
     service = _planner_service()
     try:
         return await service.confirm_planner_draft(draft_id)
+    except Exception as exc:
+        _raise_service_error(service, exc)
+        raise
+
+
+@router.post(
+    "/drafts/{draft_id}/execute",
+    response_model=PlannerScenarioExecutionResult,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def execute_draft(
+    draft_id: str,
+    payload: PlannerExecuteRequest,
+) -> PlannerScenarioExecutionResult:
+    service = _planner_service()
+    try:
+        return await service.execute_planner_draft(
+            draft_id,
+            baseline_session_id=payload.baseline_session_id,
+            reference_date=payload.reference_date,
+        )
     except Exception as exc:
         _raise_service_error(service, exc)
         raise

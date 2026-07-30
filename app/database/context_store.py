@@ -299,7 +299,12 @@ def save_risk_pack(session_id: int, risk_pack: RiskBatchPack) -> None:
         )
 
 
-def save_decision_pack(session_id: int, decision_pack: DecisionBatchOutput) -> None:
+def save_decision_pack(
+    session_id: int,
+    decision_pack: DecisionBatchOutput,
+    *,
+    credit_profiles_override: dict[str, Any] | None = None,
+) -> None:
     record = load_pipeline_context(session_id)
     finance_pack = record.finance_pack
     expected_contract_ids = finance_pack.contract_ids
@@ -314,7 +319,11 @@ def save_decision_pack(session_id: int, decision_pack: DecisionBatchOutput) -> N
         validate_decision_risk_policy,
     )
 
-    credit_profiles = load_contract_credit_profiles(finance_pack.contract_ids)
+    credit_profiles = (
+        credit_profiles_override
+        if credit_profiles_override is not None
+        else load_contract_credit_profiles(finance_pack.contract_ids)
+    )
     validate_decision_finance_consistency(
         decision_pack,
         finance_pack,
@@ -337,10 +346,18 @@ def save_decision_pack(session_id: int, decision_pack: DecisionBatchOutput) -> N
         raise LookupError(f"Context {session_id} is not ready for a DecisionPack")
 
 
-def decision_input_payload(session_id: int) -> dict[str, Any]:
+def decision_input_payload(
+    session_id: int,
+    *,
+    credit_profiles_override: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     finance_pack, risk_pack = load_decision_inputs(session_id)
     risk_by_contract = {pack.contract_id: pack for pack in risk_pack.packs}
-    credit_profiles = load_contract_credit_profiles(finance_pack.contract_ids)
+    credit_profiles = (
+        credit_profiles_override
+        if credit_profiles_override is not None
+        else load_contract_credit_profiles(finance_pack.contract_ids)
+    )
     product_catalog: list[dict[str, Any]] | None = None
     portfolio_finance = deepcopy(finance_pack.portfolio_analysis)
     reconciliation = portfolio_finance.get("bank_reconciliation_summary")

@@ -287,6 +287,52 @@ class PlannerResetResponse(StrictModel):
     reset: Literal[True] = True
 
 
+PlannerExecutionStatus = Literal["RUNNING", "COMPLETE", "FAILED"]
+
+
+class PlannerExecuteRequest(StrictModel):
+    """Minimal execution input; changes always come from the confirmed draft."""
+
+    baseline_session_id: int = Field(gt=0)
+    reference_date: date | None = None
+
+
+class PlannerScenarioExecutionResult(StrictModel):
+    draft_id: str = Field(min_length=1, max_length=100)
+    scenario_id: str = Field(min_length=1, max_length=100)
+    baseline_session_id: int = Field(gt=0)
+    after_session_id: int = Field(gt=0)
+    status: PlannerExecutionStatus
+    tool_called: Literal["create_crisis_scenario"] = "create_crisis_scenario"
+
+
+class CrisisChangeAuditRecord(StrictModel):
+    audit_id: int = Field(gt=0)
+    scenario_id: str
+    draft_id: str
+    baseline_session_id: int = Field(gt=0)
+    after_session_id: int | None = Field(default=None, gt=0)
+    contract_id: str
+    change_id: str
+    crisis_field: str
+    business_field: str
+    target_table: str
+    target_record_id: str
+    target_column: str
+    operation: str
+    unit: str | None = None
+    requested_value: object
+    before_value: object
+    after_value: object
+    source_text: str
+    parse_confidence: float = Field(ge=0, le=1)
+    baseline_hash: str
+    execution_status: PlannerExecutionStatus
+    error_message: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
 __all__ = [
     "ChangeCategory",
     "ChangeOperation",
@@ -299,6 +345,10 @@ __all__ = [
     "CrisisPlannerOutput",
     "PlannerChatRequest",
     "PlannerChatResponse",
+    "PlannerExecuteRequest",
+    "PlannerExecutionStatus",
+    "PlannerScenarioExecutionResult",
+    "CrisisChangeAuditRecord",
     "PlannerContractPayload",
     "PlannerContractCandidate",
     "PlannerContractBaseline",

@@ -12,6 +12,7 @@ from app.Agent.plannerAgent import (
     get_planner_service_tier,
     run_planner_agent,
     run_planner_bootstrap,
+    run_planner_execution,
 )
 from app.database import planner_store
 from app.database.repository import query_db
@@ -19,6 +20,7 @@ from app.schema.plannerAgent import (
     CrisisPlannerOutput,
     PlannerChatResponse,
     PlannerContractCandidate,
+    PlannerScenarioExecutionResult,
 )
 from app.service.credit_profile import load_contract_credit_profiles
 from app.service.planner.baseline import load_contract_baseline
@@ -222,6 +224,26 @@ async def confirm_planner_draft(draft_id: str) -> CrisisPlannerOutput:
     ).output
 
 
+async def execute_planner_draft(
+    draft_id: str,
+    *,
+    baseline_session_id: int,
+    reference_date,
+) -> PlannerScenarioExecutionResult:
+    """Run the isolated post-confirmation Planner tool turn."""
+
+    draft = await _workflow().load_draft(draft_id)
+    if draft.output.status != "CONFIRMED":
+        raise PlannerDraftConflictError(
+            "draft must be CONFIRMED before scenario execution"
+        )
+    return await run_planner_execution(
+        draft_id=draft_id,
+        baseline_session_id=baseline_session_id,
+        reference_date=reference_date,
+    )
+
+
 async def reset_planner_draft(draft_id: str) -> None:
     """Delete one draft and its cascaded session items."""
 
@@ -243,6 +265,7 @@ __all__ = [
     "clear_planner_contract_catalog_cache",
     "confirm_planner_draft",
     "create_planner_draft",
+    "execute_planner_draft",
     "get_cached_planner_contract_catalog",
     "get_planner_draft",
     "load_planner_baseline",

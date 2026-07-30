@@ -15,6 +15,7 @@ from app.database.context_store import (
 )
 from app.schema.financeAgent import FinanceSynthesis
 from app.schema.handoff_packs import FinanceBatchPack, RiskBatchPack
+from app.schema.risk_db_models import BankTransaction, OrderRecord
 from app.tools.FinanceAgent.data_request import build_data_request_form
 from app.tools.RiskAgent.BuildRiskReport import build_risk_pack_impl
 from app.tools.writeLogs import build_finance_baseline_snapshot
@@ -25,6 +26,46 @@ def _require_session(context: AppContext, session_id: int) -> None:
         raise PermissionError(
             "Handoff session_id does not match the Runner application context"
         )
+
+
+def _risk_source_from_run_data(
+    data: dict,
+    finance_pack,
+    reference_date: str | None,
+) -> dict:
+    bank_fields = set(BankTransaction.model_fields)
+    order_fields = set(OrderRecord.model_fields)
+    bank_rows = [
+        BankTransaction.model_validate({
+            key: value for key, value in row.items() if key in bank_fields
+        })
+        for row in data.get("bank_txn", [])
+    ]
+    source_ids = {str(value) for value in finance_pack.source_record_ids}
+    invoice_ids = {
+        value for value in source_ids if value.upper().startswith("INV-")
+    }
+    contract_bank_rows = [
+        row for row in bank_rows
+        if row.txn_id in source_ids
+        or any(
+            invoice_id.casefold() in str(row.description or "").casefold()
+            for invoice_id in invoice_ids
+        )
+    ]
+    orders = [
+        OrderRecord.model_validate({
+            key: value for key, value in row.items() if key in order_fields
+        })
+        for row in data.get("orders", [])
+        if str(row.get("contract_id")) == finance_pack.contract_id
+    ]
+    return {
+        "bank_transactions": contract_bank_rows,
+        "portfolio_bank_transactions": bank_rows,
+        "orders": orders,
+        "reference_date": reference_date,
+    }
 
 
 @function_tool
@@ -108,8 +149,21 @@ async def process_risk_context(
     """Load Finance by id, build Risk deterministically, and persist Risk by id."""
     _require_session(context.context, session_id)
     finance_pack = await asyncio.to_thread(load_finance_pack, session_id)
+    source_data = context.context.finance_store.get("data")
     risk_packs = [
-        await asyncio.to_thread(build_risk_pack_impl, pack)
+        await asyncio.to_thread(
+            build_risk_pack_impl,
+            pack,
+            (
+                _risk_source_from_run_data(
+                    source_data,
+                    pack,
+                    context.context.reference_date,
+                )
+                if isinstance(source_data, dict)
+                else None
+            ),
+        )
         for pack in finance_pack.packs
     ]
     risk_pack = RiskBatchPack(
@@ -130,7 +184,22 @@ async def load_decision_context(
 ) -> dict:
     """Load Finance/Risk and resolve contract amounts from Credit Profile first."""
     _require_session(context.context, session_id)
-    return await asyncio.to_thread(decision_input_payload, session_id)
+    from app.service.credit_profile import parse_credit_profile_overrides
+
+    source_data = context.context.finance_store.get("data")
+    overrides = (
+        parse_credit_profile_overrides(
+            source_data.get("credit_profiles"),
+            context.context.contract_ids,
+        )
+        if isinstance(source_data, dict) and "credit_profiles" in source_data
+        else None
+    )
+    return await asyncio.to_thread(
+        decision_input_payload,
+        session_id,
+        credit_profiles_override=overrides,
+    )
 
 
 __all__ = [

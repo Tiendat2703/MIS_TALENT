@@ -8,6 +8,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass
+from datetime import date
 from functools import lru_cache
 from typing import Any
 
@@ -15,11 +16,17 @@ from app.Agent.prompt_loader import load_prompt
 from app.schema.plannerAgent import (
     CrisisPlannerOutput,
     PlannerContractCandidate,
+    PlannerScenarioExecutionResult,
     RoutedPlannerOutput,
+)
+from app.tools.PlannerAgent.create_crisis_scenario import (
+    PlannerExecutionContext,
+    create_crisis_scenario,
 )
 
 AGENT_NAME = "Crisis_Planner_Agent"
 _PLANNER_AGENT: Any | None = None
+_PLANNER_EXECUTION_AGENT: Any | None = None
 logger = logging.getLogger(__name__)
 
 
@@ -158,6 +165,86 @@ def get_planner_agent():
     return _PLANNER_AGENT
 
 
+def _execution_instructions(run_context: Any, _agent: Any) -> str:
+    context: PlannerExecutionContext = run_context.context
+    reference = (
+        context.reference_date.isoformat() if context.reference_date else None
+    )
+    return (
+        "You execute an already-confirmed Crisis Planner draft. "
+        "Call create_crisis_scenario exactly once using the exact backend values "
+        f"draft_id={context.draft_id!r}, "
+        f"baseline_session_id={context.baseline_session_id!r}, "
+        f"reference_date={reference!r}. "
+        "Do not infer or alter any change. Return the tool result unchanged."
+    )
+
+
+def build_planner_execution_agent():
+    from agents import Agent, ModelSettings, OpenAIChatCompletionsModel
+
+    from app.Agent.config import OPENAI_MODEL, get_openai_client
+
+    return Agent(
+        name="Crisis_Planner_Execution_Agent",
+        model=OpenAIChatCompletionsModel(
+            model=OPENAI_MODEL,
+            openai_client=get_openai_client(),
+        ),
+        instructions=_execution_instructions,
+        output_type=PlannerScenarioExecutionResult,
+        tools=[create_crisis_scenario],
+        handoffs=[],
+        model_settings=ModelSettings(
+            temperature=0,
+            parallel_tool_calls=False,
+            max_tokens=300,
+        ),
+    )
+
+
+def get_planner_execution_agent():
+    global _PLANNER_EXECUTION_AGENT
+    if _PLANNER_EXECUTION_AGENT is None:
+        _PLANNER_EXECUTION_AGENT = build_planner_execution_agent()
+    return _PLANNER_EXECUTION_AGENT
+
+
+async def run_planner_execution(
+    *,
+    draft_id: str,
+    baseline_session_id: int,
+    reference_date: date | None,
+) -> PlannerScenarioExecutionResult:
+    """Run the separate post-confirmation turn that owns the one tool call."""
+
+    from agents import Runner
+
+    context = PlannerExecutionContext(
+        draft_id=draft_id,
+        baseline_session_id=baseline_session_id,
+        reference_date=reference_date,
+    )
+    try:
+        result = await Runner.run(
+            get_planner_execution_agent(),
+            input="Execute the confirmed crisis draft now.",
+            context=context,
+            max_turns=3,
+        )
+    except Exception as exc:
+        raise PlannerAgentExecutionError(
+            "Planner không thể tạo scenario từ draft đã xác nhận."
+        ) from exc
+    if context.tool_calls != 1:
+        raise PlannerAgentExecutionError(
+            "Planner execution must call create_crisis_scenario exactly once."
+        )
+    if isinstance(result.final_output, PlannerScenarioExecutionResult):
+        return result.final_output
+    return PlannerScenarioExecutionResult.model_validate(result.final_output)
+
+
 def _to_run_result(result: Any) -> PlannerRunResult:
     output = (
         result.final_output
@@ -261,10 +348,13 @@ __all__ = [
     "PlannerRunResult",
     "PlannerRuntimeContext",
     "build_planner_agent",
+    "build_planner_execution_agent",
     "find_explicit_contract_ids",
     "get_planner_agent",
+    "get_planner_execution_agent",
     "get_planner_max_output_tokens",
     "get_planner_service_tier",
     "run_planner_agent",
     "run_planner_bootstrap",
+    "run_planner_execution",
 ]

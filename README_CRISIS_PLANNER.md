@@ -1,4 +1,4 @@
-# Crisis Planner Agent — Giai đoạn 1
+# Crisis Planner Agent — MVP
 
 ## Tổng quan
 
@@ -10,22 +10,25 @@ Crisis Planner là luồng độc lập để người dùng:
 4. Bổ sung hoặc sửa dữ kiện qua các lượt chat tiếp theo.
 5. Kiểm tra mapping và nhấn **Xác nhận**.
 
-`CONFIRMED` chỉ khóa bản nháp. Planner không cập nhật master data, không tạo
-scenario và không gọi Finance–Risk–Decision. Luồng Database → Agent →
-Dashboard cũ vẫn sử dụng `POST /runs/validated` như trước.
+`CONFIRMED` chỉ khóa bản nháp. Một execution turn riêng sau đó gọi
+`create_crisis_scenario` đúng một lần để tạo snapshot bất biến, ghi audit từng
+field và khởi chạy lại validated pipeline. Không bước nào cập nhật master data.
 
 ## Thành phần
 
 | Thành phần | Trách nhiệm |
 | --- | --- |
-| `app/Agent/plannerAgent.py` | Agent structured-output, một model call mỗi message |
+| `app/Agent/plannerAgent.py` | Mapping agent không tool và execution agent có đúng một tool |
 | `app/schema/plannerAgent.py` | Pydantic schema cho change, output, baseline và request |
 | `app/skills/plannerAgent.md` | Prompt và quy tắc hội thoại tiếng Việt |
-| `app/service/planner_service.py` | Đọc baseline, điều phối draft, confirm và reset |
+| `app/service/planner_service.py` | Đọc baseline, điều phối draft, confirm, execute và reset |
+| `app/service/planner/scenario_materializer.py` | Resolve target và tạo snapshot run-local |
+| `app/tools/PlannerAgent/create_crisis_scenario.py` | Tool boundary của execution turn |
 | `app/service/planner_session.py` | Agents SDK Session dùng Supabase Postgres |
 | `app/database/planner_store.py` | Repository cho draft và conversation items |
-| `app/planner_api.py` | Năm endpoint Planner độc lập, lazy-load |
+| `app/planner_api.py` | API chat, draft, confirm, execute và reset |
 | `supabase/migrations/202607290001_create_planner_memory.sql` | Schema lưu trữ backend-only |
+| `supabase/migrations/202607300002_create_crisis_change_audit.sql` | Audit từng field mutation |
 | `fe/app/planner` | Màn hình chat, review mapping và Confirm |
 | `tests/test_planner_agent.py` | Schema, multi-turn, memory, API và regression |
 
@@ -41,8 +44,11 @@ flowchart LR
     S -->|1 model call| A[Crisis Planner Agent]
     A -->|RoutedPlannerOutput| S
 
-    OLD["/runs/validated"] --> P[Pipeline hiện tại]
-    S -. không gọi .-> P
+    S -->|CONFIRMED| E[Planner execution turn]
+    E -->|create_crisis_scenario × 1| T[Scenario tool]
+    T --> SNAP[(Immutable FinanceChange snapshot)]
+    T --> AUDIT[(crisis_change_audit)]
+    T --> P[Validated Finance → Risk → Decision]
 ```
 
 ### Supabase persistence
@@ -51,6 +57,8 @@ Migration tạo schema riêng `planner_private`:
 
 - `planner_private.draft`: canonical state, baseline và version.
 - `planner_private.message`: các conversation item theo thứ tự.
+- `planner_private.crisis_change_audit`: một dòng cho mỗi field thực tế bị đổi,
+  gồm table/record/column, before/after, source text và pipeline session mới.
 - Foreign key từ message tới draft dùng `ON DELETE CASCADE`.
 - RLS được bật và không có policy cho client.
 - `anon`, `authenticated` và `service_role` không có quyền trên schema.
@@ -119,6 +127,20 @@ tra kết quả bằng toàn bộ catalog. Cache chỉ đọc và không thay đ
 `READY_FOR_CONFIRMATION`, chuyển thành `CONFIRMED` và chặn message tiếp theo.
 Endpoint không gọi pipeline. Confirm lần hai là idempotent.
 
+### Execute scenario
+
+`POST /planner/drafts/{id}/execute` chỉ nhận `baseline_session_id` và
+`reference_date`; request không được gửi lại change. Execution agent gọi
+`create_crisis_scenario` đúng một lần. Backend đọc lại canonical draft
+`CONFIRMED`, kiểm tra hash của Finance baseline, resolve target, lưu snapshot
+trong `public.context."FinanceChange"` và ghi audit trong cùng transaction.
+Sau đó backend khởi chạy validated pipeline với `scenario_id`.
+
+Pipeline đọc snapshot thay vì master data. Deadline, cost, payment và funding
+được truyền xuyên suốt Finance, Risk và Decision; `reference_date` được dùng cho
+đánh giá overdue. Cùng draft version, baseline hash và reference date tạo cùng
+`scenario_id`, nên retry không tạo pipeline thứ hai sau khi run đã bắt đầu.
+
 ### Reset
 
 `POST /planner/drafts/{id}/reset` xóa đúng draft và conversation items của nó.
@@ -179,7 +201,9 @@ change, category thứ ba chuyển draft sang `NEEDS_CLARIFICATION` và yêu c�
 | `GET` | `/planner/drafts/{id}` | Đọc canonical draft |
 | `POST` | `/planner/drafts/{id}/messages` | Trích xuất/cập nhật mapping |
 | `POST` | `/planner/drafts/{id}/confirm` | Khóa mapping |
+| `POST` | `/planner/drafts/{id}/execute` | Tạo scenario và khởi chạy validated pipeline |
 | `POST` | `/planner/drafts/{id}/reset` | Xóa draft và memory |
+| `GET` | `/crisis/scenarios/{scenario_id}/changes` | Đọc audit before/after từng field |
 
 Ví dụ:
 
@@ -195,6 +219,13 @@ POST /planner/drafts/crisis-<uuid>/messages
 Content-Type: application/json
 
 {"message": "Các đơn hàng còn lại chậm 10 ngày và chi phí tăng 15%."}
+```
+
+```http
+POST /planner/drafts/crisis-<uuid>/execute
+Content-Type: application/json
+
+{"baseline_session_id": 82, "reference_date": "2026-07-30"}
 ```
 
 Mã lỗi chính:
@@ -224,7 +255,8 @@ hàng hoặc mô tả nghiệp vụ. Panel bên phải hiển thị:
 
 Sau lượt đầu, draft được khóa theo hợp đồng đã nhận diện. Nút **Bản nháp mới**
 reset draft hiện tại nếu người dùng muốn làm việc với hợp đồng khác. Không có
-nút chạy pipeline ở màn hình này.
+nút chạy pipeline ở màn hình này; MVP hiện cung cấp execution endpoint để tích
+hợp UI ở bước tiếp theo.
 
 ## Cấu hình và migration
 
@@ -276,6 +308,8 @@ database thật. Bộ test bao phủ:
 - Memory giới hạn 12 item và không lẫn giữa draft.
 - Reset, timeout và vòng đời API cũ cùng `/planner/chat`.
 - Tắt Planner không ảnh hưởng `/runs/validated`.
+- Materializer cho deadline, cost, payment và funding.
+- Idempotent execution, atomic scenario/audit persistence và execution API.
 
 Chạy:
 
@@ -300,13 +334,12 @@ với `PLANNER_SERVICE_TIER=priority` và chạy lại cùng lệnh với
 `--tier-label priority`. Chỉ dùng Priority cho demo khi toàn bộ cohort dưới
 3 giây và không có lỗi intent, contract hoặc draft.
 
-## Phạm vi giai đoạn sau
+## Ngoài phạm vi MVP
 
-Chưa triển khai:
-
-- Baseline/scenario snapshot phục vụ Before/After.
-- `ScenarioPatchBuilder` và áp dụng change lên bản duplicate.
-- After pipeline.
+- Nút Execute và bảng audit trực quan trên frontend.
+- `scope_change` ngoài bốn category cốt lõi của case study.
+- Dashboard so sánh Before/After chuyên biệt; dữ liệu hiện đã có qua baseline
+  session, after session và audit endpoint.
 - Dashboard so sánh Before/After.
 - Insight toàn công ty.
 - Cập nhật master data.

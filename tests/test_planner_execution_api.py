@@ -1,0 +1,85 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+from fastapi.testclient import TestClient
+
+from app.api import app
+from app.database import crisis_change_audit_store
+from app.schema.plannerAgent import PlannerScenarioExecutionResult
+from app.service import planner_service
+
+client = TestClient(app)
+
+
+def test_execute_endpoint_accepts_only_execution_context(monkeypatch) -> None:
+    captured = {}
+
+    async def execute(draft_id, *, baseline_session_id, reference_date):
+        captured.update({
+            "draft_id": draft_id,
+            "baseline_session_id": baseline_session_id,
+            "reference_date": reference_date,
+        })
+        return PlannerScenarioExecutionResult(
+            draft_id=draft_id,
+            scenario_id="CRISIS-PLN-001",
+            baseline_session_id=baseline_session_id,
+            after_session_id=901,
+            status="RUNNING",
+        )
+
+    monkeypatch.setattr(planner_service, "execute_planner_draft", execute)
+
+    response = client.post(
+        "/planner/drafts/draft-001/execute",
+        json={
+            "baseline_session_id": 82,
+            "reference_date": "2026-07-30",
+        },
+    )
+
+    assert response.status_code == 202
+    assert response.json()["tool_called"] == "create_crisis_scenario"
+    assert captured["draft_id"] == "draft-001"
+    assert captured["baseline_session_id"] == 82
+    assert captured["reference_date"].isoformat() == "2026-07-30"
+
+
+def test_audit_endpoint_returns_field_level_changes(monkeypatch) -> None:
+    now = datetime.now(UTC)
+    monkeypatch.setattr(
+        crisis_change_audit_store,
+        "list_change_audits",
+        lambda _scenario_id: [{
+            "audit_id": 1,
+            "scenario_id": "CRISIS-PLN-001",
+            "draft_id": "draft-001",
+            "baseline_session_id": 82,
+            "after_session_id": 901,
+            "contract_id": "CON-005",
+            "change_id": "change-1",
+            "crisis_field": "deadline_change",
+            "business_field": "deadline",
+            "target_table": "orders",
+            "target_record_id": "ORD-007",
+            "target_column": "due_date",
+            "operation": "DELAY_BY",
+            "unit": "DAYS",
+            "requested_value": 10,
+            "before_value": "2026-09-15",
+            "after_value": "2026-09-25",
+            "source_text": "Delay by 10 days",
+            "parse_confidence": 0.99,
+            "baseline_hash": "sha256:test",
+            "execution_status": "RUNNING",
+            "error_message": None,
+            "created_at": now,
+            "updated_at": now,
+        }],
+    )
+
+    response = client.get("/crisis/scenarios/CRISIS-PLN-001/changes")
+
+    assert response.status_code == 200
+    assert response.json()[0]["target_column"] == "due_date"

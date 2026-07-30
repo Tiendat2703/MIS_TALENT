@@ -307,6 +307,7 @@ async def _run_decision_stage(
         validate_decision_risk_policy,
     )
     from app.service.credit_profile import load_contract_credit_profiles
+    from app.service.credit_profile import parse_credit_profile_overrides
     from app.service.precheck_approval import ensure_precheck_approval_requests
 
     decision_input = json.dumps(
@@ -352,9 +353,22 @@ async def _run_decision_stage(
         decision_output,
         authoritative_context.risk_pack,
     )
-    credit_profiles = await asyncio.to_thread(
-        load_contract_credit_profiles,
-        authoritative_context.finance_pack.contract_ids,
+    source_data = context.finance_store.get("data")
+    credit_profiles_override = (
+        parse_credit_profile_overrides(
+            source_data.get("credit_profiles"),
+            authoritative_context.finance_pack.contract_ids,
+        )
+        if isinstance(source_data, dict) and "credit_profiles" in source_data
+        else None
+    )
+    credit_profiles = (
+        credit_profiles_override
+        if credit_profiles_override is not None
+        else await asyncio.to_thread(
+            load_contract_credit_profiles,
+            authoritative_context.finance_pack.contract_ids,
+        )
     )
     validate_decision_finance_consistency(
         decision_output,
@@ -377,7 +391,12 @@ async def _run_decision_stage(
         state_before,
     )
     validate_decision_prechecks(decision_output, state_before)
-    await asyncio.to_thread(save_decision_pack, session_id, decision_output)
+    await asyncio.to_thread(
+        save_decision_pack,
+        session_id,
+        decision_output,
+        credit_profiles_override=credit_profiles_override,
+    )
     decision_json = decision_output.model_dump(mode="json")
     await commit_initial_result(
         session_id, decision_json, result.to_input_list(mode="normalized")
@@ -419,7 +438,17 @@ async def run_validated_pipeline(
     if session_id is None:
         session_id = await asyncio.to_thread(allocate_session_id)
 
-    data = await asyncio.to_thread(load_all)
+    if scenario is None:
+        data = await asyncio.to_thread(load_all)
+    else:
+        from app.database.crisis_scenario_store import (
+            load_crisis_scenario_inputs,
+        )
+
+        data = await asyncio.to_thread(
+            load_crisis_scenario_inputs,
+            scenario,
+        )
     data, contract_ids, mode = await asyncio.to_thread(
         select_pipeline_scope, data, upload, existing_contract_id
     )
@@ -522,6 +551,14 @@ async def run_validated_pipeline(
                 session_id,
                 attempt=attempt,
                 validation_feedback=_ticket_payloads(feedback),
+                **(
+                    {
+                        "source_data": data,
+                        "reference_date": reference_date,
+                    }
+                    if scenario is not None
+                    else {}
+                ),
             ),
             max_attempts=stage_max_attempts,
         )

@@ -12,9 +12,13 @@ class _Cursor:
     def __init__(self, responses: list[dict | None]) -> None:
         self.responses = list(responses)
         self.executions: list[tuple[str, tuple]] = []
+        self.batch_executions: list[tuple[str, list[tuple]]] = []
 
     def execute(self, query: str, params: tuple) -> None:
         self.executions.append((query, params))
+
+    def executemany(self, query: str, params: list[tuple]) -> None:
+        self.batch_executions.append((query, params))
 
     def fetchone(self):
         return self.responses.pop(0)
@@ -162,3 +166,47 @@ def test_load_crisis_scenario_finds_entry_across_context_rows(
     scenario = crisis_scenario_store.load_crisis_scenario("CRISIS-001")
 
     assert scenario["baseline_session_id"] == 82
+
+
+def test_scenario_and_field_audits_share_one_transaction(monkeypatch) -> None:
+    cursor = _Cursor([
+        {"finance_change": None},
+        {"session_id": 82},
+    ])
+    monkeypatch.setattr(
+        crisis_scenario_store,
+        "transaction_cursor",
+        _transaction(cursor),
+    )
+
+    crisis_scenario_store.save_crisis_scenario(
+        scenario_id="CRISIS-001",
+        baseline_session_id=82,
+        graph_id="PLANNER-draft-001-v1",
+        request_payload={"draft_id": "draft-001"},
+        result_payload={"scenario_inputs": {"orders": []}},
+        audit_rows=[{
+            "draft_id": "draft-001",
+            "contract_id": "CON-005",
+            "change_id": "change-1",
+            "crisis_field": "deadline_change",
+            "business_field": "deadline",
+            "target_table": "orders",
+            "target_record_id": "ORD-007",
+            "target_column": "due_date",
+            "operation": "DELAY_BY",
+            "unit": "DAYS",
+            "requested_value": 10,
+            "before_value": "2026-09-15",
+            "after_value": "2026-09-25",
+            "source_text": "Delay 10 days",
+            "parse_confidence": 0.99,
+            "baseline_hash": "sha256:test",
+        }],
+    )
+
+    assert len(cursor.batch_executions) == 1
+    query, rows = cursor.batch_executions[0]
+    assert "planner_private.crisis_change_audit" in query
+    assert rows[0][0] == "CRISIS-001"
+    assert rows[0][8:10] == ("ORD-007", "due_date")

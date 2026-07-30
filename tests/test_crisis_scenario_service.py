@@ -6,8 +6,9 @@ from datetime import UTC, datetime
 import pytest
 
 from app.database.context_store import PipelineContextRecord
-from app.schema.calculation_graph import ChangeOperation
+from app.schema.calculation_graph import ChangeOperation, CrisisField
 from app.schema.crisis_scenario import (
+    CrisisBatchScenarioCreateRequest,
     CrisisImpactRequest,
     CrisisScenarioCreateRequest,
 )
@@ -35,8 +36,14 @@ def _cashflow(month: str, direct_cost: float, closing: float) -> dict:
     }
 
 
-def _context_record() -> PipelineContextRecord:
+def _context_record(
+    *,
+    payment_terms: str = "Possible LC/trade finance",
+) -> PipelineContextRecord:
     finance, _, _ = _baseline_logs()
+    finance["response"]["packs"][0]["finance_details"][
+        "payment_terms"
+    ] = payment_terms
     baseline = build_finance_baseline_snapshot({
         "source": "database",
         "scenario": None,
@@ -50,6 +57,15 @@ def _context_record() -> PipelineContextRecord:
             "order_revenue": 800_000_000,
             "estimated_cost": 568_000_000,
         }],
+        "contracts": [{
+            "contract_id": "CON-005",
+            "contract_value": 1_000_000_000,
+            "start_date": "2026-06-01",
+            "end_date": "2026-10-31",
+            "status": "Active",
+            "payment_terms": payment_terms,
+        }],
+        "invoices": [],
         "cashflow": [
             _cashflow("2026-06", 420_000_000, -160_000_000),
             _cashflow("2026-07", 200_000_000, 100_000_000),
@@ -58,7 +74,7 @@ def _context_record() -> PipelineContextRecord:
             _cashflow("2026-10", 140_000_000, 300_000_000),
         ],
         "profile": {"target_gross_margin": 0.28},
-    })
+    }, invoice_reference_date="2026-07-30")
     finance_response = finance["response"]
     finance_item = finance_response["packs"][0]
     finance_batch = FinanceBatchPack(
@@ -136,6 +152,56 @@ def _scenario_request(target_key: str) -> CrisisScenarioCreateRequest:
     )
 
 
+def _payment_scenario_request() -> CrisisScenarioCreateRequest:
+    return CrisisScenarioCreateRequest(
+        scenario_id="CRISIS-PAYMENT-001",
+        baseline_session_id=82,
+        graph_id="CALC-RUN-82",
+        change=FinanceCrisisChange(
+            change_id="CHG-PAYMENT",
+            target_key="contract:CON-005:payment_terms",
+            operation=ChangeOperation.REPLACE,
+            value="Working capital 40%",
+            unit="TEXT",
+            crisis_field=CrisisField.PAYMENT,
+            source_text="Điều khoản thanh toán thay đổi",
+            parse_confidence=0.99,
+        ),
+    )
+
+
+def _batch_scenario_request(
+    *,
+    allow_stacked_cost_effects: bool = True,
+) -> CrisisBatchScenarioCreateRequest:
+    return CrisisBatchScenarioCreateRequest(
+        scenario_id="CRISIS-BATCH-001",
+        baseline_session_id=82,
+        graph_id="CALC-RUN-82",
+        allow_stacked_cost_effects=allow_stacked_cost_effects,
+        changes=[
+            FinanceCrisisChange(
+                change_id="CHG-ESTIMATED",
+                target_key="order:ORD-007:estimated_cost",
+                operation=ChangeOperation.ADD,
+                value=6_000_000,
+                unit="VND",
+                source_text="Estimated cost tăng 6 triệu",
+                parse_confidence=0.98,
+            ),
+            FinanceCrisisChange(
+                change_id="CHG-DIRECT",
+                target_key="cashflow:2026-07:direct_cost",
+                operation=ChangeOperation.ADD,
+                value=2_000_000,
+                unit="VND",
+                source_text="Direct cost tháng 7 tăng 2 triệu",
+                parse_confidence=0.97,
+            ),
+        ],
+    )
+
+
 def test_preview_reads_context_and_returns_dependencies_without_calculation() -> None:
     impact = crisis_scenario_service.preview_crisis_impact(
         CrisisImpactRequest(
@@ -187,7 +253,86 @@ def test_estimated_cost_end_to_end_queries_graph_and_recalculates_finance() -> N
     assert scenario.finance_result.before.target_value == 568_000_000
     assert scenario.finance_result.after.target_value == 653_200_000
     assert scenario.finance_result.deltas.target_value == 85_200_000
+    assert scenario.execution.mode == "DETERMINISTIC_FINANCE_ENGINE"
+    assert scenario.execution.finance_sdk_agent_called is False
+    assert scenario.execution.graph_mode == "CONTEXT_IN_MEMORY"
+    assert [step.stage for step in scenario.execution.steps] == [
+        "LOAD_CONTEXT",
+        "VERIFY_BASELINE",
+        "BUILD_GRAPH",
+        "QUERY_GRAPH_IMPACT",
+        "RECALCULATE_FINANCE",
+        "VERIFY_CALCULATOR_COVERAGE",
+        "PERSIST_SCENARIO",
+    ]
+    assert scenario.execution.steps[-1].status == "SKIPPED"
+    finance_stage = scenario.execution.steps[4]
+    assert finance_stage.details["finance_sdk_agent_called"] is False
+    assert finance_stage.details["calculators_run"] == [
+        "margin_analysis",
+        "liquidity_funding",
+    ]
     assert context.model_dump(mode="json") == original
+
+
+def test_payment_terms_end_to_end_queries_exact_contract_seed() -> None:
+    context = _context_record()
+    original = deepcopy(context.model_dump(mode="json"))
+
+    scenario = crisis_scenario_service.create_crisis_scenario(
+        _payment_scenario_request(),
+        context_record=context,
+        persist=False,
+    )
+
+    assert scenario.status == "COMPLETE"
+    assert scenario.graph_impact["changed_node"]["canonical_key"] == (
+        "contract:CON-005:payment_terms"
+    )
+    impacted = {
+        node["canonical_key"]
+        for node in scenario.graph_impact["impacted_nodes"]
+    }
+    assert "payment_terms" in impacted
+    assert "decision" in impacted
+    assert scenario.finance_result.requires_confirmation is False
+    assert scenario.finance_result.payment_terms is not None
+    assert (
+        scenario.finance_result.payment_terms.cashflow_recalculated
+        is False
+    )
+    assert scenario.finance_result.calculators_run == [
+        "payment_terms_mapping",
+        "liquidity_funding",
+    ]
+    assert (
+        scenario.finance_result.scenario_inputs["contracts"][0][
+            "payment_terms"
+        ]
+        == "Working capital 40%"
+    )
+    assert (
+        scenario.finance_result.scenario_inputs["cashflow"]
+        == context.finance_pack.baseline_inputs["cashflow"]
+    )
+    assert context.model_dump(mode="json") == original
+
+
+def test_payment_terms_text_never_mutates_cashflow() -> None:
+    scenario = crisis_scenario_service.create_crisis_scenario(
+        _payment_scenario_request(),
+        context_record=_context_record(
+            payment_terms="Thanh toán chuyển khoản"
+        ),
+        persist=False,
+    )
+
+    assert scenario.status == "COMPLETE"
+    assert scenario.finance_result.requires_confirmation is False
+    assert (
+        scenario.finance_result.before.liquidity_analysis
+        == scenario.finance_result.after.liquidity_analysis
+    )
 
 
 def test_create_scenario_persists_envelope_once(monkeypatch) -> None:
@@ -214,6 +359,94 @@ def test_create_scenario_persists_envelope_once(monkeypatch) -> None:
     assert captured["result_payload"].finance_result.after.target_value == (
         483_000_000
     )
+    persistence = captured["result_payload"].execution.steps[-1]
+    assert persistence.stage == "PERSIST_SCENARIO"
+    assert persistence.status == "COMPLETE"
+
+
+def test_batch_scenario_unions_graph_and_recalculates_once() -> None:
+    context = _context_record()
+    original = deepcopy(context.model_dump(mode="json"))
+
+    scenario = crisis_scenario_service.create_crisis_batch_scenario(
+        _batch_scenario_request(),
+        context_record=context,
+        persist=False,
+    )
+
+    assert scenario.scenario_kind == "BATCH"
+    assert len(scenario.finance_result.changes) == 2
+    assert scenario.finance_result.stacked_cost_effects_applied is True
+    assert scenario.finance_result.calculators_run == [
+        "margin_analysis",
+        "liquidity_funding",
+    ]
+    assert scenario.graph_impact["required_calculators"] == [
+        "liquidity_funding",
+        "margin_analysis",
+    ]
+    assert len(scenario.graph_impact["changed_nodes"]) == 2
+    assert len(scenario.graph_impact["by_change"]) == 2
+    impacted_ids = [
+        node["node_id"]
+        for node in scenario.graph_impact["impacted_nodes"]
+    ]
+    assert len(impacted_ids) == len(set(impacted_ids))
+
+    cashflow = {
+        row["month"]: row
+        for row in scenario.finance_result.scenario_inputs["cashflow"]
+    }
+    assert cashflow["2026-07"]["direct_cost"] == 204_000_000
+    assert [
+        step.stage for step in scenario.execution.steps
+    ].count("QUERY_GRAPH_IMPACT") == 2
+    assert [
+        step.stage for step in scenario.execution.steps
+    ].count("MERGE_GRAPH_IMPACTS") == 1
+    assert scenario.execution.steps[-1].stage == "PERSIST_SCENARIO"
+    assert scenario.execution.steps[-1].status == "SKIPPED"
+    assert context.model_dump(mode="json") == original
+
+
+def test_batch_scenario_persists_once_and_failure_persists_nothing(
+    monkeypatch,
+) -> None:
+    captured: list[dict] = []
+
+    def fake_save(**kwargs):
+        captured.append(kwargs)
+        return {"scenario_id": kwargs["scenario_id"]}
+
+    monkeypatch.setattr(
+        crisis_scenario_service,
+        "save_crisis_scenario",
+        fake_save,
+    )
+    scenario = crisis_scenario_service.create_crisis_batch_scenario(
+        _batch_scenario_request(),
+        context_record=_context_record(),
+    )
+
+    assert scenario.scenario_id == "CRISIS-BATCH-001"
+    assert len(captured) == 1
+    assert captured[0]["request_payload"].scenario_kind == "BATCH"
+    assert captured[0]["result_payload"].scenario_kind == "BATCH"
+    assert len(
+        captured[0]["result_payload"].finance_result.changes
+    ) == 2
+
+    with pytest.raises(
+        ValueError,
+        match="allow_stacked_cost_effects=true",
+    ):
+        crisis_scenario_service.create_crisis_batch_scenario(
+            _batch_scenario_request(
+                allow_stacked_cost_effects=False,
+            ),
+            context_record=_context_record(),
+        )
+    assert len(captured) == 1
 
 
 def test_scenario_rejects_modified_or_wrong_graph_baseline() -> None:

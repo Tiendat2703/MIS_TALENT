@@ -307,7 +307,7 @@ class Neo4jCalculationGraphRepository:
                 canonical_key: $changed_key
             }})
             MATCH path = (seed)-[
-                :INPUT_TO|EVALUATED_BY|INFORMS*1..{max_depth}
+                :INPUT_TO|EVALUATED_BY|MATCHES_PRODUCT|INFORMS*1..{max_depth}
             ]->(affected:CalculationNode)
             WHERE all(node IN nodes(path) WHERE node.graph_id = $graph_id)
             WITH affected, min(length(path)) AS depth

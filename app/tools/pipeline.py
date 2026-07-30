@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import date
 
 from agents import RunContextWrapper, function_tool
 
@@ -120,7 +121,17 @@ async def prepare_finance_handoff(
         build_finance_handoff(contract_id, analysis, store["data"])
         for contract_id in contract_ids
     ]
-    baseline_snapshot = build_finance_baseline_snapshot(store["data"])
+    # Freeze the date used by the Finance run into the authoritative context.
+    # Crisis must never reclassify an invoice against a later date.today().
+    invoice_reference_date = (
+        context.context.reference_date or date.today().isoformat()
+    )
+    context.context.reference_date = invoice_reference_date
+    store["data"]["invoice_reference_date"] = invoice_reference_date
+    baseline_snapshot = build_finance_baseline_snapshot(
+        store["data"],
+        invoice_reference_date=invoice_reference_date,
+    )
     finance_pack = FinanceBatchPack(
         contract_ids=contract_ids,
         packs=packs,

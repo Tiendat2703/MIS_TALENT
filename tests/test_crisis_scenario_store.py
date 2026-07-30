@@ -49,6 +49,15 @@ def _save(monkeypatch, existing=None):
         request_payload={"change_id": "CHG-001"},
         result_payload={
             "created_at": "2026-07-30T00:00:00Z",
+            "execution": {
+                "mode": "DETERMINISTIC_FINANCE_ENGINE",
+                "finance_sdk_agent_called": False,
+                "steps": [{
+                    "sequence": 1,
+                    "stage": "RECALCULATE_FINANCE",
+                    "status": "COMPLETE",
+                }],
+            },
             "finance_result": {
                 "scenario_inputs": {"orders": []},
             },
@@ -75,6 +84,9 @@ def test_save_crisis_scenario_appends_json_to_context_finance_change(
     assert document["schema_version"] == "finance-change-v1"
     assert document["latest_scenario_id"] == "CRISIS-001"
     assert document["scenarios"] == [saved]
+    persisted_trace = document["scenarios"][0]["result_payload"]["execution"]
+    assert persisted_trace["finance_sdk_agent_called"] is False
+    assert persisted_trace["steps"][0]["stage"] == "RECALCULATE_FINANCE"
 
 
 def test_save_preserves_history_and_rejects_duplicate_id(monkeypatch) -> None:
@@ -113,6 +125,58 @@ def test_save_preserves_history_and_rejects_duplicate_id(monkeypatch) -> None:
             result_payload={},
         )
     assert len(duplicate_cursor.executions) == 1
+
+
+def test_save_batch_scenario_preserves_all_changes_and_combined_inputs(
+    monkeypatch,
+) -> None:
+    cursor = _Cursor([
+        {"finance_change": None},
+        {"session_id": 82},
+    ])
+    monkeypatch.setattr(
+        crisis_scenario_store,
+        "transaction_cursor",
+        _transaction(cursor),
+    )
+
+    crisis_scenario_store.save_crisis_scenario(
+        scenario_id="CRISIS-BATCH-001",
+        baseline_session_id=82,
+        graph_id="CALC-RUN-82",
+        request_payload={
+            "scenario_kind": "BATCH",
+            "changes": [
+                {"change_id": "CHG-001"},
+                {"change_id": "CHG-002"},
+            ],
+        },
+        result_payload={
+            "scenario_kind": "BATCH",
+            "created_at": "2026-07-30T00:00:00Z",
+            "finance_result": {
+                "changes": [
+                    {"change_id": "CHG-001"},
+                    {"change_id": "CHG-002"},
+                ],
+                "scenario_inputs": {
+                    "orders": [{"order_id": "ORD-007"}],
+                    "cashflow": [{"month": "2026-07"}],
+                },
+            },
+        },
+    )
+
+    document = json.loads(cursor.executions[1][1][0])
+    entry = document["scenarios"][0]
+    assert entry["request_payload"]["scenario_kind"] == "BATCH"
+    assert [
+        item["change_id"]
+        for item in entry["result_payload"]["finance_result"]["changes"]
+    ] == ["CHG-001", "CHG-002"]
+    assert entry["comparison"]["changed_path"] == (
+        "result_payload.finance_result.scenario_inputs"
+    )
 
 
 def test_list_crisis_scenarios_reads_context_history(monkeypatch) -> None:

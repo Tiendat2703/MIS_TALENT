@@ -10,6 +10,8 @@ from app.planner_api import router as planner_router
 from app.schema.financeAgent import FinancePreflightResult
 from app.schema.plannerAgent import CrisisChangeAuditRecord
 from app.schema.crisis_scenario import (
+    CrisisBatchScenarioCreateRequest,
+    CrisisBatchScenarioEnvelope,
     CrisisImpactRequest,
     CrisisScenarioCreateRequest,
     CrisisScenarioEnvelope,
@@ -272,6 +274,25 @@ async def create_crisis_scenario(request: CrisisScenarioCreateRequest):
     try:
         return await asyncio.to_thread(
             _crisis_scenario_service().create_crisis_scenario,
+            request,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post(
+    "/crisis/scenarios/batch",
+    response_model=CrisisBatchScenarioEnvelope,
+)
+async def create_crisis_batch_scenario(
+    request: CrisisBatchScenarioCreateRequest,
+):
+    """Apply one or more Finance changes as one atomic Crisis scenario."""
+    try:
+        return await asyncio.to_thread(
+            _crisis_scenario_service().create_crisis_batch_scenario,
             request,
         )
     except LookupError as exc:

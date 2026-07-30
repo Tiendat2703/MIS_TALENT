@@ -30,12 +30,12 @@ def main() -> None:
         pass
 
     port = int(os.environ.get("PORT", "8080"))
-    token = os.environ.get("NGROK_AUTHTOKEN", "3GlHwchhdvPnWIxNrwqNEOZD8lz_4JHu14hM3J27bi3Ewmv52").strip()
+    token = os.environ.get("NGROK_AUTHTOKEN", "").strip()
     if not token:
         sys.exit(
             "Thiếu NGROK_AUTHTOKEN.\n"
             "  Lấy token: https://dashboard.ngrok.com/get-started/your-authtoken\n"
-            "  export NGROK_AUTHTOKEN=<token>"
+            "  Thêm NGROK_AUTHTOKEN=<token> vào file .env"
         )
 
     from pyngrok import conf, ngrok
@@ -56,7 +56,17 @@ def main() -> None:
     if not _wait_port("127.0.0.1", port):
         sys.exit(f"API không lắng nghe được trên 127.0.0.1:{port} sau khi khởi động.")
 
-    tunnel = ngrok.connect(port, proto="http")
+    try:
+        tunnel = ngrok.connect(port, proto="http")
+    except OSError as exc:
+        if sys.platform == "win32" and getattr(exc, "winerror", None) in {193, 225}:
+            sys.exit(
+                "Windows Security đã chặn hoặc cách ly ngrok.exe.\n"
+                f"  Binary: {conf.get_default().ngrok_path}\n"
+                "  Mở Windows Security > Virus & threat protection > Protection history.\n"
+                "  Chỉ cho phép file sau khi xác minh file được tải từ ngrok chính thức."
+            )
+        raise
     print("Ngrok public URL:", tunnel.public_url)
     print(f"Local API: http://127.0.0.1:{port}")
 

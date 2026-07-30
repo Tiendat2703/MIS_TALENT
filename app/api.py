@@ -6,6 +6,7 @@ import json
 import logging
 import os
 
+from app.planner_api import router as planner_router
 from app.schema.financeAgent import FinancePreflightResult
 from app.schema.pipeline_input import ContractUploadPackage
 from app.service.approval import ApprovalExecutionError
@@ -16,6 +17,7 @@ from app.service.pipeline_service import (
 )
 
 app = FastAPI(title="MIS Talent — Agent Pipeline API")
+app.include_router(planner_router)
 logger = logging.getLogger("uvicorn.error")
 
 

@@ -1,0 +1,312 @@
+# Crisis Planner Agent — Giai đoạn 1
+
+## Tổng quan
+
+Crisis Planner là luồng độc lập để người dùng:
+
+1. Gửi Crisis Card bằng hội thoại tiếng Việt; có thể nêu mã, khách hàng hoặc mô tả hợp đồng.
+2. Planner suy luận hợp đồng từ catalog backend và nạp baseline tương ứng.
+3. Nhận mapping tối đa hai thay đổi.
+4. Bổ sung hoặc sửa dữ kiện qua các lượt chat tiếp theo.
+5. Kiểm tra mapping và nhấn **Xác nhận**.
+
+`CONFIRMED` chỉ khóa bản nháp. Planner không cập nhật master data, không tạo
+scenario và không gọi Finance–Risk–Decision. Luồng Database → Agent →
+Dashboard cũ vẫn sử dụng `POST /runs/validated` như trước.
+
+## Thành phần
+
+| Thành phần | Trách nhiệm |
+| --- | --- |
+| `app/Agent/plannerAgent.py` | Agent structured-output, một model call mỗi message |
+| `app/schema/plannerAgent.py` | Pydantic schema cho change, output, baseline và request |
+| `app/skills/plannerAgent.md` | Prompt và quy tắc hội thoại tiếng Việt |
+| `app/service/planner_service.py` | Đọc baseline, điều phối draft, confirm và reset |
+| `app/service/planner_session.py` | Agents SDK Session dùng Supabase Postgres |
+| `app/database/planner_store.py` | Repository cho draft và conversation items |
+| `app/planner_api.py` | Năm endpoint Planner độc lập, lazy-load |
+| `supabase/migrations/202607290001_create_planner_memory.sql` | Schema lưu trữ backend-only |
+| `fe/app/planner` | Màn hình chat, review mapping và Confirm |
+| `tests/test_planner_agent.py` | Schema, multi-turn, memory, API và regression |
+
+## Kiến trúc
+
+```mermaid
+flowchart LR
+    U[Người dùng] --> UI["/planner"]
+    UI --> API["/planner API"]
+    API --> S[Planner Service]
+    S -->|SELECT read-only| B[(Contract catalog + baseline)]
+    S -->|draft + messages| DB[(Supabase Postgres)]
+    S -->|1 model call| A[Crisis Planner Agent]
+    A -->|RoutedPlannerOutput| S
+
+    OLD["/runs/validated"] --> P[Pipeline hiện tại]
+    S -. không gọi .-> P
+```
+
+### Supabase persistence
+
+Migration tạo schema riêng `planner_private`:
+
+- `planner_private.draft`: canonical state, baseline và version.
+- `planner_private.message`: các conversation item theo thứ tự.
+- Foreign key từ message tới draft dùng `ON DELETE CASCADE`.
+- RLS được bật và không có policy cho client.
+- `anon`, `authenticated` và `service_role` không có quyền trên schema.
+- Backend kết nối trực tiếp bằng Postgres role `postgres`.
+
+Vì draft và memory nằm trong Supabase, restart backend hoặc chạy nhiều worker
+không làm mất/lẫn hội thoại. Mỗi lần model đọc tối đa 12 item gần nhất.
+`version` được dùng để phát hiện hai request đồng thời ghi đè cùng draft.
+
+## Luồng xử lý
+
+### Message đầu tiên và tạo draft
+
+Frontend sử dụng `POST /planner/chat` cho mọi lượt hội thoại. Agent trả
+`intent=GENERAL|CONTRACT` trong cùng một structured output và không có model
+call phân loại riêng. Với `GENERAL`, Planner trả lời tối đa hai câu, không tạo
+draft và không suy đoán dữ liệu công ty. Với `CONTRACT`, backend tiếp tục luồng
+mapping dưới đây.
+
+`POST /planner/drafts` vẫn được giữ để tương thích. Backend cache catalog hợp
+đồng gồm mã, khách hàng, mô tả và trạng thái, sau đó xếp hạng BM25 trực tiếp từ
+dữ liệu catalog và chỉ gửi tối đa ba ứng viên liên quan nhất. Không có keyword
+router hoặc danh sách câu chào hardcode. Trong đúng một model call, Planner chọn
+một `contract_id` thuộc catalog và đồng thời trích xuất tối đa hai thay đổi.
+Backend kiểm tra lựa chọn theo allowlist rồi mới đọc baseline và tạo draft. Không
+còn regex bắt buộc định dạng `CON-xxx`; người dùng có thể mô tả hợp đồng bằng
+ngôn ngữ tự nhiên. Model phải trả loại bằng chứng, đoạn nguồn nguyên văn và độ
+tin cậy; backend từ chối lựa chọn thiếu bằng chứng hoặc có confidence dưới 0.7.
+Response đầu tiên đã chứa mapping hoặc câu hỏi làm rõ.
+Baseline gồm:
+
+- Hợp đồng: khách hàng, mô tả, ngày bắt đầu/kết thúc, trạng thái, giá trị,
+  gross margin và điều khoản thanh toán.
+- Toàn bộ order và invoice liên quan để baseline đủ cho snapshot scenario.
+- Credit profile được ánh xạ theo hợp đồng nếu có.
+
+### Gửi message
+
+Các lượt sau dùng `POST /planner/drafts/{id}/messages`:
+
+1. Đọc canonical draft từ Supabase; baseline được giữ ở backend cho snapshot
+   resolver, không đưa vào prompt của Planner.
+2. Nạp tối đa 12 conversation item gần nhất.
+3. Gọi model đúng một lần với `output_type=RoutedPlannerOutput`,
+   `max_turns=1`, không tool và không handoff.
+4. Backend giữ quyền kiểm soát `draft_id`, `contract_id`, `change_id` và giới
+   hạn hai change.
+5. Ghi output chuẩn hóa về Supabase.
+
+Các lượt bổ sung không cần nhắc lại mã hợp đồng. Nếu Planner xác định người dùng
+đang chuyển sang hợp đồng khác, backend từ chối và yêu cầu tạo draft mới để
+không trộn baseline.
+
+Agent dùng client/model hiện tại nhưng có `ModelSettings` riêng: temperature 0,
+output budget 450 token, `tools=[]` và prompt cache key ổn định theo
+model/prompt/schema. Planner không gửi `parallel_tool_calls` vì Chat Completions
+từ chối tham số này khi request không có tool. Các agent cũ không bị thay đổi.
+
+Catalog và search index được cache trong process trong 300 giây. Exact ID luôn
+được ưu tiên từ full allowlist; model chỉ nhìn thấy top-k nhưng backend vẫn kiểm
+tra kết quả bằng toàn bộ catalog. Cache chỉ đọc và không thay đổi Supabase.
+
+### Xác nhận
+
+`POST /planner/drafts/{id}/confirm` chỉ nhận draft
+`READY_FOR_CONFIRMATION`, chuyển thành `CONFIRMED` và chặn message tiếp theo.
+Endpoint không gọi pipeline. Confirm lần hai là idempotent.
+
+### Reset
+
+`POST /planner/drafts/{id}/reset` xóa đúng draft và conversation items của nó.
+Các draft khác không bị ảnh hưởng.
+
+## Data contract
+
+`CrisisPlannerOutput`:
+
+```text
+draft_id
+contract_id
+status: COLLECTING | NEEDS_CLARIFICATION | READY_FOR_CONFIRMATION | CONFIRMED
+assistant_message
+changes: tối đa 2 CrisisChange
+missing_fields
+requires_confirmation
+```
+
+`CrisisChange`:
+
+```text
+change_id: change-1 | change-2
+category: deadline | cost | payment | funding_need
+operation
+value
+unit
+scope
+target_record_ids: chỉ dùng cho SPECIFIC_ORDERS | SPECIFIC_INVOICES
+source_text
+confidence: 0..1
+```
+
+Planner chỉ tạo `CrisisChange`. Sau khi draft được xác nhận, snapshot resolver
+loop qua `draft.changes`, ánh xạ sang record/field hợp lệ và tạo scenario
+snapshot. Planner không sinh table name, column name, SQL, preview hoặc trực
+tiếp cập nhật dữ liệu.
+
+Mapping hợp lệ:
+
+| Category | Operation | Unit | Scope |
+| --- | --- | --- | --- |
+| `deadline` | `SET`, `DELAY_BY`, `ADVANCE_BY` | `DATE`, `DAYS` | `CONTRACT`, `REMAINING_ORDERS`, `SPECIFIC_ORDERS` |
+| `cost` | `SET`, `INCREASE_BY`, `DECREASE_BY` | `VND`, `PERCENT` | `CONTRACT`, `REMAINING_ORDERS`, `SPECIFIC_ORDERS` |
+| `payment` | `SET`, `INCREASE_BY`, `DECREASE_BY`, `DELAY_BY`, `ADVANCE_BY`, `REPLACE_SCHEDULE` | `DATE`, `DAYS`, `VND`, `PERCENT`, `SCHEDULE` | `UNPAID_INVOICES`, `SPECIFIC_INVOICES` |
+| `funding_need` | `SET`, `INCREASE_BY`, `DECREASE_BY` | `VND`, `PERCENT`, `MONTHS`, `TEXT` | `FUNDING_REQUEST` |
+
+Sửa lại cùng category sẽ cập nhật change cũ và giữ `change_id`. Nếu đã có hai
+change, category thứ ba chuyển draft sang `NEEDS_CLARIFICATION` và yêu cầu chọn
+`change-1` hoặc `change-2` cần thay.
+
+## API
+
+| Method | Endpoint | Chức năng |
+| --- | --- | --- |
+| `POST` | `/planner/chat` | Route General/Contract và trả draft nếu có |
+| `POST` | `/planner/drafts` | Nhận message đầu tiên, tạo draft và trả mapping |
+| `GET` | `/planner/drafts/{id}` | Đọc canonical draft |
+| `POST` | `/planner/drafts/{id}/messages` | Trích xuất/cập nhật mapping |
+| `POST` | `/planner/drafts/{id}/confirm` | Khóa mapping |
+| `POST` | `/planner/drafts/{id}/reset` | Xóa draft và memory |
+
+Ví dụ:
+
+```http
+POST /planner/drafts
+Content-Type: application/json
+
+{"message": "Hợp đồng CON-004 trễ 10 ngày và chi phí tăng 15%."}
+```
+
+```http
+POST /planner/drafts/crisis-<uuid>/messages
+Content-Type: application/json
+
+{"message": "Các đơn hàng còn lại chậm 10 ngày và chi phí tăng 15%."}
+```
+
+Mã lỗi chính:
+
+| HTTP | Trường hợp |
+| --- | --- |
+| `404` | Planner bị tắt, contract hoặc draft không tồn tại |
+| `409` | Draft chưa sẵn sàng để confirm, đã confirm hoặc có ghi đồng thời |
+| `422` | Input không hợp lệ |
+| `502` | Model không tạo được structured output |
+| `504` | Model vượt timeout |
+
+## Giao diện
+
+Mở `/planner` và nhập Crisis Card. Có thể định danh hợp đồng bằng mã, tên khách
+hàng hoặc mô tả nghiệp vụ. Panel bên phải hiển thị:
+
+- category và `change_id`;
+- operation, value, unit và scope;
+- trường dữ liệu dự kiến sẽ thay đổi, được frontend ánh xạ từ category, unit và
+  scope (`contract.end_date`, `orders.due_date`, `orders.estimated_cost`,
+  `invoice.due_date`, `invoice.invoice_amount` hoặc trường tương ứng trong
+  `credit_profile`);
+- đoạn nguồn đã trích xuất;
+- confidence;
+- trạng thái thu thập/chờ xác nhận/đã xác nhận.
+
+Sau lượt đầu, draft được khóa theo hợp đồng đã nhận diện. Nút **Bản nháp mới**
+reset draft hiện tại nếu người dùng muốn làm việc với hợp đồng khác. Không có
+nút chạy pipeline ở màn hình này.
+
+## Cấu hình và migration
+
+Các biến môi trường:
+
+| Biến | Mặc định | Ý nghĩa |
+| --- | --- | --- |
+| `PLANNER_ENABLED` | `true` | Bật/tắt Planner API |
+| `PLANNER_TIMEOUT_SECONDS` | `12` | Timeout cứng một lượt; mục tiêu warm p95 dưới 3 giây |
+| `PLANNER_CATALOG_TTL_SECONDS` | `300` | Thời gian cache catalog hợp đồng trong process |
+| `PLANNER_CANDIDATE_TOP_K` | `3` | Số contract candidate tối đa gửi vào model |
+| `PLANNER_MAX_OUTPUT_TOKENS` | `450` | Output budget riêng của Planner |
+| `PLANNER_SERVICE_TIER` | `default` | `default` hoặc `priority`; cần restart backend khi đổi |
+| `SUPABASE_PASSWORD` hoặc `SUPABASE_DB_PASSWORD` | Bắt buộc | Mật khẩu Postgres |
+| `SUPABASE_DB_USER` | `postgres` | User kết nối |
+| `SUPABASE_DB_HOST` | Supabase pooler AP Southeast 1 | Host kết nối |
+| `SUPABASE_DB_PORT` | `6543` | Port pooler |
+| `SUPABASE_DB_NAME` | `postgres` | Database |
+| `OPENAI_API_KEY` | Bắt buộc | Key cho model |
+| `OPENAI_MODEL` | Cấu hình chung | Model đang dùng |
+
+Áp dụng migration bằng Supabase CLI hoặc công cụ migration của dự án. Không
+chạy frontend bằng Supabase client và không đưa database credential xuống
+browser.
+
+Mỗi lượt Planner trả header `Server-Timing` và log structured metrics, không
+ghi nội dung Crisis Card hoặc baseline:
+
+```text
+Server-Timing: catalog;dur=..., retrieval;dur=..., model;dur=..., persist;dur=..., total;dur=...
+[PLANNER_METRICS] {"route":"bootstrap","service_tier":"default",...}
+```
+
+## Kiểm thử
+
+`tests/test_planner_agent.py` dùng fake persistence trong từng test, không ghi
+database thật. Bộ test bao phủ:
+
+- Bốn category đơn và sáu tổ hợp đôi.
+- General chat không tạo hoặc thay đổi draft.
+- Contract thiếu định danh trả câu hỏi làm rõ mà không tạo draft.
+- Cache catalog được tái sử dụng và có thể hết hạn/xóa.
+- Suy luận hợp đồng từ mã, khách hàng hoặc mô tả trong message đầu tiên.
+- Từ chối `contract_id` do model trả về nếu nằm ngoài catalog backend.
+- Từ chối đổi hợp đồng giữa draft.
+- Bổ sung/sửa change qua nhiều lượt.
+- Change thứ ba và chọn slot thay thế.
+- Sai unit, category ngoài phạm vi và câu hỏi làm rõ.
+- Memory giới hạn 12 item và không lẫn giữa draft.
+- Reset, timeout và vòng đời API cũ cùng `/planner/chat`.
+- Tắt Planner không ảnh hưởng `/runs/validated`.
+
+Chạy:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest `
+  tests\test_planner_agent.py `
+  tests\test_data_catalog.py `
+  -q
+```
+
+Benchmark warm latency theo đúng 30 General, 30 Contract và 20 follow-up:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\benchmark_planner.py `
+  --base-url http://127.0.0.1:8000 `
+  --contract-id CON-004 `
+  --tier-label default
+```
+
+Chạy Standard trước. Nếu một cohort có p95 từ 3 giây trở lên, restart backend
+với `PLANNER_SERVICE_TIER=priority` và chạy lại cùng lệnh với
+`--tier-label priority`. Chỉ dùng Priority cho demo khi toàn bộ cohort dưới
+3 giây và không có lỗi intent, contract hoặc draft.
+
+## Phạm vi giai đoạn sau
+
+Chưa triển khai:
+
+- Baseline/scenario snapshot phục vụ Before/After.
+- `ScenarioPatchBuilder` và áp dụng change lên bản duplicate.
+- After pipeline.
+- Dashboard so sánh Before/After.
+- Insight toàn công ty.
+- Cập nhật master data.

@@ -1,0 +1,313 @@
+"""Public and internal schemas for the isolated Crisis Planner."""
+
+from __future__ import annotations
+
+from datetime import date, datetime
+from typing import Literal
+
+from pydantic import Field, field_validator, model_validator
+
+from app.schema.handoff_packs import StrictModel
+
+
+PlannerStatus = Literal[
+    "COLLECTING",
+    "NEEDS_CLARIFICATION",
+    "READY_FOR_CONFIRMATION",
+    "CONFIRMED",
+]
+PlannerIntent = Literal["GENERAL", "CONTRACT"]
+ContractMatchBasis = Literal[
+    "EXACT_ID",
+    "CUSTOMER",
+    "DESCRIPTION",
+    "STATUS",
+    "CURRENT_DRAFT",
+    "AMBIGUOUS",
+]
+ChangeCategory = Literal["deadline", "cost", "payment", "funding_need"]
+ChangeOperation = Literal[
+    "SET",
+    "INCREASE_BY",
+    "DECREASE_BY",
+    "DELAY_BY",
+    "ADVANCE_BY",
+    "REPLACE_SCHEDULE",
+]
+ChangeUnit = Literal["DAYS", "DATE", "VND", "PERCENT", "SCHEDULE", "MONTHS", "TEXT"]
+ChangeScope = Literal[
+    "CONTRACT",
+    "REMAINING_ORDERS",
+    "SPECIFIC_ORDERS",
+    "UNPAID_INVOICES",
+    "SPECIFIC_INVOICES",
+    "FUNDING_REQUEST",
+]
+
+
+class CrisisChange(StrictModel):
+    change_id: str = Field(pattern=r"^change-[12]$")
+    category: ChangeCategory
+    operation: ChangeOperation
+    value: str | float
+    unit: ChangeUnit
+    scope: ChangeScope
+    target_record_ids: list[str] = Field(default_factory=list, max_length=100)
+    source_text: str = Field(min_length=1, max_length=1_000)
+    confidence: float = Field(ge=0, le=1)
+
+    @field_validator("target_record_ids")
+    @classmethod
+    def normalize_target_record_ids(cls, values: list[str]) -> list[str]:
+        normalized = [value.strip() for value in values]
+        if any(not value for value in normalized):
+            raise ValueError("target_record_ids must not contain blank values")
+        if len(normalized) != len(set(normalized)):
+            raise ValueError("target_record_ids must be unique")
+        return normalized
+
+    @model_validator(mode="after")
+    def validate_category_mapping(self) -> "CrisisChange":
+        allowed: dict[str, tuple[set[str], set[str], set[str]]] = {
+            "deadline": (
+                {"SET", "DELAY_BY", "ADVANCE_BY"},
+                {"DAYS", "DATE"},
+                {"CONTRACT", "REMAINING_ORDERS", "SPECIFIC_ORDERS"},
+            ),
+            "cost": (
+                {"SET", "INCREASE_BY", "DECREASE_BY"},
+                {"VND", "PERCENT"},
+                {"CONTRACT", "REMAINING_ORDERS", "SPECIFIC_ORDERS"},
+            ),
+            "payment": (
+                {
+                    "SET",
+                    "INCREASE_BY",
+                    "DECREASE_BY",
+                    "DELAY_BY",
+                    "ADVANCE_BY",
+                    "REPLACE_SCHEDULE",
+                },
+                {"DAYS", "DATE", "VND", "PERCENT", "SCHEDULE"},
+                {"UNPAID_INVOICES", "SPECIFIC_INVOICES"},
+            ),
+            "funding_need": (
+                {"SET", "INCREASE_BY", "DECREASE_BY"},
+                {"VND", "PERCENT", "MONTHS", "TEXT"},
+                {"FUNDING_REQUEST"},
+            ),
+        }
+        operations, units, scopes = allowed[self.category]
+        if self.operation not in operations:
+            raise ValueError(f"operation {self.operation!r} is invalid for {self.category}")
+        if self.unit not in units:
+            raise ValueError(f"unit {self.unit!r} is invalid for {self.category}")
+        if self.scope not in scopes:
+            raise ValueError(f"scope {self.scope!r} is invalid for {self.category}")
+        if isinstance(self.value, str) and not self.value.strip():
+            raise ValueError("value must not be blank")
+        specific_scope = self.scope in {
+            "SPECIFIC_ORDERS",
+            "SPECIFIC_INVOICES",
+        }
+        if specific_scope and not self.target_record_ids:
+            raise ValueError(
+                "specific scopes require at least one target_record_id"
+            )
+        if not specific_scope and self.target_record_ids:
+            raise ValueError(
+                "target_record_ids are only valid for specific scopes"
+            )
+        return self
+
+
+class PlannerContractCandidate(StrictModel):
+    """Compact, read-only contract identity exposed to the bootstrap turn."""
+
+    contract_id: str = Field(min_length=1, max_length=100)
+    customer_id: str | None = Field(default=None, max_length=100)
+    customer_name: str | None = Field(default=None, max_length=300)
+    description: str | None = Field(default=None, max_length=1_000)
+    status: str | None = Field(default=None, max_length=100)
+
+
+class PlannerContractPayload(StrictModel):
+    """Contract-only branch emitted by the routed Planner."""
+
+    contract_id: str | None = Field(default=None, max_length=100)
+    contract_match_basis: ContractMatchBasis
+    contract_source_text: str | None = Field(default=None, max_length=500)
+    contract_confidence: float = Field(ge=0, le=1)
+    changes: list[CrisisChange] = Field(default_factory=list, max_length=2)
+    missing_fields: list[str] = Field(default_factory=list, max_length=8)
+
+    @model_validator(mode="after")
+    def validate_contract_payload(self) -> "PlannerContractPayload":
+        categories = [change.category for change in self.changes]
+        if len(categories) != len(set(categories)):
+            raise ValueError("each category may appear only once within a draft")
+        if self.contract_id is None:
+            if self.contract_match_basis != "AMBIGUOUS":
+                raise ValueError("missing contract selection must be AMBIGUOUS")
+            if "contract_id" not in self.missing_fields:
+                raise ValueError("missing contract selection must include contract_id")
+        elif self.contract_match_basis == "AMBIGUOUS":
+            raise ValueError("selected contract cannot be AMBIGUOUS")
+        elif self.contract_match_basis != "CURRENT_DRAFT":
+            if not self.contract_source_text or not self.contract_source_text.strip():
+                raise ValueError("selected contract requires source text")
+        return self
+
+
+class RoutedPlannerOutput(StrictModel):
+    """One-call intent routing output shared by bootstrap and follow-up turns."""
+
+    intent: PlannerIntent
+    assistant_message: str = Field(min_length=1, max_length=500)
+    contract_payload: PlannerContractPayload | None = None
+
+    @model_validator(mode="after")
+    def validate_route(self) -> "RoutedPlannerOutput":
+        if self.intent == "GENERAL" and self.contract_payload is not None:
+            raise ValueError("GENERAL output cannot contain contract_payload")
+        if self.intent == "CONTRACT" and self.contract_payload is None:
+            raise ValueError("CONTRACT output requires contract_payload")
+        return self
+
+
+class CrisisPlannerOutput(StrictModel):
+    draft_id: str = Field(min_length=1, max_length=100)
+    contract_id: str = Field(min_length=1, max_length=100)
+    status: PlannerStatus
+    assistant_message: str = Field(min_length=1, max_length=500)
+    changes: list[CrisisChange] = Field(default_factory=list, max_length=2)
+    missing_fields: list[str] = Field(default_factory=list, max_length=8)
+    requires_confirmation: bool = False
+
+    @model_validator(mode="after")
+    def validate_state(self) -> "CrisisPlannerOutput":
+        change_ids = [change.change_id for change in self.changes]
+        if len(change_ids) != len(set(change_ids)):
+            raise ValueError("change_id must be unique within a draft")
+        categories = [change.category for change in self.changes]
+        if len(categories) != len(set(categories)):
+            raise ValueError("each category may appear only once within a draft")
+
+        if self.status == "READY_FOR_CONFIRMATION":
+            if not self.changes:
+                raise ValueError("a ready draft must contain at least one change")
+            if self.missing_fields:
+                raise ValueError("a ready draft cannot contain missing fields")
+            if not self.requires_confirmation:
+                raise ValueError("a ready draft must require confirmation")
+        elif self.status == "CONFIRMED":
+            if not self.changes:
+                raise ValueError("a confirmed draft must contain at least one change")
+            if self.missing_fields:
+                raise ValueError("a confirmed draft cannot contain missing fields")
+            if self.requires_confirmation:
+                raise ValueError("a confirmed draft cannot still require confirmation")
+        elif self.requires_confirmation:
+            raise ValueError("only a ready draft may require confirmation")
+        return self
+
+
+class PlannerOrderBaseline(StrictModel):
+    order_id: str
+    due_date: date | None = None
+    status: str | None = None
+    order_revenue: float | None = None
+    estimated_cost: float | None = None
+
+
+class PlannerInvoiceBaseline(StrictModel):
+    invoice_id: str
+    order_id: str
+    due_date: date | None = None
+    status: str | None = None
+    invoice_amount: float | None = None
+    paid_date: date | None = None
+
+
+class PlannerFundingBaseline(StrictModel):
+    credit_case_id: str
+    request_type: str | None = None
+    requested_amount: float | None = None
+    tenor: str | None = None
+    collateral_or_basis: str | None = None
+    approval_status: str | None = None
+
+
+class PlannerContractBaseline(StrictModel):
+    contract_id: str
+    description: str | None = None
+    customer_id: str | None = None
+    start_date: date | None = None
+    end_date: date | None = None
+    status: str | None = None
+    contract_value: float | None = None
+    gross_margin: float | None = None
+    payment_terms: str | None = None
+    orders: list[PlannerOrderBaseline] = Field(default_factory=list)
+    invoices: list[PlannerInvoiceBaseline] = Field(default_factory=list)
+    funding_requests: list[PlannerFundingBaseline] = Field(default_factory=list)
+
+
+class CrisisDraft(StrictModel):
+    """Canonical normalized state persisted separately from conversation items."""
+
+    output: CrisisPlannerOutput
+    baseline: PlannerContractBaseline
+    version: int = Field(default=0, ge=0)
+    created_at: datetime
+    updated_at: datetime
+
+
+class CreatePlannerDraftRequest(StrictModel):
+    message: str = Field(min_length=1, max_length=4_000)
+
+
+class PlannerMessageRequest(StrictModel):
+    message: str = Field(min_length=1, max_length=4_000)
+
+
+class PlannerChatRequest(StrictModel):
+    message: str = Field(min_length=1, max_length=4_000)
+    draft_id: str | None = Field(default=None, min_length=1, max_length=100)
+
+
+class PlannerChatResponse(StrictModel):
+    intent: PlannerIntent
+    assistant_message: str = Field(min_length=1, max_length=500)
+    draft: CrisisPlannerOutput | None = None
+
+
+class PlannerResetResponse(StrictModel):
+    draft_id: str
+    reset: Literal[True] = True
+
+
+__all__ = [
+    "ChangeCategory",
+    "ChangeOperation",
+    "ChangeScope",
+    "ChangeUnit",
+    "ContractMatchBasis",
+    "CreatePlannerDraftRequest",
+    "CrisisChange",
+    "CrisisDraft",
+    "CrisisPlannerOutput",
+    "PlannerChatRequest",
+    "PlannerChatResponse",
+    "PlannerContractPayload",
+    "PlannerContractCandidate",
+    "PlannerContractBaseline",
+    "PlannerFundingBaseline",
+    "PlannerInvoiceBaseline",
+    "PlannerMessageRequest",
+    "PlannerIntent",
+    "PlannerOrderBaseline",
+    "PlannerResetResponse",
+    "PlannerStatus",
+    "RoutedPlannerOutput",
+]

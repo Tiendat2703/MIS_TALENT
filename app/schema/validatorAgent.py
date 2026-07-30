@@ -45,6 +45,11 @@ VERDICT_VALUES = Literal[
 
 # Chỉ verdict này cho phép pipeline đi tiếp. Mọi verdict khác là một cổng chặn.
 PASSING_VERDICTS = {"PASS"}
+STAGE_AGENT = {
+    "finance": "Finance_Agent",
+    "risk": "Risk_Agent",
+    "decision": "Decision_Agent",
+}
 
 
 class ChecklistItemResult(StrictModel):
@@ -87,6 +92,7 @@ class ValidationReport(StrictModel):
 
     session_id: int = Field(gt=0)
     stage: Stage
+    attempt: int = Field(default=1, ge=1)
     validated_agent: str = Field(min_length=1)
     verdict: VERDICT_VALUES
     checklist_results: list[ChecklistItemResult] = Field(min_length=1)
@@ -100,6 +106,11 @@ class ValidationReport(StrictModel):
 
     @model_validator(mode="after")
     def _consistency(self) -> "ValidationReport":
+        expected_agent = STAGE_AGENT[self.stage]
+        if self.validated_agent != expected_agent:
+            raise ValueError(
+                f"validated_agent must be {expected_agent!r} for stage {self.stage!r}"
+            )
         # PASS phải sạch: không kèm phiếu phản biện.
         if self.verdict in PASSING_VERDICTS and self.challenge_tickets:
             raise ValueError("PASS verdict must not carry challenge tickets")
@@ -126,6 +137,14 @@ class ValidationReport(StrictModel):
                     f"Challenge ticket stage {ticket.stage} does not match "
                     f"report stage {self.stage}"
                 )
+            if ticket.target_agent != expected_agent:
+                raise ValueError(
+                    f"Challenge ticket target_agent must be {expected_agent!r}"
+                )
+            if ticket.verdict != self.verdict:
+                raise ValueError(
+                    "Challenge ticket verdict must match its ValidationReport verdict"
+                )
         return self
 
 
@@ -134,6 +153,7 @@ __all__ = [
     "CheckCategory",
     "ChecklistItemResult",
     "PASSING_VERDICTS",
+    "STAGE_AGENT",
     "Stage",
     "ValidationReport",
     "VERDICT_VALUES",

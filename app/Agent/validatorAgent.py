@@ -23,17 +23,13 @@ from typing import Any
 from app.Agent.bus import event_bus
 from app.Agent.hooks import AppContext
 from app.Agent.prompt_loader import load_prompt
-from app.schema.validatorAgent import Stage, ValidationReport
+from app.schema.validatorAgent import STAGE_AGENT, Stage, ValidationReport
 
 PROMPT_PATH = Path(__file__).resolve().parents[1] / "skills" / "validatorAgent.md"
 AGENT_NAME = "Validator_Agent"
 
 _VALID_STAGES: tuple[str, ...] = ("finance", "risk", "decision")
-_STAGE_AGENT = {
-    "finance": "Finance_Agent",
-    "risk": "Risk_Agent",
-    "decision": "Decision_Agent",
-}
+_STAGE_AGENT = STAGE_AGENT
 
 _STANDALONE_AGENT = None
 
@@ -77,11 +73,18 @@ def _normalize_report(
     report: ValidationReport,
     session_id: int,
     stage: str,
+    attempt: int,
 ) -> ValidationReport:
-    """Ghim session_id/stage/validated_at theo input, chạy lại validator schema."""
+    """Ghim identity/attempt/time theo input, chạy lại validator schema."""
     data = report.model_dump()
     data["session_id"] = session_id
     data["stage"] = stage
+    data["attempt"] = attempt
+    data["validated_agent"] = _STAGE_AGENT[stage]
+    for ticket in data["challenge_tickets"]:
+        ticket["stage"] = stage
+        ticket["target_agent"] = _STAGE_AGENT[stage]
+        ticket["verdict"] = data["verdict"]
     data["validated_at"] = datetime.now(timezone.utc)
     return ValidationReport.model_validate(data)
 
@@ -112,12 +115,15 @@ async def validate_stage(
     *,
     context: AppContext | None = None,
     max_turns: int = 6,
+    attempt: int = 1,
 ) -> ValidationReport:
     """Chạy Validate Agent cho đúng một stage và trả về ValidationReport (gate)."""
     from agents import Runner
 
     if stage not in _VALID_STAGES:
         raise ValueError(f"Unknown validation stage: {stage!r}")
+    if attempt < 1:
+        raise ValueError("Validation attempt must be at least 1")
 
     if context is None:
         context = AppContext(
@@ -132,10 +138,11 @@ async def validate_stage(
         {
             "session_id": session_id,
             "stage": stage,
+            "attempt": attempt,
             "instruction": (
                 f"Kiểm tra {_STAGE_AGENT[stage]}. Gọi load_validation_evidence đúng một "
                 f"lần với session_id={session_id}, stage={stage!r}, chấm checklist của "
-                "stage rồi trả ValidationReport."
+                f"stage cho lần chạy attempt={attempt} rồi trả ValidationReport."
             ),
         },
         ensure_ascii=False,
@@ -146,9 +153,9 @@ async def validate_stage(
         {
             "type": "validation_started",
             "agent": AGENT_NAME,
-            "task": f"Validator kiểm tra {_STAGE_AGENT[stage]}",
+            "task": f"Validator kiểm tra {_STAGE_AGENT[stage]} (lần {attempt})",
             "status": "running",
-            "data": {"stage": stage},
+            "data": {"stage": stage, "attempt": attempt},
         },
     )
 
@@ -161,7 +168,7 @@ async def validate_stage(
     if not isinstance(result.final_output, ValidationReport):
         raise TypeError("Validator did not return a ValidationReport")
 
-    report = _normalize_report(result.final_output, session_id, stage)
+    report = _normalize_report(result.final_output, session_id, stage, attempt)
 
     await event_bus.emit(
         session_id,
@@ -170,7 +177,7 @@ async def validate_stage(
             "agent": AGENT_NAME,
             "target_agent": _STAGE_AGENT[stage],
             "task": (
-                f"{_STAGE_AGENT[stage]}: {report.verdict}"
+                f"{_STAGE_AGENT[stage]} lần {attempt}: {report.verdict}"
                 + ("" if report.passed else f" — {len(report.challenge_tickets)} ticket")
             ),
             "status": "done" if report.passed else "review",

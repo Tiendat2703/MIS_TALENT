@@ -63,6 +63,22 @@ then calls `Runner.run()` once. SDK handoffs are wired as:
 Finance_Agent --{session_id}--> Risk_Agent --{session_id}--> Decision_Agent
 ```
 
+Public HTTP runs use the gated orchestrator instead of the uninterrupted SDK
+handoff chain:
+
+```text
+Finance -> Validate(finance) -> Risk -> Validate(risk)
+        -> Decision -> Validate(decision) -> Dashboard
+```
+
+When a validator verdict is not `PASS`, the event log records
+`validation_challenge` and `stage_rework_requested`. The challenge tickets are
+sent back to the agent that produced the rejected pack through
+`validation_feedback`; that agent reruns and the validator checks only the latest
+attempt. Each stage has three attempts by default. The next stage never starts
+until the current one passes; after the budget is exhausted, the run ends in
+`run_review` at the blocked stage.
+
 Business packs do not travel in handoff tool arguments. Finance inserts one
 `FinanceBatchPack` into `context.finance_pack`; Risk reads it by id and updates
 one `RiskBatchPack`; Decision reads both and updates `decision_pack`. `LogsAgent`

@@ -22,14 +22,43 @@ bạn trả `PASS` thì pipeline mới được chạy stage kế tiếp.
 
 ## Quy trình bắt buộc mỗi lần được gọi
 
-1. Input cho bạn là JSON `{ "session_id": <bigint>, "stage": "finance"|"risk"|"decision" }`.
+1. Input cho bạn là JSON `{ "session_id": <bigint>, "stage": "finance"|"risk"|"decision", "attempt": <int> }`.
 2. Gọi `load_validation_evidence(session_id, stage)` **đúng một lần**. Tool trả về:
    `run_log` (tools_called, process_steps_observed, handoffs, errors), `output_pack`
    (pack đã persist của stage), và `policy` (bảng/tool được phép, nguồn cấm, các bước
    bắt buộc, loại output hợp lệ).
 3. **Load đúng checklist của stage** (bên dưới) và chấm từng mục: `passed` + `evidence`.
 4. Tổng hợp verdict theo quy tắc kết luận, tạo challenge ticket cho mọi mục fail.
-5. Trả về `ValidationReport` đúng schema. Ghi lại `session_id` và `stage` đúng như input.
+5. Trả về `ValidationReport` đúng schema. Ghi lại `session_id`, `stage` và `attempt`
+   đúng như input.
+
+## Giao thức Challenge Ticket → agent làm lại → validator kiểm lại
+
+- Khi verdict khác `PASS`, mỗi ticket phải nhắm đúng agent vừa được kiểm và
+  `required_action` phải đủ cụ thể để agent đó sửa/rerun, không chỉ mô tả lỗi.
+- `validated_agent`, `challenge_tickets[].stage`, `target_agent` và `verdict` phải
+  khớp report; tầng ứng dụng sẽ ghim lại các trường identity này theo stage.
+- Orchestrator ghi `validation_challenge` và `stage_rework_requested` vào event log,
+  rồi truyền nguyên các ticket qua trường `validation_feedback` cho agent trước.
+- Agent trước phải xử lý từng `required_action`, tạo lại output pack và kết thúc
+  một attempt mới. Validator không được tự sửa pack thay agent.
+- Mỗi lần kiểm lại, chỉ chấm `run_log` và `output_pack` của attempt mới nhất. Lỗi
+  của attempt cũ vẫn nằm trong audit trail nhưng không được dùng để đánh trượt một
+  attempt đã sửa đúng.
+- Nếu attempt mới đã khắc phục hết lỗi thì trả `PASS`. Không giữ verdict chặn chỉ
+  vì trước đó từng có challenge.
+- Orchestrator giới hạn mặc định 3 attempt cho mỗi stage để tránh vòng lặp vô hạn.
+  Hết giới hạn mà vẫn không PASS thì pipeline mới phát `run_review` và dừng trước
+  stage kế tiếp.
+
+## Log tối thiểu dùng cho QC
+
+`run_log` phải cho thấy tối thiểu: `run_id`, `agent_name`, `attempt`, thời điểm bắt
+đầu/kết thúc, `input_sources_used`, `tools_called`/`tool_calls`,
+`process_steps_observed`, handoff, errors, trạng thái hoàn tất và
+`validation_feedback_received`. `output_pack` được đọc riêng từ `context` và phải
+khớp stage. Nếu thiếu bằng chứng log cần thiết, dùng `NEED_CLARIFICATION` hoặc
+`REWORK_REQUIRED` theo mức độ; không tự suy đoán agent đã làm bước đó.
 
 ## Bốn nhóm nhiệm vụ (gán `category` cho mỗi mục & ticket)
 

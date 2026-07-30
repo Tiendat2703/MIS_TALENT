@@ -23,6 +23,7 @@ def _finance_data() -> dict:
     return {
         "source": "database",
         "scenario": None,
+        "invoice_reference_date": date(2026, 7, 30),
         "orders": [
             {
                 "order_id": "ORD-007",
@@ -68,9 +69,25 @@ def _finance_data() -> dict:
             "company_name": "OPC",
             "confidential_policy": "must not enter the replay snapshot",
         },
-        "contracts": [{"contract_id": "CON-005", "payment_terms": "private"}],
+        "contracts": [{
+            "contract_id": "CON-005",
+            "contract_value": Decimal("1000000000"),
+            "start_date": date(2026, 6, 1),
+            "end_date": date(2026, 12, 31),
+            "status": "Active",
+            "payment_terms": "30% advance, 70% acceptance",
+            "internal_note": "must not enter the replay snapshot",
+        }],
         "services": [{"service_id": "SVC-002", "description": "private"}],
-        "invoices": [{"invoice_id": "INV-001"}],
+        "invoices": [{
+            "invoice_id": "INV-006",
+            "order_id": "ORD-007",
+            "invoice_amount": Decimal("800000000"),
+            "issue_date": date(2026, 9, 30),
+            "due_date": date(2026, 10, 15),
+            "status": "Not issued",
+            "internal_note": "must not enter the replay snapshot",
+        }],
         "bank_txn": [{"txn_id": "TXN-001"}],
         "customers": [{"customer_id": "CUS-001"}],
     }
@@ -164,13 +181,42 @@ def test_finance_baseline_snapshot_is_minimal_typed_and_deterministic() -> None:
     assert baseline["cashflow"][0]["direct_cost"] == 420_000_000
     assert "management_note" not in baseline["cashflow"][1]
     assert baseline["profile"] == {"target_gross_margin": 0.28}
-    assert set(baseline) == {"orders", "cashflow", "profile"}
+    assert baseline["contracts"] == [{
+        "contract_id": "CON-005",
+        "contract_value": 1_000_000_000,
+        "start_date": "2026-06-01",
+        "end_date": "2026-12-31",
+        "status": "Active",
+        "payment_terms": "30% advance, 70% acceptance",
+    }]
+    assert baseline["invoices"] == [{
+        "invoice_id": "INV-006",
+        "order_id": "ORD-007",
+        "invoice_amount": 800_000_000,
+        "issue_date": "2026-09-30",
+        "due_date": "2026-10-15",
+        "status": "Not issued",
+    }]
+    assert baseline["invoice_reference_date"] == "2026-07-30"
+    assert set(baseline) == {
+        "orders",
+        "cashflow",
+        "profile",
+        "contracts",
+        "invoices",
+        "invoice_reference_date",
+    }
 
     metadata = snapshot["baseline_metadata"]
-    assert metadata["schema_version"] == "finance-baseline-v1"
+    assert metadata["schema_version"] == "finance-baseline-v2"
     assert metadata["finance_formula_version"] == "finance-formulas-v1"
     assert metadata["source"] == "database"
-    assert metadata["record_counts"] == {"orders": 2, "cashflow": 2}
+    assert metadata["record_counts"] == {
+        "orders": 2,
+        "cashflow": 2,
+        "contracts": 1,
+        "invoices": 1,
+    }
     assert metadata["source_snapshot_hash"].startswith("sha256:")
 
     reordered = _finance_data()
@@ -191,6 +237,48 @@ def test_finance_baseline_snapshot_is_minimal_typed_and_deterministic() -> None:
         ]
         != metadata["source_snapshot_hash"]
     )
+
+
+def test_finance_baseline_v1_without_reference_date_remains_verifiable() -> None:
+    data = _finance_data()
+    data.pop("invoice_reference_date")
+
+    snapshot = writeLogs.build_finance_baseline_snapshot(data)
+
+    assert snapshot["baseline_metadata"]["schema_version"] == "finance-baseline-v1"
+    assert set(snapshot["baseline_inputs"]) == {"orders", "cashflow", "profile"}
+    assert writeLogs.verify_finance_baseline_snapshot(snapshot)[
+        "schema_version"
+    ] == "finance-baseline-v1"
+
+
+def test_invoice_issue_date_preserves_null_and_omits_absent_source_field() -> None:
+    data = _finance_data()
+    data["invoices"] = [
+        {
+            "invoice_id": "INV-NULL",
+            "order_id": "ORD-007",
+            "invoice_amount": 100,
+            "issue_date": None,
+            "due_date": "2026-10-15",
+            "status": "Not issued",
+        },
+        {
+            "invoice_id": "INV-MISSING",
+            "order_id": "ORD-007",
+            "invoice_amount": 200,
+            "due_date": "2026-11-15",
+            "status": "Not issued",
+        },
+    ]
+
+    invoices = writeLogs.build_finance_baseline_snapshot(data)[
+        "baseline_inputs"
+    ]["invoices"]
+    by_id = {invoice["invoice_id"]: invoice for invoice in invoices}
+
+    assert by_id["INV-NULL"]["issue_date"] is None
+    assert "issue_date" not in by_id["INV-MISSING"]
 
 
 def test_finance_log_keeps_response_and_adds_root_baseline() -> None:
@@ -297,7 +385,11 @@ async def test_prepare_finance_handoff_persists_baseline_in_context_pack(
     assert persisted.baseline_metadata["record_counts"] == {
         "orders": 1,
         "cashflow": 1,
+        "contracts": 1,
+        "invoices": 0,
     }
+    assert persisted.baseline_inputs["contracts"][0]["payment_terms"] == "Monthly"
+    assert persisted.baseline_inputs["invoice_reference_date"] == "2026-07-30"
     assert writeLogs.verify_finance_baseline_snapshot(
         persisted.model_dump(mode="json")
     )["source_snapshot_hash"] == persisted.baseline_metadata[
@@ -340,6 +432,9 @@ async def test_standalone_finance_run_persists_baseline_in_context_pack(
         "projected_closing_cash"
     ] == -160_000_000
     assert persisted.baseline_metadata["source"] == "test"
+    assert persisted.baseline_metadata["schema_version"] == "finance-baseline-v2"
+    assert persisted.baseline_inputs["contracts"][0]["payment_terms"] == "Monthly"
+    assert persisted.baseline_inputs["invoice_reference_date"] == "2026-07-30"
     writeLogs.verify_finance_baseline_snapshot(
         persisted.model_dump(mode="json")
     )

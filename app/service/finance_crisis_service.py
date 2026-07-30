@@ -1,4 +1,4 @@
-"""Deterministic cost-change scenarios for the Finance Agent.
+"""Deterministic cost and payment-term scenarios for the Finance Agent.
 
 This module is intentionally independent of database and Neo4j access.  A
 caller first resolves a governed baseline and graph, then passes its
@@ -24,12 +24,21 @@ from app.schema.calculation_graph import ChangeOperation, CrisisField
 from app.schema.finance_crisis import (
     CashflowChangeDetail,
     CrisisCostAllocation,
+    FinanceAppliedChangeResult,
+    FinanceCalculationStep,
+    FinanceCrisisBatchDeltas,
+    FinanceCrisisBatchRequest,
+    FinanceCrisisBatchResult,
+    FinanceCrisisBatchSnapshot,
+    FinanceCrisisChange,
     FinanceCrisisDeltas,
     FinanceCrisisRequest,
     FinanceCrisisResult,
     FinanceCrisisSnapshot,
     MonthlyCostAllocation,
+    PaymentTermsRecalculation,
 )
+from app.service.finance_handoff import resolve_funding_term_amount
 from app.tools.FinanceAgent.liquidity import analyze_liquidity
 from app.tools.FinanceAgent.margin import analyze_margin
 
@@ -38,6 +47,7 @@ _ORDER_COST_TARGET = re.compile(r"^order:([^:]+):estimated_cost$")
 _CASHFLOW_COST_TARGET = re.compile(
     r"^cashflow:(\d{4}-(?:0[1-9]|1[0-2])):direct_cost$"
 )
+_CONTRACT_PAYMENT_TARGET = re.compile(r"^contract:([^:]+):payment_terms$")
 _PERCENT_UNITS = {"%", "PERCENT", "PERCENTAGE", "PCT"}
 _DAY_UNITS = {"DAY", "DAYS"}
 _TEXT_UNITS = {"TEXT"}
@@ -50,7 +60,20 @@ class _ResolvedTarget:
     record_id: str
     field: str
     record_index: int
-    before_value: float
+    before_value: Any
+
+
+@dataclass(frozen=True)
+class _PlannedBatchChange:
+    """One validated, baseline-relative mutation in a Finance batch."""
+
+    change: FinanceCrisisChange
+    target: _ResolvedTarget
+    changed_value: Any
+    delta: float | None
+    cost_by_month: dict[str, float]
+    allocation: CrisisCostAllocation | None
+    payment_terms: PaymentTermsRecalculation | None
 
 
 def _unit_key(unit: str | None) -> str | None:
@@ -154,7 +177,7 @@ def apply_change_value(
 
 
 def _baseline_from_sources(
-    request: FinanceCrisisRequest,
+    request: FinanceCrisisRequest | FinanceCrisisBatchRequest,
     *,
     finance_log: Mapping[str, Any] | None,
     baseline_inputs: Mapping[str, Any] | None,
@@ -278,27 +301,77 @@ def _resolve_target(
             before_value=before,
         )
 
+    payment_match = _CONTRACT_PAYMENT_TARGET.fullmatch(target_key)
+    if payment_match:
+        contract_id = payment_match.group(1)
+        contracts = _record_list(inputs, "contracts")
+        index, contract = _unique_record(
+            contracts,
+            id_field="contract_id",
+            record_id=contract_id,
+            collection="contracts",
+        )
+        raw_terms = contract.get("payment_terms")
+        if not isinstance(raw_terms, str) or not raw_terms.strip():
+            raise ValueError(
+                f"Contract {contract_id!r} has no payment_terms baseline"
+            )
+        return _ResolvedTarget(
+            kind="CONTRACT_PAYMENT_TERMS",
+            record_id=contract_id,
+            field="payment_terms",
+            record_index=index,
+            before_value=raw_terms,
+        )
+
     raise ValueError(
         "Unsupported target_key. Expected order:{id}:estimated_cost or "
-        "cashflow:{YYYY-MM}:direct_cost"
+        "cashflow:{YYYY-MM}:direct_cost or "
+        "contract:{id}:payment_terms"
     )
 
 
-def _validate_cost_change(request: FinanceCrisisRequest) -> float:
-    if request.change.crisis_field is not CrisisField.COST:
+def _validate_finance_cost_change(change: FinanceCrisisChange) -> float:
+    if change.crisis_field is not CrisisField.COST:
         raise ValueError(
             "Finance cost scenario requires crisis_field=cost_change"
         )
-    operation = request.change.operation
+    operation = change.operation
     if operation in {ChangeOperation.SHIFT_DATE, ChangeOperation.REPLACE}:
         raise ValueError(f"{operation.value} cannot be applied to a cost target")
     result = apply_change_value(
         current_value=0.0,  # validates operation, value, and unit semantics
         operation=operation,
-        value=request.change.value,
-        unit=request.change.unit,
+        value=change.value,
+        unit=change.unit,
     )
     return _number(result, label="validated change result")
+
+
+def _validate_finance_payment_change(change: FinanceCrisisChange) -> str:
+    if change.crisis_field is not CrisisField.PAYMENT:
+        raise ValueError(
+            "Finance payment scenario requires crisis_field=payment_change"
+        )
+    if change.operation is not ChangeOperation.REPLACE:
+        raise ValueError(
+            "Contract payment_terms only supports operation=REPLACE"
+        )
+    if not isinstance(change.value, str) or not change.value.strip():
+        raise ValueError("payment_terms replacement value must be non-empty text")
+    normalized_unit = _unit_key(change.unit)
+    if normalized_unit not in (None, *_TEXT_UNITS):
+        raise ValueError("payment_terms replacement unit must be TEXT")
+    return change.value.strip()
+
+
+def _validate_change_for_target(
+    change: FinanceCrisisChange,
+    target: _ResolvedTarget,
+) -> Any:
+    if target.kind == "CONTRACT_PAYMENT_TERMS":
+        return _validate_finance_payment_change(change)
+    return _validate_finance_cost_change(change)
 
 
 def _month_range(start: Any, end: Any) -> list[str]:
@@ -349,6 +422,44 @@ def _normalize_cashflow(
                 raise ValueError(f"Cashflow month {month!r} has no {field}")
             _number(row[field], label=f"cashflow[{month}].{field}")
     return sorted(cashflow, key=lambda row: row["month"])
+
+
+def _payment_terms_recalculation(
+    inputs: Mapping[str, Any],
+    target: _ResolvedTarget,
+    after_terms: str,
+) -> PaymentTermsRecalculation:
+    """Map payment-method text without changing aggregate monthly cashflow."""
+
+    contracts = _record_list(inputs, "contracts")
+    contract = contracts[target.record_index]
+    before_terms = str(target.before_value)
+    raw_contract_value = contract.get("contract_value")
+    contract_value: float | None = None
+    if raw_contract_value is not None:
+        try:
+            parsed_value = _number(
+                raw_contract_value,
+                label=f"contracts[{target.record_id}].contract_value",
+            )
+        except ValueError:
+            parsed_value = 0.0
+        if parsed_value > 0:
+            contract_value = parsed_value
+
+    return PaymentTermsRecalculation(
+        contract_id=target.record_id,
+        before_terms=before_terms,
+        after_terms=after_terms,
+        funding_term_before=resolve_funding_term_amount(
+            before_terms,
+            contract_value,
+        ),
+        funding_term_after=resolve_funding_term_amount(
+            after_terms,
+            contract_value,
+        ),
+    )
 
 
 def _overlay_cost_deltas(
@@ -468,6 +579,232 @@ def _dump(model: Any) -> dict[str, Any]:
     return model.model_dump(mode="json")
 
 
+def _append_calculation_step(
+    steps: list[FinanceCalculationStep],
+    *,
+    stage: str,
+    component: str,
+    inputs: Mapping[str, Any] | None = None,
+    outputs: Mapping[str, Any] | None = None,
+) -> None:
+    steps.append(
+        FinanceCalculationStep(
+            sequence=len(steps) + 1,
+            stage=stage,
+            component=component,
+            inputs=deepcopy(dict(inputs or {})),
+            outputs=deepcopy(dict(outputs or {})),
+        )
+    )
+
+
+def _summary(
+    payload: Mapping[str, Any],
+    fields: tuple[str, ...],
+) -> dict[str, Any]:
+    return {
+        field: deepcopy(payload[field])
+        for field in fields
+        if field in payload
+    }
+
+
+def _cashflow_trace(
+    details: list[CashflowChangeDetail],
+) -> list[dict[str, Any]]:
+    return [
+        detail.model_dump(mode="json")
+        for detail in details
+        if detail.cost_delta != 0 or detail.cumulative_cost_delta != 0
+    ]
+
+
+def _batch_margin_delta(
+    before: Mapping[str, Any],
+    after: Mapping[str, Any],
+    order_ids: list[str],
+) -> dict[str, float]:
+    """Return aggregate and per-order margin movement for one batch."""
+
+    result = {
+        field: round(
+            _number(after.get(field), label=f"margin.after.{field}")
+            - _number(before.get(field), label=f"margin.before.{field}"),
+            4 if field.endswith("_pct") else 2,
+        )
+        for field in (
+            "portfolio_cost",
+            "portfolio_margin_amount",
+            "portfolio_margin_pct",
+        )
+    }
+
+    def order_metric(
+        payload: Mapping[str, Any],
+        order_id: str,
+        field: str,
+    ) -> float:
+        matches = [
+            row
+            for row in payload.get("by_order", [])
+            if str(row.get("order_id")) == order_id
+        ]
+        if len(matches) != 1:
+            raise ValueError(
+                "Margin calculator did not return exactly one order "
+                f"{order_id!r}"
+            )
+        return _number(
+            matches[0].get(field),
+            label=f"margin.by_order[{order_id}].{field}",
+        )
+
+    for order_id in order_ids:
+        result[f"order:{order_id}:margin_amount"] = round(
+            order_metric(after, order_id, "margin_amount")
+            - order_metric(before, order_id, "margin_amount"),
+            2,
+        )
+        result[f"order:{order_id}:margin_pct"] = round(
+            order_metric(after, order_id, "margin_pct")
+            - order_metric(before, order_id, "margin_pct"),
+            4,
+        )
+    return result
+
+
+def _plan_batch_changes(
+    request: FinanceCrisisBatchRequest,
+    scenario_inputs: dict[str, Any],
+    *,
+    cashflow_months: set[str],
+) -> list[_PlannedBatchChange]:
+    """Validate every change and calculate baseline-relative deltas.
+
+    No baseline record is mutated here. This makes validation atomic and keeps
+    the final outcome independent from the order of ``request.changes``.
+    """
+
+    planned: list[_PlannedBatchChange] = []
+    for change in request.changes:
+        target = _resolve_target(scenario_inputs, change.target_key)
+        validated_value = _validate_change_for_target(change, target)
+
+        if target.kind == "CONTRACT_PAYMENT_TERMS":
+            changed_value = str(
+                apply_change_value(
+                    target.before_value,
+                    change.operation,
+                    validated_value,
+                    change.unit,
+                )
+            )
+            payment_terms = _payment_terms_recalculation(
+                scenario_inputs,
+                target,
+                changed_value,
+            )
+            planned.append(
+                _PlannedBatchChange(
+                    change=change,
+                    target=target,
+                    changed_value=changed_value,
+                    delta=None,
+                    cost_by_month={},
+                    allocation=None,
+                    payment_terms=payment_terms,
+                )
+            )
+            continue
+
+        changed_value = _number(
+            apply_change_value(
+                target.before_value,
+                change.operation,
+                change.value,
+                change.unit,
+            ),
+            label=f"{change.target_key} after change",
+        )
+        if changed_value < 0:
+            raise ValueError(f"{target.field} cannot be negative")
+        delta = round(changed_value - target.before_value, 2)
+
+        allocation: CrisisCostAllocation | None = None
+        cost_by_month: dict[str, float]
+        if target.kind == "ORDER_ESTIMATED_COST":
+            order = _record_list(
+                scenario_inputs,
+                "orders",
+            )[target.record_index]
+            active_months = _month_range(
+                order.get("order_date"),
+                order.get("due_date"),
+            )
+            cost_by_month = _split_evenly(delta, active_months)
+            in_horizon = round(
+                sum(
+                    month_delta
+                    for month, month_delta in cost_by_month.items()
+                    if month in cashflow_months
+                ),
+                2,
+            )
+            allocation = CrisisCostAllocation(
+                policy="EVEN_BETWEEN_ORDER_AND_DUE_MONTH",
+                order_id=target.record_id,
+                start_month=active_months[0],
+                end_month=active_months[-1],
+                months=[
+                    MonthlyCostAllocation(
+                        month=month,
+                        delta=month_delta,
+                        in_cashflow_horizon=month in cashflow_months,
+                    )
+                    for month, month_delta in cost_by_month.items()
+                ],
+                in_horizon_delta=in_horizon,
+                out_of_horizon_delta=round(delta - in_horizon, 2),
+            )
+        else:
+            cost_by_month = {target.record_id: delta}
+
+        planned.append(
+            _PlannedBatchChange(
+                change=change,
+                target=target,
+                changed_value=changed_value,
+                delta=delta,
+                cost_by_month=cost_by_month,
+                allocation=allocation,
+                payment_terms=None,
+            )
+        )
+    return planned
+
+
+def _sum_cost_deltas(
+    planned: list[_PlannedBatchChange],
+) -> tuple[dict[str, float], dict[str, float], dict[str, float]]:
+    derived: dict[str, float] = {}
+    explicit: dict[str, float] = {}
+    for item in planned:
+        if item.target.kind == "ORDER_ESTIMATED_COST":
+            destination = derived
+        elif item.target.kind == "CASHFLOW_DIRECT_COST":
+            destination = explicit
+        else:
+            continue
+        for month, delta in item.cost_by_month.items():
+            destination[month] = round(
+                destination.get(month, 0.0) + delta,
+                2,
+            )
+
+    combined = dict(derived)
+    for month, delta in explicit.items():
+        combined[month] = round(combined.get(month, 0.0) + delta, 2)
+    return derived, explicit, combined
 def recalculate_finance_crisis(
     request: FinanceCrisisRequest | Mapping[str, Any],
     *,
@@ -484,13 +821,31 @@ def recalculate_finance_crisis(
     if not isinstance(request, FinanceCrisisRequest):
         request = FinanceCrisisRequest.model_validate(request)
 
+    calculation_trace: list[FinanceCalculationStep] = []
     scenario_inputs = _baseline_from_sources(
         request,
         finance_log=finance_log,
         baseline_inputs=baseline_inputs,
     )
-    _validate_cost_change(request)
     target = _resolve_target(scenario_inputs, request.change.target_key)
+    validated_change_value = _validate_change_for_target(
+        request.change,
+        target,
+    )
+    _append_calculation_step(
+        calculation_trace,
+        stage="RESOLVE_TARGET",
+        component=(
+            "app.service.finance_crisis_service._resolve_target"
+        ),
+        inputs={"target_key": request.change.target_key},
+        outputs={
+            "target_kind": target.kind,
+            "record_id": target.record_id,
+            "field": target.field,
+            "before_value": target.before_value,
+        },
+    )
 
     cashflow_before = deepcopy(_normalize_cashflow(scenario_inputs))
     profile = scenario_inputs.get("profile")
@@ -500,8 +855,77 @@ def recalculate_finance_crisis(
     margin_before_payload: dict[str, Any] | None = None
     margin_after_payload: dict[str, Any] | None = None
     allocation: CrisisCostAllocation | None = None
+    payment_terms_result: PaymentTermsRecalculation | None = None
+    requires_confirmation = False
 
-    if target.kind == "ORDER_ESTIMATED_COST":
+    if target.kind == "CONTRACT_PAYMENT_TERMS":
+        after_value = str(
+            apply_change_value(
+                target.before_value,
+                request.change.operation,
+                validated_change_value,
+                request.change.unit,
+            )
+        )
+        payment_terms_result = _payment_terms_recalculation(
+            scenario_inputs,
+            target,
+            after_value,
+        )
+        requires_confirmation = payment_terms_result.requires_confirmation
+        contracts = _record_list(scenario_inputs, "contracts")
+        contracts[target.record_index][target.field] = after_value
+        target_delta = None
+        _append_calculation_step(
+            calculation_trace,
+            stage="APPLY_CHANGE",
+            component=(
+                "app.service.finance_crisis_service.apply_change_value"
+            ),
+            inputs={
+                "operation": request.change.operation.value,
+                "operand": request.change.value,
+                "unit": request.change.unit,
+                "before_value": target.before_value,
+            },
+            outputs={
+                "after_value": after_value,
+                "delta": None,
+            },
+        )
+        _append_calculation_step(
+            calculation_trace,
+            stage="MAP_PAYMENT_TERMS",
+            component=(
+                "app.service.finance_handoff."
+                "resolve_funding_term_amount"
+            ),
+            inputs={
+                "contract_id": target.record_id,
+                "before_terms": target.before_value,
+                "after_terms": after_value,
+            },
+            outputs={
+                "funding_term_before": (
+                    payment_terms_result.funding_term_before
+                ),
+                "funding_term_after": (
+                    payment_terms_result.funding_term_after
+                ),
+                "cashflow_effect": payment_terms_result.cashflow_effect,
+                "cashflow_recalculated": (
+                    payment_terms_result.cashflow_recalculated
+                ),
+                "requires_confirmation": requires_confirmation,
+            },
+        )
+        calculators_run = [
+            "payment_terms_mapping",
+            "liquidity_funding",
+        ]
+        margin_deltas = None
+        details: list[CashflowChangeDetail] = []
+    elif target.kind == "ORDER_ESTIMATED_COST":
         orders = _record_list(scenario_inputs, "orders")
         contracts = (
             _record_list(scenario_inputs, "contracts")
@@ -522,6 +946,27 @@ def recalculate_finance_crisis(
                 deepcopy(services),
             )
         )
+        _append_calculation_step(
+            calculation_trace,
+            stage="RUN_MARGIN_BASELINE",
+            component=(
+                "app.tools.FinanceAgent.margin.analyze_margin"
+            ),
+            inputs={
+                "cashflow_version": "BASELINE",
+                "order_count": len(orders),
+            },
+            outputs=_summary(
+                margin_before_payload,
+                (
+                    "portfolio_revenue",
+                    "portfolio_cost",
+                    "portfolio_margin_amount",
+                    "portfolio_margin_pct",
+                    "margin_pressure_flag",
+                ),
+            ),
+        )
         order = orders[target.record_index]
         after_value = _number(
             apply_change_value(
@@ -535,18 +980,79 @@ def recalculate_finance_crisis(
         if after_value < 0:
             raise ValueError("estimated_cost cannot be negative")
         order[target.field] = after_value
+        target_delta = round(after_value - target.before_value, 2)
+        _append_calculation_step(
+            calculation_trace,
+            stage="APPLY_CHANGE",
+            component=(
+                "app.service.finance_crisis_service.apply_change_value"
+            ),
+            inputs={
+                "operation": request.change.operation.value,
+                "operand": request.change.value,
+                "unit": request.change.unit,
+                "before_value": target.before_value,
+            },
+            outputs={
+                "after_value": after_value,
+                "delta": target_delta,
+            },
+        )
 
         margin_after_payload = _dump(
             analyze_margin(orders, contracts, profile, services)
         )
-        target_delta = round(after_value - target.before_value, 2)
+        _append_calculation_step(
+            calculation_trace,
+            stage="RUN_MARGIN_SCENARIO",
+            component=(
+                "app.tools.FinanceAgent.margin.analyze_margin"
+            ),
+            inputs={
+                "cashflow_version": "SCENARIO",
+                "order_count": len(orders),
+            },
+            outputs=_summary(
+                margin_after_payload,
+                (
+                    "portfolio_revenue",
+                    "portfolio_cost",
+                    "portfolio_margin_amount",
+                    "portfolio_margin_pct",
+                    "margin_pressure_flag",
+                ),
+            ),
+        )
         active_months = _month_range(
             order.get("order_date"),
             order.get("due_date"),
         )
         cost_by_month = _split_evenly(target_delta, active_months)
+        _append_calculation_step(
+            calculation_trace,
+            stage="ALLOCATE_ORDER_COST",
+            component=(
+                "app.service.finance_crisis_service._split_evenly"
+            ),
+            inputs={
+                "order_id": target.record_id,
+                "target_delta": target_delta,
+                "start_month": active_months[0],
+                "end_month": active_months[-1],
+            },
+            outputs={"cost_by_month": cost_by_month},
+        )
         cashflow_months = {row["month"] for row in cashflow_before}
         details = _overlay_cost_deltas(scenario_inputs, cost_by_month)
+        _append_calculation_step(
+            calculation_trace,
+            stage="PROPAGATE_CASHFLOW",
+            component=(
+                "app.service.finance_crisis_service._overlay_cost_deltas"
+            ),
+            inputs={"cost_by_month": cost_by_month},
+            outputs={"affected_months": _cashflow_trace(details)},
+        )
         in_horizon = round(
             sum(
                 delta
@@ -590,9 +1096,37 @@ def recalculate_finance_crisis(
         if after_value < 0:
             raise ValueError("direct_cost cannot be negative")
         target_delta = round(after_value - target.before_value, 2)
+        _append_calculation_step(
+            calculation_trace,
+            stage="APPLY_CHANGE",
+            component=(
+                "app.service.finance_crisis_service.apply_change_value"
+            ),
+            inputs={
+                "operation": request.change.operation.value,
+                "operand": request.change.value,
+                "unit": request.change.unit,
+                "before_value": target.before_value,
+            },
+            outputs={
+                "after_value": after_value,
+                "delta": target_delta,
+            },
+        )
         details = _overlay_cost_deltas(
             scenario_inputs,
             {target.record_id: target_delta},
+        )
+        _append_calculation_step(
+            calculation_trace,
+            stage="PROPAGATE_CASHFLOW",
+            component=(
+                "app.service.finance_crisis_service._overlay_cost_deltas"
+            ),
+            inputs={
+                "cost_by_month": {target.record_id: target_delta},
+            },
+            outputs={"affected_months": _cashflow_trace(details)},
         )
         calculators_run = ["liquidity_funding"]
         margin_deltas = None
@@ -600,8 +1134,50 @@ def recalculate_finance_crisis(
     liquidity_before_payload = _dump(
         analyze_liquidity(cashflow_before, deepcopy(profile))
     )
+    _append_calculation_step(
+        calculation_trace,
+        stage="RUN_LIQUIDITY_BASELINE",
+        component=(
+            "app.tools.FinanceAgent.liquidity.analyze_liquidity"
+        ),
+        inputs={
+            "cashflow_version": "BASELINE",
+            "month_count": len(cashflow_before),
+        },
+        outputs=_summary(
+            liquidity_before_payload,
+            (
+                "max_reserve_gap",
+                "minimum_liquidity_need",
+                "funding_need",
+                "months_below_reserve",
+                "months_negative_cash",
+            ),
+        ),
+    )
     liquidity_after_payload = _dump(
         analyze_liquidity(scenario_inputs["cashflow"], profile)
+    )
+    _append_calculation_step(
+        calculation_trace,
+        stage="RUN_LIQUIDITY_SCENARIO",
+        component=(
+            "app.tools.FinanceAgent.liquidity.analyze_liquidity"
+        ),
+        inputs={
+            "cashflow_version": "SCENARIO",
+            "month_count": len(scenario_inputs["cashflow"]),
+        },
+        outputs=_summary(
+            liquidity_after_payload,
+            (
+                "max_reserve_gap",
+                "minimum_liquidity_need",
+                "funding_need",
+                "months_below_reserve",
+                "months_negative_cash",
+            ),
+        ),
     )
 
     return FinanceCrisisResult(
@@ -609,7 +1185,9 @@ def recalculate_finance_crisis(
         graph_id=request.graph_id,
         change_id=request.change.change_id,
         target_key=request.change.target_key,
+        requires_confirmation=requires_confirmation,
         calculators_run=calculators_run,
+        calculation_trace=calculation_trace,
         before=FinanceCrisisSnapshot(
             target_value=target.before_value,
             margin_analysis=margin_before_payload,
@@ -622,6 +1200,7 @@ def recalculate_finance_crisis(
         ),
         deltas=FinanceCrisisDeltas(
             target_value=target_delta,
+            target_changed=after_value != target.before_value,
             cashflow=details,
             funding_need=round(
                 liquidity_after_payload["funding_need"]
@@ -636,6 +1215,483 @@ def recalculate_finance_crisis(
             margin_analysis=margin_deltas,
         ),
         allocation=allocation,
+        payment_terms=payment_terms_result,
+        scenario_inputs=scenario_inputs,
+    )
+
+
+def recalculate_finance_crisis_batch(
+    request: FinanceCrisisBatchRequest | Mapping[str, Any],
+    *,
+    finance_log: Mapping[str, Any] | None = None,
+    baseline_inputs: Mapping[str, Any] | None = None,
+) -> FinanceCrisisBatchResult:
+    """Apply an atomic set of Finance cost changes to one baseline.
+
+    Every operation is evaluated against the immutable target baseline. Order
+    cost allocations and explicit monthly direct-cost deltas are then summed
+    by month and overlaid once. This avoids cross-terms and makes the result
+    independent from request ordering.
+    """
+
+    if not isinstance(request, FinanceCrisisBatchRequest):
+        request = FinanceCrisisBatchRequest.model_validate(request)
+
+    calculation_trace: list[FinanceCalculationStep] = []
+    scenario_inputs = _baseline_from_sources(
+        request,
+        finance_log=finance_log,
+        baseline_inputs=baseline_inputs,
+    )
+    cashflow_before = deepcopy(_normalize_cashflow(scenario_inputs))
+    scenario_inputs["cashflow"] = deepcopy(cashflow_before)
+    cashflow_months = {row["month"] for row in cashflow_before}
+
+    profile = scenario_inputs.get("profile")
+    if profile is not None and not isinstance(profile, dict):
+        raise ValueError("baseline_inputs.profile must be an object")
+
+    planned = _plan_batch_changes(
+        request,
+        scenario_inputs,
+        cashflow_months=cashflow_months,
+    )
+    derived_costs, explicit_costs, combined_costs = _sum_cost_deltas(
+        planned
+    )
+
+    overlapping_months = sorted({
+        item.target.record_id
+        for item in planned
+        if item.target.kind == "CASHFLOW_DIRECT_COST"
+        and item.delta != 0
+        and derived_costs.get(item.target.record_id, 0.0) != 0
+    })
+    if overlapping_months and not request.allow_stacked_cost_effects:
+        raise ValueError(
+            "Batch contains estimated_cost allocations and explicit "
+            "direct_cost changes for the same month(s): "
+            f"{', '.join(overlapping_months)}. Set "
+            "allow_stacked_cost_effects=true only when these are independent "
+            "business changes."
+        )
+    unsupported_set_months = sorted({
+        item.target.record_id
+        for item in planned
+        if item.target.kind == "CASHFLOW_DIRECT_COST"
+        and item.target.record_id in overlapping_months
+        and item.change.operation is ChangeOperation.SET
+    })
+    if unsupported_set_months:
+        raise ValueError(
+            "SET cannot be composed with an estimated_cost allocation for "
+            "the same direct_cost month because override semantics are "
+            "ambiguous: "
+            + ", ".join(unsupported_set_months)
+        )
+
+    _append_calculation_step(
+        calculation_trace,
+        stage="VALIDATE_BATCH",
+        component=(
+            "app.service.finance_crisis_service._plan_batch_changes"
+        ),
+        inputs={
+            "change_count": len(request.changes),
+            "allow_stacked_cost_effects": (
+                request.allow_stacked_cost_effects
+            ),
+        },
+        outputs={
+            "change_ids": [item.change.change_id for item in planned],
+            "target_keys": [item.change.target_key for item in planned],
+            "composition_policy": "BASELINE_RELATIVE_ADDITIVE",
+            "overlapping_months": overlapping_months,
+            "payment_change_count": sum(
+                item.target.kind == "CONTRACT_PAYMENT_TERMS"
+                for item in planned
+            ),
+        },
+    )
+
+    for sequence, item in enumerate(planned, start=1):
+        _append_calculation_step(
+            calculation_trace,
+            stage="RESOLVE_TARGET",
+            component=(
+                "app.service.finance_crisis_service._resolve_target"
+            ),
+            inputs={
+                "application_sequence": sequence,
+                "change_id": item.change.change_id,
+                "target_key": item.change.target_key,
+            },
+            outputs={
+                "target_kind": item.target.kind,
+                "record_id": item.target.record_id,
+                "field": item.target.field,
+                "baseline_before": item.target.before_value,
+            },
+        )
+        _append_calculation_step(
+            calculation_trace,
+            stage="APPLY_CHANGE",
+            component=(
+                "app.service.finance_crisis_service.apply_change_value"
+            ),
+            inputs={
+                "application_sequence": sequence,
+                "change_id": item.change.change_id,
+                "operation": item.change.operation.value,
+                "operand": item.change.value,
+                "unit": item.change.unit,
+                "baseline_before": item.target.before_value,
+            },
+            outputs={
+                "change_after": item.changed_value,
+                "change_delta": item.delta,
+            },
+        )
+        if item.allocation is not None:
+            _append_calculation_step(
+                calculation_trace,
+                stage="ALLOCATE_ORDER_COST",
+                component=(
+                    "app.service.finance_crisis_service._split_evenly"
+                ),
+                inputs={
+                    "application_sequence": sequence,
+                    "change_id": item.change.change_id,
+                    "order_id": item.target.record_id,
+                    "target_delta": item.delta,
+                },
+                outputs={
+                    "cost_by_month": item.cost_by_month,
+                    "in_horizon_delta": (
+                        item.allocation.in_horizon_delta
+                    ),
+                    "out_of_horizon_delta": (
+                        item.allocation.out_of_horizon_delta
+                    ),
+                },
+            )
+        if item.payment_terms is not None:
+            _append_calculation_step(
+                calculation_trace,
+                stage="MAP_PAYMENT_TERMS",
+                component=(
+                    "app.service.finance_handoff."
+                    "resolve_funding_term_amount"
+                ),
+                inputs={
+                    "application_sequence": sequence,
+                    "change_id": item.change.change_id,
+                    "contract_id": item.target.record_id,
+                    "before_terms": item.target.before_value,
+                    "after_terms": item.changed_value,
+                },
+                outputs={
+                    "funding_term_before": (
+                        item.payment_terms.funding_term_before
+                    ),
+                    "funding_term_after": (
+                        item.payment_terms.funding_term_after
+                    ),
+                    "cashflow_effect": item.payment_terms.cashflow_effect,
+                    "cashflow_recalculated": (
+                        item.payment_terms.cashflow_recalculated
+                    ),
+                    "requires_confirmation": (
+                        item.payment_terms.requires_confirmation
+                    ),
+                    "confirmation_reason": (
+                        item.payment_terms.confirmation_reason
+                    ),
+                },
+            )
+
+    estimated_plans = [
+        item
+        for item in planned
+        if item.target.kind == "ORDER_ESTIMATED_COST"
+    ]
+    orders_before: list[dict[str, Any]] | None = None
+    if estimated_plans:
+        orders = _record_list(scenario_inputs, "orders")
+        orders_before = deepcopy(orders)
+        for item in estimated_plans:
+            orders[item.target.record_index][
+                item.target.field
+            ] = item.changed_value
+
+    payment_plans = [
+        item
+        for item in planned
+        if item.target.kind == "CONTRACT_PAYMENT_TERMS"
+    ]
+    contracts_before: list[dict[str, Any]] | None = None
+    if payment_plans:
+        contracts = _record_list(scenario_inputs, "contracts")
+        contracts_before = deepcopy(contracts)
+        for item in payment_plans:
+            contracts[item.target.record_index][
+                item.target.field
+            ] = item.changed_value
+
+    cost_plans = [
+        item
+        for item in planned
+        if item.target.kind
+        in {"ORDER_ESTIMATED_COST", "CASHFLOW_DIRECT_COST"}
+    ]
+    cashflow_details: list[CashflowChangeDetail] = []
+    if cost_plans:
+        _append_calculation_step(
+            calculation_trace,
+            stage="AGGREGATE_COST_DELTAS",
+            component=(
+                "app.service.finance_crisis_service._sum_cost_deltas"
+            ),
+            inputs={
+                "composition_policy": "BASELINE_RELATIVE_ADDITIVE",
+            },
+            outputs={
+                "estimated_cost_allocations": derived_costs,
+                "explicit_direct_cost_deltas": explicit_costs,
+                "combined_cost_deltas": combined_costs,
+                "overlapping_months": overlapping_months,
+            },
+        )
+        cashflow_details = _overlay_cost_deltas(
+            scenario_inputs,
+            combined_costs,
+        )
+        _append_calculation_step(
+            calculation_trace,
+            stage="PROPAGATE_CASHFLOW",
+            component=(
+                "app.service.finance_crisis_service._overlay_cost_deltas"
+            ),
+            inputs={"cost_by_month": combined_costs},
+            outputs={"affected_months": _cashflow_trace(cashflow_details)},
+        )
+
+    margin_before_payload: dict[str, Any] | None = None
+    margin_after_payload: dict[str, Any] | None = None
+    margin_deltas: dict[str, float] | None = None
+    if estimated_plans:
+        contracts = (
+            _record_list(scenario_inputs, "contracts")
+            if "contracts" in scenario_inputs
+            else []
+        )
+        services = (
+            _record_list(scenario_inputs, "services")
+            if "services" in scenario_inputs
+            else None
+        )
+        if orders_before is None:
+            raise RuntimeError("Estimated-cost batch lost its order baseline")
+        scenario_orders = _record_list(scenario_inputs, "orders")
+        baseline_contracts = (
+            contracts_before
+            if contracts_before is not None
+            else deepcopy(contracts)
+        )
+        margin_before_payload = _dump(
+            analyze_margin(
+                orders_before,
+                baseline_contracts,
+                deepcopy(profile),
+                deepcopy(services),
+            )
+        )
+        _append_calculation_step(
+            calculation_trace,
+            stage="RUN_MARGIN_BASELINE",
+            component=(
+                "app.tools.FinanceAgent.margin.analyze_margin"
+            ),
+            inputs={
+                "cashflow_version": "BASELINE",
+                "order_count": len(orders_before),
+            },
+            outputs=_summary(
+                margin_before_payload,
+                (
+                    "portfolio_revenue",
+                    "portfolio_cost",
+                    "portfolio_margin_amount",
+                    "portfolio_margin_pct",
+                    "margin_pressure_flag",
+                ),
+            ),
+        )
+        margin_after_payload = _dump(
+            analyze_margin(
+                scenario_orders,
+                contracts,
+                profile,
+                services,
+            )
+        )
+        _append_calculation_step(
+            calculation_trace,
+            stage="RUN_MARGIN_SCENARIO",
+            component=(
+                "app.tools.FinanceAgent.margin.analyze_margin"
+            ),
+            inputs={
+                "cashflow_version": "SCENARIO",
+                "order_count": len(scenario_orders),
+            },
+            outputs=_summary(
+                margin_after_payload,
+                (
+                    "portfolio_revenue",
+                    "portfolio_cost",
+                    "portfolio_margin_amount",
+                    "portfolio_margin_pct",
+                    "margin_pressure_flag",
+                ),
+            ),
+        )
+        margin_deltas = _batch_margin_delta(
+            margin_before_payload,
+            margin_after_payload,
+            [item.target.record_id for item in estimated_plans],
+        )
+
+    liquidity_before_payload = _dump(
+        analyze_liquidity(cashflow_before, deepcopy(profile))
+    )
+    _append_calculation_step(
+        calculation_trace,
+        stage="RUN_LIQUIDITY_BASELINE",
+        component=(
+            "app.tools.FinanceAgent.liquidity.analyze_liquidity"
+        ),
+        inputs={
+            "cashflow_version": "BASELINE",
+            "month_count": len(cashflow_before),
+        },
+        outputs=_summary(
+            liquidity_before_payload,
+            (
+                "max_reserve_gap",
+                "minimum_liquidity_need",
+                "funding_need",
+                "months_below_reserve",
+                "months_negative_cash",
+            ),
+        ),
+    )
+    liquidity_after_payload = _dump(
+        analyze_liquidity(scenario_inputs["cashflow"], profile)
+    )
+    _append_calculation_step(
+        calculation_trace,
+        stage="RUN_LIQUIDITY_SCENARIO",
+        component=(
+            "app.tools.FinanceAgent.liquidity.analyze_liquidity"
+        ),
+        inputs={
+            "cashflow_version": "SCENARIO",
+            "month_count": len(scenario_inputs["cashflow"]),
+        },
+        outputs=_summary(
+            liquidity_after_payload,
+            (
+                "max_reserve_gap",
+                "minimum_liquidity_need",
+                "funding_need",
+                "months_below_reserve",
+                "months_negative_cash",
+            ),
+        ),
+    )
+
+    scenario_cashflow = {
+        str(row["month"]): row
+        for row in scenario_inputs["cashflow"]
+    }
+    applied_changes = [
+        FinanceAppliedChangeResult(
+            application_sequence=sequence,
+            change_id=item.change.change_id,
+            target_key=item.change.target_key,
+            target_kind=item.target.kind,
+            baseline_before=item.target.before_value,
+            change_after=item.changed_value,
+            change_delta=item.delta,
+            scenario_after=(
+                item.changed_value
+                if item.target.kind
+                in {
+                    "ORDER_ESTIMATED_COST",
+                    "CONTRACT_PAYMENT_TERMS",
+                }
+                else _number(
+                    scenario_cashflow[item.target.record_id]["direct_cost"],
+                    label=(
+                        f"cashflow[{item.target.record_id}]."
+                        "direct_cost scenario value"
+                    ),
+                )
+            ),
+            allocation=item.allocation,
+            payment_terms=item.payment_terms,
+        )
+        for sequence, item in enumerate(planned, start=1)
+    ]
+    calculators_run: list[str] = []
+    if estimated_plans:
+        calculators_run.append("margin_analysis")
+    if payment_plans:
+        calculators_run.append("payment_terms_mapping")
+    calculators_run.append("liquidity_funding")
+    requires_confirmation = any(
+        item.payment_terms is not None
+        and item.payment_terms.requires_confirmation
+        for item in payment_plans
+    )
+    allocations = [
+        item.allocation
+        for item in planned
+        if item.allocation is not None
+    ]
+
+    return FinanceCrisisBatchResult(
+        baseline_session_id=request.baseline_session_id,
+        graph_id=request.graph_id,
+        changes=applied_changes,
+        requires_confirmation=requires_confirmation,
+        calculators_run=calculators_run,
+        calculation_trace=calculation_trace,
+        before=FinanceCrisisBatchSnapshot(
+            margin_analysis=margin_before_payload,
+            liquidity_analysis=liquidity_before_payload,
+        ),
+        after=FinanceCrisisBatchSnapshot(
+            margin_analysis=margin_after_payload,
+            liquidity_analysis=liquidity_after_payload,
+        ),
+        deltas=FinanceCrisisBatchDeltas(
+            cashflow=cashflow_details,
+            funding_need=round(
+                liquidity_after_payload["funding_need"]
+                - liquidity_before_payload["funding_need"],
+                2,
+            ),
+            max_reserve_gap=round(
+                liquidity_after_payload["max_reserve_gap"]
+                - liquidity_before_payload["max_reserve_gap"],
+                2,
+            ),
+            margin_analysis=margin_deltas,
+        ),
+        allocations=allocations,
+        stacked_cost_effects_applied=bool(overlapping_months),
         scenario_inputs=scenario_inputs,
     )
 
@@ -647,5 +1703,6 @@ run_finance_crisis = recalculate_finance_crisis
 __all__ = [
     "apply_change_value",
     "recalculate_finance_crisis",
+    "recalculate_finance_crisis_batch",
     "run_finance_crisis",
 ]

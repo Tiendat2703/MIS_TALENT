@@ -378,6 +378,9 @@ async def run_finance_agent(
 
     # Nạp dữ liệu DB một lần, rồi áp đúng dữ liệu người dùng vừa bổ sung (nếu có).
     data = load_all()
+    # Persist the exact date used for invoice classification with the baseline.
+    # This is run metadata, not a value resolved later by Crisis.
+    data["invoice_reference_date"] = today.isoformat()
     submission_report = None
     if submission:
         submission_report = apply_form_submission(data, submission)
@@ -452,7 +455,10 @@ async def run_finance_agent(
         from app.tools.writeLogs import build_finance_baseline_snapshot
 
         handoff_pack = build_finance_handoff(contract_id, pack, store["data"])
-        baseline_snapshot = build_finance_baseline_snapshot(store["data"])
+        baseline_snapshot = build_finance_baseline_snapshot(
+            store["data"],
+            invoice_reference_date=today,
+        )
         persisted_finance_pack = FinanceBatchPack(
             contract_ids=[contract_id],
             packs=[handoff_pack],

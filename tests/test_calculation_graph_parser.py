@@ -322,6 +322,136 @@ def test_parser_adds_contract_team_inputs_and_bank_product_lineage() -> None:
     )
 
 
+def test_contract_payment_terms_baseline_is_exact_impact_seed() -> None:
+    finance, risk, decision = _baseline_logs()
+    payment_terms = "30% advance, 70% acceptance"
+    finance["baseline_inputs"] = {
+        "contracts": [
+            {
+                "contract_id": "CON-005",
+                "payment_terms": payment_terms,
+            }
+        ]
+    }
+    finance["response"]["packs"][0]["requested_amount"] = 555_000_000
+    finance["response"]["packs"][0]["finance_details"][
+        "payment_terms"
+    ] = payment_terms
+    finance["response"]["packs"][0]["finance_details"]["funding_need"][
+        "requested_amount_status"
+    ] = "CALCULATED"
+
+    pack = CalculationGraphParser().parse(82, finance, risk, decision)
+    contract_terms = next(
+        node
+        for node in pack.nodes
+        if node.canonical_key == "contract:CON-005:payment_terms"
+    )
+    legacy_terms = next(
+        node
+        for node in pack.nodes
+        if node.canonical_key == "payment_terms"
+    )
+    funding_status = next(
+        node
+        for node in pack.nodes
+        if node.canonical_key == "funding_need_status"
+    )
+    requested_amount = next(
+        node
+        for node in pack.nodes
+        if node.canonical_key == "requested_amount"
+    )
+    bank_product = next(
+        node
+        for node in pack.nodes
+        if node.node_type is CalculationNodeType.BANK_PRODUCT
+    )
+
+    assert contract_terms.scope_id == "CON-005"
+    assert contract_terms.contract_id == "CON-005"
+    assert contract_terms.value_json == payment_terms
+    assert contract_terms.unit == "TEXT"
+    assert contract_terms.source_json_path == (
+        "$.baseline_inputs.contracts[0].payment_terms"
+    )
+    assert any(
+        edge.relation_type is CalculationRelationType.INPUT_TO
+        and edge.from_node_id == contract_terms.node_id
+        and edge.to_node_id == legacy_terms.node_id
+        and edge.formula_id == "PAYMENT_TERMS_HANDOFF"
+        for edge in pack.edges
+    )
+    assert {
+        edge.to_node_id
+        for edge in pack.edges
+        if edge.relation_type is CalculationRelationType.INPUT_TO
+        and edge.from_node_id == legacy_terms.node_id
+        and edge.formula_id == "RESOLVE_FUNDING_TERM_AMOUNT"
+    } == {
+        funding_status.node_id,
+        requested_amount.node_id,
+    }
+    assert any(
+        edge.relation_type is CalculationRelationType.MATCHES_PRODUCT
+        and edge.from_node_id == legacy_terms.node_id
+        and edge.to_node_id == bank_product.node_id
+        for edge in pack.edges
+    )
+
+    impact = get_impacted_nodes_from_pack(
+        pack,
+        "contract:CON-005:payment_terms",
+        scope_id="CON-005",
+    )
+    depth_by_key = {
+        item["canonical_key"]: item["depth"]
+        for item in impact["impacted_nodes"]
+    }
+    assert depth_by_key["payment_terms"] == 1
+    assert depth_by_key["funding_need_status"] == 2
+    assert depth_by_key["requested_amount"] == 2
+    assert depth_by_key["BANKPROD-003"] == 2
+    assert depth_by_key["decision"] == 3
+    assert not any(key.startswith("cashflow:") for key in depth_by_key)
+    assert impact["required_calculators"] == ["payment_terms_mapping"]
+
+
+def test_contract_payment_terms_seed_works_without_legacy_response_node() -> None:
+    finance, risk, decision = _baseline_logs()
+    finance["baseline_inputs"] = {
+        "contracts": [
+            {
+                "contract_id": "CON-005",
+                "payment_terms": "30% advance, 70% acceptance",
+            }
+        ]
+    }
+    del finance["response"]["packs"][0]["finance_details"]["payment_terms"]
+
+    pack = CalculationGraphParser().parse(82, finance, risk, decision)
+    contract_terms = next(
+        node
+        for node in pack.nodes
+        if node.canonical_key == "contract:CON-005:payment_terms"
+    )
+    bank_product = next(
+        node
+        for node in pack.nodes
+        if node.node_type is CalculationNodeType.BANK_PRODUCT
+    )
+
+    assert not any(
+        node.canonical_key == "payment_terms" for node in pack.nodes
+    )
+    assert any(
+        edge.relation_type is CalculationRelationType.MATCHES_PRODUCT
+        and edge.from_node_id == contract_terms.node_id
+        and edge.to_node_id == bank_product.node_id
+        for edge in pack.edges
+    )
+
+
 def test_formula_registry_binds_required_metric_inputs() -> None:
     finance, risk, decision = _baseline_logs()
 

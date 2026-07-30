@@ -42,13 +42,13 @@ def _month_range(start: str, end: str) -> list[str]:
 def parse_payment_schedule(payment_terms: str) -> tuple[list[tuple[str, float]], str]:
     """Đọc các mốc '<pct>% <label>' từ điều khoản thanh toán.
 
-    Trả về (schedule, source) với source='parsed' nếu đọc được và tổng ≈ 100%,
+    Trả về (schedule, source) với source='parsed' nếu đọc được và tổng = 100%,
     ngược lại dùng lịch mặc định với source='default'.
     """
     matches = re.findall(r"(\d+(?:\.\d+)?)\s*%\s*([A-Za-zÀ-ỹ]+)", payment_terms or "")
     schedule = [(label.lower(), float(pct) / 100.0) for pct, label in matches]
     total = sum(pct for _, pct in schedule)
-    if schedule and abs(total - 1.0) <= 0.01:
+    if schedule and abs(total - 1.0) <= 1e-9:
         return schedule, "parsed"
     return list(_DEFAULT_SCHEDULE), "default"
 
@@ -73,6 +73,63 @@ def _assign_milestone_months(
     return [round(k / (m - 1) * (n - 1)) for k in range(m)]
 
 
+def build_payment_schedule(
+    payment_terms: str,
+    *,
+    contract_value: float,
+    start_date: str,
+    end_date: str,
+    allow_default: bool = True,
+) -> dict[str, Any]:
+    """Materialize one payment schedule using Finance's milestone policy.
+
+    Crisis callers set ``allow_default=False`` so an unparseable free-text term
+    is never converted into invented cashflow. The ordinary new-contract
+    what-if keeps the historical, explicitly disclosed default behavior.
+    """
+
+    value = float(contract_value)
+    if value <= 0:
+        raise ValueError("contract_value must be greater than zero")
+
+    active_months = _month_range(start_date, end_date)
+    if not active_months:
+        raise ValueError("contract end_date cannot be before start_date")
+
+    schedule, source = parse_payment_schedule(payment_terms)
+    if source == "default" and not allow_default:
+        return {
+            "source": source,
+            "active_months": active_months,
+            "milestones": [],
+            "inflow_by_month": {},
+        }
+
+    milestone_idx = _assign_milestone_months(schedule, active_months)
+    inflow_by_month: dict[str, float] = {}
+    milestones: list[dict[str, Any]] = []
+    for (label, pct), idx in zip(schedule, milestone_idx):
+        month = active_months[idx]
+        amount = round(value * pct, 2)
+        inflow_by_month[month] = round(
+            inflow_by_month.get(month, 0.0) + amount,
+            2,
+        )
+        milestones.append({
+            "label": label,
+            "pct": pct,
+            "amount": amount,
+            "month": month,
+        })
+
+    return {
+        "source": source,
+        "active_months": active_months,
+        "milestones": milestones,
+        "inflow_by_month": inflow_by_month,
+    }
+
+
 def analyze_contract_cashflow_impact(
     upload: dict[str, Any],
     base_months: list[dict[str, Any]],
@@ -92,21 +149,22 @@ def analyze_contract_cashflow_impact(
     total_cost = round(contract_value * (1.0 - gross_margin), 2)
     total_margin = round(contract_value - total_cost, 2)
 
-    schedule, schedule_source = parse_payment_schedule(str(upload.get("payment_terms") or ""))
-    active_months = _month_range(upload["start_date"], upload["end_date"])
+    schedule, schedule_source = parse_payment_schedule(
+        str(upload.get("payment_terms") or "")
+    )
+    materialized_schedule = build_payment_schedule(
+        str(upload.get("payment_terms") or ""),
+        contract_value=contract_value,
+        start_date=str(upload["start_date"]),
+        end_date=str(upload["end_date"]),
+    )
+    active_months = materialized_schedule["active_months"]
     milestone_idx = _assign_milestone_months(schedule, active_months)
     delivery_idx = milestone_idx[_delivery_index(schedule)]
 
     # Thu theo milestone.
-    inflow_by_month: dict[str, float] = {}
-    payment_schedule: list[dict[str, Any]] = []
-    for (label, pct), idx in zip(schedule, milestone_idx):
-        month = active_months[idx]
-        amount = round(contract_value * pct, 2)
-        inflow_by_month[month] = inflow_by_month.get(month, 0.0) + amount
-        payment_schedule.append(
-            {"label": label, "pct": pct, "amount": amount, "month": month}
-        )
+    inflow_by_month = materialized_schedule["inflow_by_month"]
+    payment_schedule = materialized_schedule["milestones"]
 
     # Chi phí sản xuất: rải đều từ tháng đầu tới tháng giao hàng (chi phí phát sinh
     # trong lúc thực hiện, kết thúc ở mốc giao hàng).
@@ -230,5 +288,6 @@ def analyze_contract_cashflow_impact(
 
 __all__ = [
     "analyze_contract_cashflow_impact",
+    "build_payment_schedule",
     "parse_payment_schedule",
 ]

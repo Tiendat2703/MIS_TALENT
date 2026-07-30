@@ -22,6 +22,7 @@ from app.service.calculation_graph_parser import CalculationGraphParser
 _IMPACT_RELATIONS = {
     CalculationRelationType.INPUT_TO,
     CalculationRelationType.EVALUATED_BY,
+    CalculationRelationType.MATCHES_PRODUCT,
     CalculationRelationType.INFORMS,
 }
 
@@ -43,6 +44,12 @@ _LIQUIDITY_KEYS = {
     "funding_need",
 }
 
+_PAYMENT_TERMS_KEYS = {
+    "payment_terms",
+    "funding_need_status",
+    "requested_amount",
+}
+
 
 def _calculator_for_key(canonical_key: str) -> str | None:
     leaf = canonical_key.rsplit(":", 1)[-1]
@@ -50,6 +57,8 @@ def _calculator_for_key(canonical_key: str) -> str | None:
         return "margin_analysis"
     if leaf in _LIQUIDITY_KEYS:
         return "liquidity_funding"
+    if leaf in _PAYMENT_TERMS_KEYS:
+        return "payment_terms_mapping"
     return None
 
 

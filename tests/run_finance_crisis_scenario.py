@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Select one Finance baseline, simulate a cost Crisis, and optionally persist it.
+"""Select one Finance baseline, simulate Crises, and optionally persist them.
 
 Examples:
 
@@ -32,12 +32,28 @@ Examples:
         --operation ADD \
         --value 50000000 \
         --unit VND
+
+    # Apply two independent changes atomically as one scenario.
+    .venv/bin/python tests/run_finance_crisis_scenario.py \
+        --session-id 92 \
+        --allow-stacked-cost-effects \
+        --change order:ORD-007:estimated_cost ADD 5000000 VND \
+        --change cashflow:2026-06:direct_cost ADD 2000000 VND
+
+    # Replace the contract's financing/payment method. This does not move
+    # monthly cashflow; invoice due dates are a separate Crisis target.
+    .venv/bin/python tests/run_finance_crisis_scenario.py \
+        --session-id <FINANCE_BASELINE_V2_SESSION_ID> \
+        --target-key contract:CON-005:payment_terms \
+        --operation REPLACE \
+        --value "Working capital 40%" \
+        --unit TEXT
 """
 
 from __future__ import annotations
 
 import argparse
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 import json
 from pathlib import Path
 import sys
@@ -53,9 +69,15 @@ from app.database.context_store import (
     load_pipeline_context,
 )
 from app.schema.calculation_graph import ChangeOperation
-from app.schema.crisis_scenario import CrisisScenarioCreateRequest
+from app.schema.crisis_scenario import (
+    CrisisBatchScenarioCreateRequest,
+    CrisisScenarioCreateRequest,
+)
 from app.schema.finance_crisis import FinanceCrisisChange
-from app.service.crisis_scenario_service import create_crisis_scenario
+from app.service.crisis_scenario_service import (
+    create_crisis_batch_scenario,
+    create_crisis_scenario,
+)
 from app.tools.FinanceAgent.finance_data import load_all
 from app.tools.writeLogs import build_finance_baseline_snapshot
 
@@ -126,6 +148,42 @@ def _target_options(
                 "current_value": row["direct_cost"],
                 "unit": "VND",
             })
+
+    contracts = baseline.get("contracts")
+    allowed_contract_ids = {
+        str(value) for value in getattr(finance_pack, "contract_ids", [])
+    }
+    if isinstance(contracts, list):
+        for contract in contracts:
+            if not isinstance(contract, dict):
+                continue
+            record_contract_id = str(
+                contract.get("contract_id") or ""
+            ).strip()
+            payment_terms = contract.get("payment_terms")
+            if (
+                not record_contract_id
+                or not isinstance(payment_terms, str)
+                or not payment_terms.strip()
+            ):
+                continue
+            if (
+                allowed_contract_ids
+                and record_contract_id not in allowed_contract_ids
+            ):
+                continue
+            if contract_id and record_contract_id != contract_id:
+                continue
+            options.append({
+                "target_key": (
+                    f"contract:{record_contract_id}:payment_terms"
+                ),
+                "target_type": "CONTRACT_PAYMENT_TERMS",
+                "contract_id": record_contract_id,
+                "record_id": record_contract_id,
+                "current_value": payment_terms,
+                "unit": "TEXT",
+            })
     return options
 
 
@@ -180,13 +238,95 @@ def _resolve_target_key(
     raise ValueError("Provide --target-key or --target-index")
 
 
-def _default_unit(operation: ChangeOperation) -> str:
+def _default_unit(
+    operation: ChangeOperation,
+    *,
+    target_type: str,
+) -> str:
+    if target_type == "CONTRACT_PAYMENT_TERMS":
+        return "TEXT"
     if operation in {
         ChangeOperation.INCREASE_PERCENT,
         ChangeOperation.DECREASE_PERCENT,
     }:
         return "PERCENT"
     return "VND"
+
+
+def _validate_change_mode(args: argparse.Namespace) -> None:
+    """Reject ambiguous combinations of repeatable and legacy change flags."""
+
+    if not args.change:
+        return
+    mixed_flags = [
+        flag
+        for flag, value in (
+            ("--target-key", args.target_key),
+            ("--target-index", args.target_index),
+            ("--operation", args.operation),
+            ("--value", args.value),
+            ("--unit", args.unit),
+        )
+        if value is not None
+    ]
+    if mixed_flags:
+        raise ValueError(
+            "--change cannot be combined with legacy change flags: "
+            + ", ".join(mixed_flags)
+        )
+
+
+def _build_repeated_changes(
+    raw_changes: Sequence[Sequence[str]],
+    *,
+    options: Sequence[dict[str, Any]],
+    source_text: str | None,
+    parse_confidence: float,
+) -> list[FinanceCrisisChange]:
+    """Validate and normalize repeatable ``--change`` groups."""
+
+    known_targets = {
+        str(option["target_key"]): option
+        for option in options
+    }
+    changes: list[FinanceCrisisChange] = []
+    for sequence, raw_change in enumerate(raw_changes, start=1):
+        target_key, raw_operation, raw_value, unit = raw_change
+        option = known_targets.get(target_key)
+        if option is None:
+            raise ValueError(
+                "target_key does not exist in the selected Finance baseline: "
+                f"{target_key}"
+            )
+        try:
+            operation = ChangeOperation(raw_operation)
+        except ValueError as exc:
+            allowed = ", ".join(item.value for item in ChangeOperation)
+            raise ValueError(
+                f"Unsupported operation {raw_operation!r}; allowed={allowed}"
+            ) from exc
+        value = _parse_value(raw_value)
+        audit_text = source_text or (
+            f"CLI scenario: {target_key} {operation.value} {value} {unit}"
+        )
+        changes.append(
+            FinanceCrisisChange(
+                change_id=f"CHG-CLI-{sequence:03d}",
+                target_key=target_key,
+                operation=operation,
+                value=value,
+                unit=unit,
+                crisis_field=(
+                    "payment_change"
+                    if option["target_type"]
+                    == "CONTRACT_PAYMENT_TERMS"
+                    else "cost_change"
+                ),
+                source_text=audit_text,
+                parse_confidence=parse_confidence,
+            )
+        )
+    return changes
 
 
 def _ensure_finance_baseline(
@@ -220,7 +360,9 @@ def _ensure_finance_baseline(
         "database. It may not match the data at the original run time.",
         file=sys.stderr,
     )
-    snapshot = build_finance_baseline_snapshot(load_all())
+    current_finance_data = load_all()
+    current_finance_data["invoice_reference_date"] = date.today().isoformat()
+    snapshot = build_finance_baseline_snapshot(current_finance_data)
     metadata = dict(snapshot["baseline_metadata"])
     metadata.update({
         "baseline_origin": "BACKFILL_CURRENT_DATABASE",
@@ -244,7 +386,7 @@ def _ensure_finance_baseline(
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Run a graph-aware Finance cost Crisis from public.context and "
+            "Run a graph-aware Finance Crisis from public.context and "
             'optionally save the comparison to context."FinanceChange".'
         )
     )
@@ -261,7 +403,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--list-targets",
         action="store_true",
-        help="List packages and editable estimated_cost/direct_cost targets, then exit",
+        help=(
+            "List editable estimated_cost, direct_cost and payment_terms "
+            "targets, then exit"
+        ),
     )
     parser.add_argument("--target-key", help="Exact canonical calculation graph key")
     parser.add_argument(
@@ -270,14 +415,36 @@ def _build_parser() -> argparse.ArgumentParser:
         help="1-based target number printed by --list-targets",
     )
     parser.add_argument(
+        "--change",
+        action="append",
+        nargs=4,
+        metavar=("TARGET_KEY", "OPERATION", "VALUE", "UNIT"),
+        help=(
+            "Repeatable atomic change. One occurrence uses the single-change "
+            "service; two or more run one combined batch scenario."
+        ),
+    )
+    parser.add_argument(
         "--operation",
         choices=[operation.value for operation in ChangeOperation],
-        help="SET, ADD, SUBTRACT, INCREASE_PERCENT, or DECREASE_PERCENT",
+        help=(
+            "Cost: SET/ADD/SUBTRACT/INCREASE_PERCENT/DECREASE_PERCENT; "
+            "payment_terms: REPLACE"
+        ),
     )
-    parser.add_argument("--value", help="Change operand, for example 15 or 50000000")
+    parser.add_argument(
+        "--value",
+        help=(
+            "Change operand, for example 15, 50000000, or a replacement "
+            "payment-terms string"
+        ),
+    )
     parser.add_argument(
         "--unit",
-        help="Defaults to PERCENT for percent operations, otherwise VND",
+        help=(
+            "Defaults to TEXT for payment_terms, PERCENT for percent "
+            "operations, otherwise VND"
+        ),
     )
     parser.add_argument("--scenario-id", help="Optional stable scenario identifier")
     parser.add_argument("--change-id", default="CHG-CLI-001")
@@ -286,6 +453,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "--parse-confidence",
         type=float,
         default=1.0,
+    )
+    parser.add_argument(
+        "--allow-stacked-cost-effects",
+        action="store_true",
+        help=(
+            "Acknowledge that order estimated-cost propagation and an explicit "
+            "cashflow direct-cost change may stack in the same batch."
+        ),
     )
     parser.add_argument("--max-depth", type=int, default=6)
     parser.add_argument(
@@ -314,15 +489,136 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _trace_json(value: Any) -> str:
+    if hasattr(value, "model_dump"):
+        value = value.model_dump(mode="json")
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        default=str,
+    )
+
+
+def _print_execution_trace(result: Any) -> None:
+    execution = getattr(result, "execution", None)
+    finance = result.finance_result
+
+    print("\nCrisis execution trace:")
+    if execution is not None:
+        print(f"  mode: {execution.mode}")
+        print(
+            "  finance_sdk_agent_called: "
+            f"{execution.finance_sdk_agent_called}"
+        )
+        print(f"  graph_mode: {execution.graph_mode}")
+        for step in execution.steps:
+            print(
+                f"  [{step.sequence:02d}] {step.stage} | "
+                f"{step.status}"
+            )
+            print(f"       component: {step.component}")
+            print(f"       details: {_trace_json(step.details)}")
+    else:
+        # Compatibility for lightweight test doubles and historical callers.
+        print("  (scenario-level trace unavailable)")
+
+    print("\nFinance calculation trace:")
+    print(
+        "  execution_mode: "
+        f"{getattr(finance, 'execution_mode', 'UNKNOWN')}"
+    )
+    print(
+        "  finance_sdk_agent_called: "
+        f"{getattr(finance, 'finance_sdk_agent_called', False)}"
+    )
+    batch_changes = getattr(finance, "changes", None)
+    if batch_changes is not None:
+        print(f"  batch_change_outcomes: {len(batch_changes)}")
+        for outcome in batch_changes:
+            print(
+                f"    [{outcome.application_sequence:02d}] "
+                f"{outcome.change_id} | {outcome.target_key} | "
+                f"delta={outcome.change_delta}"
+            )
+    calculation_trace = getattr(finance, "calculation_trace", [])
+    if not calculation_trace:
+        print("  (calculation trace unavailable)")
+        return
+    for step in calculation_trace:
+        print(
+            f"  [{step.sequence:02d}] {step.stage} | "
+            f"{step.status}"
+        )
+        print(f"       component: {step.component}")
+        print(f"       inputs: {_trace_json(step.inputs)}")
+        print(f"       outputs: {_trace_json(step.outputs)}")
+
+
 def _print_result(result: Any, *, persisted: bool) -> None:
     finance = result.finance_result
     print("\nFinance Crisis result:")
     print(f"  scenario_id: {result.scenario_id}")
+    print(f"  status: {getattr(result, 'status', 'COMPLETE')}")
     print(f"  saved_to_context.FinanceChange: {persisted}")
-    print(f"  target_key: {finance.target_key}")
-    print(f"  before: {finance.before.target_value}")
-    print(f"  after: {finance.after.target_value}")
-    print(f"  delta: {finance.deltas.target_value}")
+    batch_changes = getattr(finance, "changes", None)
+    if batch_changes is None:
+        print(f"  target_key: {finance.target_key}")
+        print(f"  before: {finance.before.target_value}")
+        print(f"  after: {finance.after.target_value}")
+        print(f"  delta: {finance.deltas.target_value}")
+        payment_terms = getattr(finance, "payment_terms", None)
+        if payment_terms is not None:
+            print(
+                "  payment_terms_cashflow_effect: "
+                f"{payment_terms.cashflow_effect}"
+            )
+            print(
+                "  requires_confirmation: "
+                f"{payment_terms.requires_confirmation}"
+            )
+            if payment_terms.confirmation_reason:
+                print(
+                    "  confirmation_reason: "
+                    f"{payment_terms.confirmation_reason}"
+                )
+    else:
+        print(f"  changes: {len(batch_changes)}")
+        print(
+            "  stacked_cost_effects_applied: "
+            f"{finance.stacked_cost_effects_applied}"
+        )
+        for outcome in batch_changes:
+            print(
+                f"  [{outcome.application_sequence:02d}] "
+                f"{outcome.change_id} | {outcome.target_key}"
+            )
+            print(
+                "       baseline_before="
+                f"{outcome.baseline_before} "
+                f"change_after={outcome.change_after} "
+                f"delta={outcome.change_delta} "
+                f"scenario_after={outcome.scenario_after}"
+            )
+            if outcome.allocation is not None:
+                allocations = ", ".join(
+                    f"{row.month}={row.delta}"
+                    for row in outcome.allocation.months
+                )
+                print(f"       allocation: {allocations}")
+            payment_terms = getattr(outcome, "payment_terms", None)
+            if payment_terms is not None:
+                print(
+                    "       payment_terms_cashflow_effect="
+                    f"{payment_terms.cashflow_effect} "
+                    "requires_confirmation="
+                    f"{payment_terms.requires_confirmation}"
+                )
+                if payment_terms.confirmation_reason:
+                    print(
+                        "       confirmation_reason="
+                        f"{payment_terms.confirmation_reason}"
+                    )
     print(f"  calculators: {', '.join(finance.calculators_run)}")
     print(
         "  impacted_nodes: "
@@ -331,7 +627,7 @@ def _print_result(result: Any, *, persisted: bool) -> None:
             for node in result.graph_impact["impacted_nodes"]
         )
     )
-    if finance.allocation is not None:
+    if batch_changes is None and finance.allocation is not None:
         allocations = ", ".join(
             f"{row.month}={row.delta}"
             for row in finance.allocation.months
@@ -349,6 +645,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
     try:
+        _validate_change_mode(args)
         context = load_pipeline_context(args.session_id)
         context = _ensure_finance_baseline(
             context,
@@ -372,41 +669,94 @@ def main(argv: Sequence[str] | None = None) -> int:
             _print_targets(options)
             return 0
 
-        if args.operation is None or args.value is None:
-            raise ValueError(
-                "--operation and --value are required when running a scenario"
-            )
-        target_key = _resolve_target_key(
-            options,
-            target_key=args.target_key,
-            target_index=args.target_index,
-        )
-        operation = ChangeOperation(args.operation)
-        value = _parse_value(args.value)
-        unit = args.unit or _default_unit(operation)
-        source_text = args.source_text or (
-            f"CLI scenario: {target_key} {operation.value} {value} {unit}"
-        )
-        request = CrisisScenarioCreateRequest(
-            scenario_id=args.scenario_id,
-            baseline_session_id=args.session_id,
-            graph_id=f"CALC-RUN-{args.session_id}",
-            change=FinanceCrisisChange(
-                change_id=args.change_id,
-                target_key=target_key,
-                operation=operation,
-                value=value,
-                unit=unit,
-                source_text=source_text,
+        graph_id = f"CALC-RUN-{args.session_id}"
+        persist = not args.dry_run
+        if args.change:
+            changes = _build_repeated_changes(
+                args.change,
+                options=options,
+                source_text=args.source_text,
                 parse_confidence=args.parse_confidence,
-            ),
-            max_depth=args.max_depth,
-        )
-        result = create_crisis_scenario(
-            request,
-            context_record=context,
-            persist=not args.dry_run,
-        )
+            )
+            if len(changes) == 1:
+                request = CrisisScenarioCreateRequest(
+                    scenario_id=args.scenario_id,
+                    baseline_session_id=args.session_id,
+                    graph_id=graph_id,
+                    change=changes[0],
+                    max_depth=args.max_depth,
+                )
+                result = create_crisis_scenario(
+                    request,
+                    context_record=context,
+                    persist=persist,
+                )
+            else:
+                batch_request = CrisisBatchScenarioCreateRequest(
+                    scenario_id=args.scenario_id,
+                    baseline_session_id=args.session_id,
+                    graph_id=graph_id,
+                    changes=changes,
+                    allow_stacked_cost_effects=(
+                        args.allow_stacked_cost_effects
+                    ),
+                    max_depth=args.max_depth,
+                )
+                result = create_crisis_batch_scenario(
+                    batch_request,
+                    context_record=context,
+                    persist=persist,
+                )
+        else:
+            if args.operation is None or args.value is None:
+                raise ValueError(
+                    "--operation and --value are required when running a scenario"
+                )
+            target_key = _resolve_target_key(
+                options,
+                target_key=args.target_key,
+                target_index=args.target_index,
+            )
+            operation = ChangeOperation(args.operation)
+            value = _parse_value(args.value)
+            selected_option = next(
+                option
+                for option in options
+                if option["target_key"] == target_key
+            )
+            unit = args.unit or _default_unit(
+                operation,
+                target_type=str(selected_option["target_type"]),
+            )
+            source_text = args.source_text or (
+                f"CLI scenario: {target_key} {operation.value} {value} {unit}"
+            )
+            request = CrisisScenarioCreateRequest(
+                scenario_id=args.scenario_id,
+                baseline_session_id=args.session_id,
+                graph_id=graph_id,
+                change=FinanceCrisisChange(
+                    change_id=args.change_id,
+                    target_key=target_key,
+                    operation=operation,
+                    value=value,
+                    unit=unit,
+                    crisis_field=(
+                        "payment_change"
+                        if selected_option["target_type"]
+                        == "CONTRACT_PAYMENT_TERMS"
+                        else "cost_change"
+                    ),
+                    source_text=source_text,
+                    parse_confidence=args.parse_confidence,
+                ),
+                max_depth=args.max_depth,
+            )
+            result = create_crisis_scenario(
+                request,
+                context_record=context,
+                persist=persist,
+            )
         serialized = (
             result.model_dump_json(indent=2)
             if args.output_json or args.json
@@ -417,7 +767,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.json and serialized is not None:
             print(serialized)
         else:
-            _print_result(result, persisted=not args.dry_run)
+            _print_execution_trace(result)
+            _print_result(result, persisted=persist)
         return 0
     except (LookupError, RuntimeError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

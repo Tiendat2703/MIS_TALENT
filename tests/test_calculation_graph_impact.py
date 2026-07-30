@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
+from app.database.neo4j_calculation_graph import (
+    Neo4jCalculationGraphRepository,
+)
 from app.schema.calculation_graph import (
     CalculationGraphEdge,
     CalculationGraphNode,
@@ -35,13 +40,14 @@ def _node(
 def _edge(
     source: CalculationGraphNode,
     target: CalculationGraphNode,
+    relation: CalculationRelationType = CalculationRelationType.INPUT_TO,
 ) -> CalculationGraphEdge:
     return CalculationGraphEdge(
         edge_id=f"edge:{source.node_id}:{target.node_id}",
         graph_id="GRAPH-1",
         from_node_id=source.node_id,
         to_node_id=target.node_id,
-        relation_type=CalculationRelationType.INPUT_TO,
+        relation_type=relation,
     )
 
 
@@ -124,3 +130,91 @@ def test_impact_query_rejects_unknown_seed() -> None:
 
     with pytest.raises(LookupError, match="seed not found"):
         get_impacted_nodes_from_pack(pack, "order:ORD-404:estimated_cost")
+
+
+def test_impact_query_follows_payment_product_matching() -> None:
+    payment_terms = _node(
+        "contract:CON-005:payment_terms",
+        CalculationNodeType.INPUT,
+    )
+    bank_product = _node("BANKPROD-003", CalculationNodeType.BANK_PRODUCT)
+    decision = _node("decision", CalculationNodeType.DECISION)
+    pack = CalculationGraphPack(
+        graph_id="GRAPH-1",
+        baseline_session_id=82,
+        status="ACTIVE",
+        nodes=[payment_terms, bank_product, decision],
+        edges=[
+            _edge(
+                payment_terms,
+                bank_product,
+                CalculationRelationType.MATCHES_PRODUCT,
+            ),
+            _edge(
+                bank_product,
+                decision,
+                CalculationRelationType.INFORMS,
+            ),
+        ],
+    )
+
+    impact = get_impacted_nodes_from_pack(
+        pack,
+        "contract:CON-005:payment_terms",
+        scope_id="CON-005",
+    )
+
+    assert [
+        (item["canonical_key"], item["depth"])
+        for item in impact["impacted_nodes"]
+    ] == [
+        ("BANKPROD-003", 1),
+        ("decision", 2),
+    ]
+
+
+def test_neo4j_impact_query_uses_payment_product_relation() -> None:
+    captured: dict[str, object] = {}
+
+    class FakeTransaction:
+        def run(self, query: str, **parameters):
+            captured["query"] = query
+            captured["parameters"] = parameters
+            return []
+
+    class FakeSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def execute_read(self, callback):
+            return callback(FakeTransaction())
+
+    class FakeDriver:
+        def session(self, *, database: str):
+            captured["database"] = database
+            return FakeSession()
+
+    repository = object.__new__(Neo4jCalculationGraphRepository)
+    repository.settings = SimpleNamespace(database="neo4j")
+    repository.driver = FakeDriver()
+
+    result = repository.get_impacted_nodes(
+        "GRAPH-1",
+        "CON-005",
+        "contract:CON-005:payment_terms",
+        max_depth=4,
+    )
+
+    assert result == []
+    assert (
+        ":INPUT_TO|EVALUATED_BY|MATCHES_PRODUCT|INFORMS*1..4"
+        in str(captured["query"])
+    )
+    assert captured["parameters"] == {
+        "graph_id": "GRAPH-1",
+        "scope_id": "CON-005",
+        "changed_key": "contract:CON-005:payment_terms",
+    }

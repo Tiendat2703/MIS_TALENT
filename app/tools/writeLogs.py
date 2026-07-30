@@ -2,6 +2,7 @@ import json
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, is_dataclass
+from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
 from hashlib import sha256
@@ -25,7 +26,12 @@ DB_LOG_COLUMNS = {
     "validatorlogs": "ValidatorLogs",
 }
 
-FINANCE_BASELINE_SCHEMA_VERSION = "finance-baseline-v1"
+FINANCE_BASELINE_SCHEMA_VERSION = "finance-baseline-v2"
+FINANCE_BASELINE_LEGACY_SCHEMA_VERSION = "finance-baseline-v1"
+FINANCE_BASELINE_SUPPORTED_SCHEMA_VERSIONS = frozenset({
+    FINANCE_BASELINE_LEGACY_SCHEMA_VERSION,
+    FINANCE_BASELINE_SCHEMA_VERSION,
+})
 FINANCE_FORMULA_VERSION = "finance-formulas-v1"
 
 _FINANCE_ORDER_BASELINE_FIELDS = (
@@ -55,6 +61,28 @@ _FINANCE_PROFILE_BASELINE_FIELDS = (
     # ``analyze_margin`` currently reads this field. ``analyze_liquidity`` gets
     # its reserve threshold from each cashflow row and reads no profile field.
     "target_gross_margin",
+)
+_FINANCE_CONTRACT_BASELINE_FIELDS = (
+    "contract_id",
+    "contract_value",
+    "start_date",
+    "end_date",
+    "status",
+    "payment_terms",
+)
+_FINANCE_INVOICE_BASELINE_FIELDS = (
+    "invoice_id",
+    "order_id",
+    # Some sources denormalize contract_id onto invoices. Preserve it when it
+    # exists, but never infer it here; order.contract_id is the canonical join.
+    "contract_id",
+    "invoice_amount",
+    # Keep the lifecycle dates needed to validate a future due-date Crisis.
+    # ``issue_date`` is the invoice issuance date; ``due_date`` is the planned
+    # receipt date used by forecast cashflow, not proof of actual payment.
+    "issue_date",
+    "due_date",
+    "status",
 )
 
 
@@ -120,10 +148,11 @@ def verify_finance_baseline_snapshot(
         raise ValueError("FinanceLogs does not contain baseline_inputs")
     if not isinstance(metadata, Mapping):
         raise ValueError("FinanceLogs does not contain baseline_metadata")
-    if metadata.get("schema_version") != FINANCE_BASELINE_SCHEMA_VERSION:
+    schema_version = metadata.get("schema_version")
+    if schema_version not in FINANCE_BASELINE_SUPPORTED_SCHEMA_VERSIONS:
         raise ValueError(
             "Unsupported Finance baseline schema version: "
-            f"{metadata.get('schema_version')!r}"
+            f"{schema_version!r}"
         )
     if metadata.get("finance_formula_version") != FINANCE_FORMULA_VERSION:
         raise ValueError(
@@ -136,8 +165,26 @@ def verify_finance_baseline_snapshot(
         raise ValueError(
             "Finance baseline hash mismatch; the persisted baseline was modified"
         )
+    if schema_version == FINANCE_BASELINE_SCHEMA_VERSION:
+        required_sections = {
+            "orders",
+            "cashflow",
+            "profile",
+            "contracts",
+            "invoices",
+            "invoice_reference_date",
+        }
+        missing_sections = sorted(required_sections - set(baseline_inputs))
+        if missing_sections:
+            raise ValueError(
+                "Finance baseline v2 is incomplete; missing sections: "
+                + ", ".join(missing_sections)
+            )
+        _normalize_invoice_reference_date(
+            baseline_inputs.get("invoice_reference_date")
+        )
     return {
-        "schema_version": metadata["schema_version"],
+        "schema_version": schema_version,
         "finance_formula_version": metadata["finance_formula_version"],
         "source_snapshot_hash": observed_hash,
     }
@@ -185,15 +232,39 @@ def _project_finance_rows(
     return _json_safe(rows)
 
 
+def _normalize_invoice_reference_date(value: Any) -> str:
+    """Return one ISO date fixed at Finance-run time for invoice replay."""
+
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if value is None:
+        raise ValueError(
+            "invoice_reference_date is required for Finance baseline v2"
+        )
+
+    normalized = str(value).strip()
+    try:
+        return date.fromisoformat(normalized).isoformat()
+    except ValueError as exc:
+        raise ValueError(
+            "invoice_reference_date must be an ISO date (YYYY-MM-DD)"
+        ) from exc
+
+
 def build_finance_baseline_snapshot(
     finance_data: Mapping[str, Any],
+    *,
+    invoice_reference_date: date | datetime | str | None = None,
 ) -> dict[str, Any]:
     """Build the durable, minimal Finance input snapshot used by Crisis runs.
 
-    This deliberately excludes invoices, bank transactions, customers and free
-    text notes.  The current margin/liquidity calculators can be replayed from
-    orders, cashflow and the one profile target below. Contracts/services are
-    not copied because those calculators currently do not read their contents.
+    A resolved ``invoice_reference_date`` produces the v2 snapshot used by new
+    Finance runs. It adds only the contract and invoice fields required to
+    resolve payment changes and deterministically reclassify invoices later.
+    Calls without that date retain the v1 cost-only shape so historical
+    backfills and fixtures remain loadable and verifiable.
     """
     if not isinstance(finance_data, Mapping):
         raise TypeError("finance_data must be an object")
@@ -219,20 +290,50 @@ def build_finance_baseline_snapshot(
             if field in raw_profile
         }),
     }
+    resolved_reference_date = (
+        invoice_reference_date
+        if invoice_reference_date is not None
+        else finance_data.get("invoice_reference_date")
+    )
+    schema_version = FINANCE_BASELINE_LEGACY_SCHEMA_VERSION
+    if resolved_reference_date is not None:
+        baseline_inputs.update({
+            "contracts": _project_finance_rows(
+                finance_data.get("contracts"),
+                fields=_FINANCE_CONTRACT_BASELINE_FIELDS,
+                identity_field="contract_id",
+            ),
+            "invoices": _project_finance_rows(
+                finance_data.get("invoices"),
+                fields=_FINANCE_INVOICE_BASELINE_FIELDS,
+                identity_field="invoice_id",
+            ),
+            "invoice_reference_date": _normalize_invoice_reference_date(
+                resolved_reference_date
+            ),
+        })
+        schema_version = FINANCE_BASELINE_SCHEMA_VERSION
     snapshot_hash = finance_baseline_hash(baseline_inputs)
+
+    record_counts = {
+        "orders": len(baseline_inputs["orders"]),
+        "cashflow": len(baseline_inputs["cashflow"]),
+    }
+    if schema_version == FINANCE_BASELINE_SCHEMA_VERSION:
+        record_counts.update({
+            "contracts": len(baseline_inputs["contracts"]),
+            "invoices": len(baseline_inputs["invoices"]),
+        })
 
     return {
         "baseline_inputs": baseline_inputs,
         "baseline_metadata": {
-            "schema_version": FINANCE_BASELINE_SCHEMA_VERSION,
+            "schema_version": schema_version,
             "finance_formula_version": FINANCE_FORMULA_VERSION,
             "source_snapshot_hash": snapshot_hash,
             "source": _json_safe(finance_data.get("source")),
             "scenario": _json_safe(finance_data.get("scenario")),
-            "record_counts": {
-                "orders": len(baseline_inputs["orders"]),
-                "cashflow": len(baseline_inputs["cashflow"]),
-            },
+            "record_counts": record_counts,
         },
     }
 

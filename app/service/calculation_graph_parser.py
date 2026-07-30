@@ -566,6 +566,18 @@ class CalculationGraphParser:
                 edges,
             )
 
+            baseline_payment_terms = (
+                self._parse_contract_payment_terms_input(
+                    graph_id,
+                    baseline_session_id,
+                    contract_id,
+                    baseline_inputs,
+                    baseline_inputs_path,
+                    contract_node,
+                    nodes,
+                    edges,
+                )
+            )
             team_inputs = self._parse_team_inputs(
                 graph_id,
                 baseline_session_id,
@@ -575,6 +587,32 @@ class CalculationGraphParser:
                 contract_index,
                 contract_node,
                 nodes,
+                edges,
+            )
+            legacy_payment_terms = team_inputs.get("payment_terms")
+            if (
+                baseline_payment_terms is not None
+                and legacy_payment_terms is not None
+            ):
+                self._add_edge(
+                    edges,
+                    graph_id,
+                    CalculationRelationType.INPUT_TO,
+                    baseline_payment_terms,
+                    legacy_payment_terms,
+                    formula_id="PAYMENT_TERMS_HANDOFF",
+                    source_stage="FINANCE",
+                    source_json_path=legacy_payment_terms.source_json_path,
+                )
+            effective_payment_terms = (
+                legacy_payment_terms or baseline_payment_terms
+            )
+            self._bind_payment_terms_finance_outputs(
+                graph_id,
+                contract_id,
+                effective_payment_terms,
+                team_inputs,
+                metric_nodes,
                 edges,
             )
 
@@ -625,15 +663,28 @@ class CalculationGraphParser:
                     source_stage=input_node.source_stage,
                     source_json_path=input_node.source_json_path,
                 )
+            if (
+                baseline_payment_terms is not None
+                and legacy_payment_terms is None
+                and bank_product_node is None
+            ):
+                self._add_edge(
+                    edges,
+                    graph_id,
+                    CalculationRelationType.INFORMS,
+                    baseline_payment_terms,
+                    decision_node,
+                    source_stage="FINANCE",
+                    source_json_path=baseline_payment_terms.source_json_path,
+                )
             if bank_product_node is not None:
                 nodes[bank_product_node.node_id] = bank_product_node
-                payment_terms = team_inputs.get("payment_terms")
-                if payment_terms is not None:
+                if effective_payment_terms is not None:
                     self._add_edge(
                         edges,
                         graph_id,
                         CalculationRelationType.MATCHES_PRODUCT,
-                        payment_terms,
+                        effective_payment_terms,
                         bank_product_node,
                         source_stage="DECISION",
                         source_json_path=decision_node.source_json_path,
@@ -866,6 +917,79 @@ class CalculationGraphParser:
                 source_stage="FINANCE",
                 source_json_path=source_json_path,
             )
+
+    def _parse_contract_payment_terms_input(
+        self,
+        graph_id: str,
+        baseline_session_id: int,
+        contract_id: str,
+        baseline_inputs: dict[str, Any],
+        baseline_inputs_path: str,
+        contract_node: CalculationGraphNode,
+        nodes: dict[str, CalculationGraphNode],
+        edges: dict[str, CalculationGraphEdge],
+    ) -> CalculationGraphNode | None:
+        """Materialize an exact Crisis seed from Finance's immutable baseline.
+
+        The response-level ``payment_terms`` node remains available for legacy
+        graph consumers. This node is deliberately contract-qualified so a
+        Crisis request never has to guess which contract owns the input.
+        """
+
+        contract_rows = baseline_inputs.get("contracts")
+        if not isinstance(contract_rows, list):
+            return None
+
+        matches = [
+            (contract_index, contract)
+            for contract_index, contract in enumerate(contract_rows)
+            if isinstance(contract, dict)
+            and str(contract.get("contract_id") or "").strip() == contract_id
+        ]
+        if len(matches) > 1:
+            raise ValueError(
+                "Finance baseline contains duplicate contract "
+                f"contract_id={contract_id}"
+            )
+        if not matches:
+            return None
+
+        contract_index, contract = matches[0]
+        if (
+            "payment_terms" not in contract
+            or contract.get("payment_terms") is None
+        ):
+            return None
+
+        source_json_path = (
+            f"{baseline_inputs_path}.contracts[{contract_index}].payment_terms"
+        )
+        input_node = self._make_node(
+            graph_id,
+            baseline_session_id,
+            CalculationNodeType.INPUT,
+            CalculationScopeType.CONTRACT,
+            contract_id,
+            f"contract:{contract_id}:payment_terms",
+            f"{contract_id} Payment Terms",
+            contract_id=contract_id,
+            value_json=contract.get("payment_terms"),
+            unit="TEXT",
+            owner_agent="FINANCE",
+            source_stage="FINANCE",
+            source_json_path=source_json_path,
+        )
+        nodes[input_node.node_id] = input_node
+        self._add_edge(
+            edges,
+            graph_id,
+            CalculationRelationType.HAS_INPUT,
+            contract_node,
+            input_node,
+            source_stage="FINANCE",
+            source_json_path=source_json_path,
+        )
+        return input_node
 
     def _parse_cashflow_direct_cost_inputs(
         self,
@@ -1325,6 +1449,38 @@ class CalculationGraphParser:
             )
 
         return result
+
+    def _bind_payment_terms_finance_outputs(
+        self,
+        graph_id: str,
+        contract_id: str,
+        payment_terms: CalculationGraphNode | None,
+        team_inputs: dict[str, CalculationGraphNode],
+        metric_nodes: dict[tuple[str, str, str], CalculationGraphNode],
+        edges: dict[str, CalculationGraphEdge],
+    ) -> None:
+        """Bind only Finance outputs that are actually derived from the terms."""
+
+        if payment_terms is None:
+            return
+
+        outputs = [
+            team_inputs.get("funding_need_status"),
+            metric_nodes.get(("CONTRACT", contract_id, "requested_amount")),
+        ]
+        for output in outputs:
+            if output is None:
+                continue
+            self._add_edge(
+                edges,
+                graph_id,
+                CalculationRelationType.INPUT_TO,
+                payment_terms,
+                output,
+                formula_id="RESOLVE_FUNDING_TERM_AMOUNT",
+                source_stage="FINANCE",
+                source_json_path=output.source_json_path,
+            )
 
     def _bind_formula_edges(
         self,

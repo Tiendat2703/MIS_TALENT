@@ -30,6 +30,7 @@ from typing import Any, Literal
 from pydantic import Field
 
 from app.Agent.bus import event_bus
+from app.Agent.config import pipeline_skip_validator
 from app.Agent.financeAgent import build_finance_agent
 from app.Agent.hooks import AppContext
 from app.Agent.pipeline import _persist_available_stage_logs
@@ -215,6 +216,93 @@ async def _run_stage_with_rework(
         )
 
     raise RuntimeError("Unreachable stage rework state")
+
+
+async def _run_stage_without_validator(
+    session_id: int,
+    stage: Stage,
+    run_stage: Callable[
+        [int, Sequence[ChallengeTicket]],
+        Awaitable[Any],
+    ],
+) -> Any:
+    """Run one stage once while explicitly recording that QC was bypassed."""
+
+    await event_bus.emit(
+        session_id,
+        {
+            "type": "stage_attempt_started",
+            "agent": "Pipeline",
+            "target_agent": _STAGE_AGENT[stage],
+            "task": f"{_STAGE_AGENT[stage]} bắt đầu; Validator tạm bỏ qua",
+            "status": "running",
+            "data": {
+                "stage": stage,
+                "attempt": 1,
+                "max_attempts": 1,
+                "validation_feedback": [],
+                "validator_skipped": True,
+            },
+        },
+    )
+    output = await run_stage(1, [])
+    await event_bus.emit(
+        session_id,
+        {
+            "type": "stage_attempt_finished",
+            "agent": _STAGE_AGENT[stage],
+            "task": f"{_STAGE_AGENT[stage]} hoàn tất lần 1",
+            "status": "done",
+            "data": {
+                "stage": stage,
+                "attempt": 1,
+                "validator_skipped": True,
+            },
+        },
+    )
+    await event_bus.emit(
+        session_id,
+        {
+            "type": "validation_skipped",
+            "agent": "Pipeline",
+            "target_agent": "Validator_Agent",
+            "task": f"Bỏ qua Validator cho stage {stage}",
+            "status": "done",
+            "data": {
+                "stage": stage,
+                "reason": "PIPELINE_SKIP_VALIDATOR=true",
+            },
+        },
+    )
+    return output
+
+
+async def _run_stage_with_optional_validator(
+    session_id: int,
+    stage: Stage,
+    context: AppContext,
+    reports: list[ValidationReport],
+    run_stage: Callable[
+        [int, Sequence[ChallengeTicket]],
+        Awaitable[Any],
+    ],
+    *,
+    max_attempts: int,
+    skip_validator: bool,
+) -> tuple[Any, ValidationReport | None]:
+    if skip_validator:
+        return (
+            await _run_stage_without_validator(session_id, stage, run_stage),
+            None,
+        )
+    return await _run_stage_with_rework(
+        session_id,
+        stage,
+        context,
+        reports,
+        run_stage,
+        max_attempts=max_attempts,
+    )
 
 
 def _blocked_result(
@@ -426,8 +514,10 @@ async def run_validated_pipeline(
     decision_max_turns: int = 20,
     stage_max_attempts: int = DEFAULT_STAGE_MAX_ATTEMPTS,
 ) -> ValidatedPipelineResult:
-    """Run the gated pipeline with bounded feedback/rework at every stage."""
+    """Run Finance → Risk → Decision, with optional Validator gates."""
     from app.Agent.state_store import get_approval_state, initialize_approval_state
+
+    skip_validator = pipeline_skip_validator()
 
     upload = (
         await asyncio.to_thread(load_contract_package, contract)
@@ -496,7 +586,8 @@ async def run_validated_pipeline(
             "contract_ids": contract_ids,
             "contract_lifecycle": contract_lifecycle,
             "contract_lifecycles": contract_lifecycles,
-            "gated": True,
+            "gated": not skip_validator,
+            "validator_skipped": skip_validator,
         },
     )
     if submission:
@@ -509,7 +600,11 @@ async def run_validated_pipeline(
         {
             "type": "run_started",
             "agent": "Finance_Agent",
-            "task": "Gated pipeline: Finance → Validate → Risk → Validate → Decision",
+            "task": (
+                "Pipeline: Finance → Risk → Decision (Validator skipped)"
+                if skip_validator
+                else "Gated pipeline: Finance → Validate → Risk → Validate → Decision"
+            ),
             "status": "running",
             "data": {
                 "session_id": session_id,
@@ -517,13 +612,14 @@ async def run_validated_pipeline(
                 "contract_ids": contract_ids,
                 "contract_lifecycle": contract_lifecycle,
                 "contract_lifecycles": contract_lifecycles,
+                "validator_skipped": skip_validator,
             },
         },
     )
 
     try:
         # ---- Stage 1: Finance ↔ Validate(finance) until PASS/budget exhausted ----
-        _, finance_report = await _run_stage_with_rework(
+        _, finance_report = await _run_stage_with_optional_validator(
             session_id,
             "finance",
             context,
@@ -537,12 +633,13 @@ async def run_validated_pipeline(
                 validation_feedback=feedback,
             ),
             max_attempts=stage_max_attempts,
+            skip_validator=skip_validator,
         )
-        if not finance_report.passed:
+        if finance_report is not None and not finance_report.passed:
             return await _emit_blocked(session_id, "finance", reports)
 
         # ---- Stage 2: Risk ↔ Validate(risk) until PASS/budget exhausted ----
-        _, risk_report = await _run_stage_with_rework(
+        _, risk_report = await _run_stage_with_optional_validator(
             session_id,
             "risk",
             context,
@@ -561,12 +658,13 @@ async def run_validated_pipeline(
                 ),
             ),
             max_attempts=stage_max_attempts,
+            skip_validator=skip_validator,
         )
-        if not risk_report.passed:
+        if risk_report is not None and not risk_report.passed:
             return await _emit_blocked(session_id, "risk", reports)
 
         # ---- Stage 3: Decision ↔ Validate(decision) until PASS/budget exhausted ----
-        decision_output, decision_report = await _run_stage_with_rework(
+        decision_output, decision_report = await _run_stage_with_optional_validator(
             session_id,
             "decision",
             context,
@@ -580,8 +678,9 @@ async def run_validated_pipeline(
                 validation_feedback=feedback,
             ),
             max_attempts=stage_max_attempts,
+            skip_validator=skip_validator,
         )
-        if not decision_report.passed:
+        if decision_report is not None and not decision_report.passed:
             return await _emit_blocked(session_id, "decision", reports)
 
         # ---- Tất cả cổng PASS → Final Decision Dashboard ----
@@ -595,17 +694,22 @@ async def run_validated_pipeline(
             session_id,
             {
                 "type": "run_review" if pending else "run_finished",
-                "agent": "Validator_Agent",
+                "agent": "Pipeline" if skip_validator else "Validator_Agent",
                 "task": (
-                    "Pipeline PASS mọi cổng; precheck approval đang chờ"
+                    "Pipeline hoàn tất; precheck approval đang chờ"
                     if pending
-                    else "Pipeline PASS mọi cổng QC — hoàn tất"
+                    else (
+                        "Pipeline hoàn tất — Validator đã được bỏ qua"
+                        if skip_validator
+                        else "Pipeline PASS mọi cổng QC — hoàn tất"
+                    )
                 ),
                 "status": "review" if pending else "done",
                 "data": {
                     "decision_result": decision_output.model_dump(mode="json"),
                     "pending_approvals": pending,
                     "validation_reports": [r.model_dump(mode="json") for r in reports],
+                    "validator_skipped": skip_validator,
                 },
             },
         )
@@ -656,6 +760,182 @@ async def run_validated_pipeline(
         )
 
 
+async def run_validated_downstream_pipeline(
+    *,
+    session_id: int,
+    scenario_id: str,
+    source_data: dict[str, Any],
+    reference_date: date | None = None,
+    decision_max_turns: int = 20,
+    stage_max_attempts: int = DEFAULT_STAGE_MAX_ATTEMPTS,
+) -> ValidatedPipelineResult:
+    """Run Risk → Decision from a staged Crisis FinanceBatchPack.
+
+    The active staged context is supplied by ``context_store``. Existing Risk,
+    Decision and Validator agents therefore use their normal session-id tools,
+    while no partial pack is written to ``public.context``.
+    """
+
+    from app.Agent.state_store import get_approval_state, initialize_approval_state
+
+    skip_validator = pipeline_skip_validator()
+
+    await asyncio.to_thread(validate_pipeline_schema)
+    record = await asyncio.to_thread(load_pipeline_context, session_id)
+    finance_pack = record.finance_pack
+    contract_ids = list(finance_pack.contract_ids)
+    contracts_by_id = {
+        str(item.get("contract_id")): item
+        for item in source_data.get("contracts", [])
+        if isinstance(item, dict) and item.get("contract_id") is not None
+    }
+    contract_lifecycles = {
+        contract_id: normalize_contract_lifecycle(
+            contracts_by_id.get(contract_id, {}).get("status")
+        )
+        for contract_id in contract_ids
+    }
+    user_input = json.dumps(
+        {
+            "session_id": session_id,
+            "scenario_id": scenario_id,
+            "mode": "CRISIS_SCENARIO",
+            "contract_ids": contract_ids,
+            "contract_lifecycles": contract_lifecycles,
+        },
+        ensure_ascii=False,
+    )
+    context = AppContext(
+        document_id=f"SCENARIO-{session_id}",
+        original_input=user_input,
+        run_id=session_id,
+        contract_id=contract_ids[0] if len(contract_ids) == 1 else None,
+        contract_ids=contract_ids,
+        contract_lifecycle=(
+            contract_lifecycles[contract_ids[0]]
+            if len(contract_ids) == 1
+            else None
+        ),
+        contract_lifecycles=contract_lifecycles,
+        reference_date=reference_date.isoformat() if reference_date else None,
+        scenario=scenario_id,
+        finance_store={"data": source_data},
+    )
+    await initialize_approval_state(
+        session_id,
+        context,
+        user_input,
+        metadata={
+            "mode": "CRISIS_SCENARIO",
+            "scenario_id": scenario_id,
+            "contract_ids": contract_ids,
+            "contract_lifecycles": contract_lifecycles,
+            "gated": not skip_validator,
+            "validator_skipped": skip_validator,
+            "finance_stage": "PRECOMPUTED_FINANCE_CHANGE",
+        },
+    )
+    reports: list[ValidationReport] = []
+    await event_bus.emit(
+        session_id,
+        {
+            "type": "run_started",
+            "agent": "Planner_Agent",
+            "task": "Crisis pipeline: staged FinancePack → Risk → Decision",
+            "status": "running",
+            "data": {
+                "session_id": session_id,
+                "scenario_id": scenario_id,
+                "contract_ids": contract_ids,
+                "persistence_mode": "COMMIT_ALL_PACKS_ON_COMPLETE",
+                "validator_skipped": skip_validator,
+            },
+        },
+    )
+
+    _, risk_report = await _run_stage_with_optional_validator(
+        session_id,
+        "risk",
+        context,
+        reports,
+        lambda attempt, feedback: run_risk_stage(
+            session_id,
+            attempt=attempt,
+            validation_feedback=_ticket_payloads(feedback),
+            source_data=source_data,
+            reference_date=reference_date,
+        ),
+        max_attempts=stage_max_attempts,
+        skip_validator=skip_validator,
+    )
+    if risk_report is not None and not risk_report.passed:
+        return await _emit_blocked(session_id, "risk", reports)
+
+    decision_output, decision_report = await _run_stage_with_optional_validator(
+        session_id,
+        "decision",
+        context,
+        reports,
+        lambda attempt, feedback: _run_decision_stage(
+            session_id,
+            context,
+            contract_ids,
+            decision_max_turns,
+            attempt=attempt,
+            validation_feedback=feedback,
+        ),
+        max_attempts=stage_max_attempts,
+        skip_validator=skip_validator,
+    )
+    if decision_report is not None and not decision_report.passed:
+        return await _emit_blocked(session_id, "decision", reports)
+
+    state = await get_approval_state(session_id)
+    pending = [
+        item
+        for item in state["approval_requests"]
+        if item["status"] == "pending"
+    ]
+    await event_bus.emit(
+        session_id,
+        {
+            "type": "run_review" if pending else "run_finished",
+            "agent": "Pipeline" if skip_validator else "Validator_Agent",
+            "task": (
+                "Crisis Risk–Decision hoàn tất; precheck approval đang chờ"
+                if pending
+                else (
+                    "Crisis Risk–Decision hoàn tất — Validator đã được bỏ qua"
+                    if skip_validator
+                    else "Crisis Risk–Decision PASS — sẵn sàng commit"
+                )
+            ),
+            "status": "review" if pending else "done",
+            "data": {
+                "scenario_id": scenario_id,
+                "decision_result": decision_output.model_dump(mode="json"),
+                "pending_approvals": pending,
+                "validation_reports": [
+                    report.model_dump(mode="json") for report in reports
+                ],
+                "validator_skipped": skip_validator,
+            },
+        },
+    )
+    await asyncio.to_thread(
+        _persist_available_stage_logs,
+        session_id,
+        finance_data=source_data,
+    )
+    if event_bus.get_snapshot(session_id) is not None:
+        event_bus.persist_snapshot(session_id)
+    return ValidatedPipelineResult(
+        session_id=session_id,
+        status="COMPLETE",
+        decisions=decision_output.decisions,
+        pending_approvals=pending,
+        validation_reports=reports,
+    )
 async def _emit_blocked(
     session_id: int,
     stage: Stage,
@@ -705,6 +985,7 @@ async def _main() -> None:
 __all__ = [
     "DEFAULT_STAGE_MAX_ATTEMPTS",
     "ValidatedPipelineResult",
+    "run_validated_downstream_pipeline",
     "run_validated_pipeline",
 ]
 

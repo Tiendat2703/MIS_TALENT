@@ -35,9 +35,27 @@ def planner_candidate_top_k() -> int:
     return top_k
 
 
+def planner_default_baseline_session_id() -> int:
+    """Temporary Finance baseline used when Confirm omits an explicit session."""
+
+    try:
+        session_id = int(
+            os.getenv("PLANNER_BASELINE_SESSION_ID", "92")
+        )
+    except ValueError as exc:
+        raise RuntimeError(
+            "PLANNER_BASELINE_SESSION_ID must be an integer"
+        ) from exc
+    if session_id <= 0:
+        raise RuntimeError(
+            "PLANNER_BASELINE_SESSION_ID must be greater than zero"
+        )
+    return session_id
+
+
 __all__ = [
     "contract_catalog_ttl_seconds",
     "planner_candidate_top_k",
+    "planner_default_baseline_session_id",
     "planner_timeout_seconds",
 ]
-

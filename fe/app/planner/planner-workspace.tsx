@@ -14,7 +14,7 @@ import { FormEvent, KeyboardEvent, useState } from "react";
 import { API_REQUEST_HEADERS, apiUrl } from "@/lib/api";
 
 type CrisisChange = {
-  change_id: "change-1" | "change-2";
+  change_id: string;
   category: "deadline" | "cost" | "payment" | "funding_need";
   operation: string;
   value: string | number;
@@ -43,6 +43,17 @@ type PlannerChatResponse = {
   intent: "GENERAL" | "CONTRACT";
   assistant_message: string;
   draft: PlannerOutput | null;
+};
+
+type PlannerScenarioExecutionResult = {
+  draft_id: string;
+  scenario_id: string;
+  baseline_session_id: number;
+  scenario_session_id: number | null;
+  graph_id: string;
+  calculators_run: string[];
+  status: "RUNNING" | "COMPLETE" | "FAILED";
+  tool_called: "create_crisis_scenario";
 };
 
 type ChatMessage = {
@@ -162,6 +173,8 @@ async function readJson<T>(response: Response): Promise<T> {
 
 export function PlannerWorkspace() {
   const [draft, setDraft] = useState<PlannerOutput | null>(null);
+  const [execution, setExecution] =
+    useState<PlannerScenarioExecutionResult | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -252,17 +265,33 @@ export function PlannerWorkspace() {
         apiUrl(`/planner/drafts/${encodeURIComponent(draft.draft_id)}/confirm`),
         {
           method: "POST",
-          headers: { Accept: "application/json", ...API_REQUEST_HEADERS },
+          headers: {
+            Accept: "application/json",
+            ...API_REQUEST_HEADERS,
+          },
         },
       );
-      const confirmed = await readJson<PlannerOutput>(response);
-      setDraft(confirmed);
+      const confirmed =
+        await readJson<PlannerScenarioExecutionResult>(response);
+      setExecution(confirmed);
+      setDraft({
+        ...draft,
+        status: "CONFIRMED",
+        assistant_message:
+          "Đã xác nhận mapping và hoàn tất Finance–Risk–Decision scenario.",
+        missing_fields: [],
+        requires_confirmation: false,
+      });
       setMessages((current) => [
         ...current,
         {
           id: crypto.randomUUID(),
           role: "assistant",
-          content: confirmed.assistant_message,
+          content: (
+            `Đã hoàn tất ${confirmed.scenario_id}: baseline session ` +
+            `${confirmed.baseline_session_id}, scenario session ` +
+            `${confirmed.scenario_session_id ?? "không xác định"}.`
+          ),
         },
       ]);
     } catch (confirmError) {
@@ -292,6 +321,7 @@ export function PlannerWorkspace() {
         await readJson<{ reset: true }>(response);
       }
       setDraft(null);
+      setExecution(null);
       setMessages([]);
       setInput("");
     } catch (resetError) {
@@ -540,6 +570,46 @@ export function PlannerWorkspace() {
           </div>
         ) : null}
 
+        {execution ? (
+          <div className="mt-4 rounded-2xl border border-emerald-500/20 bg-emerald-500/10 p-4 text-sm">
+            <p className="font-semibold text-emerald-400">
+              Finance–Risk–Decision đã hoàn tất
+            </p>
+            <dl className="mt-3 space-y-2 text-xs">
+              <div className="flex justify-between gap-4">
+                <dt className="text-[var(--fin-muted)]">Scenario</dt>
+                <dd className="text-right font-mono">
+                  {execution.scenario_id}
+                </dd>
+              </div>
+              <div className="flex justify-between gap-4">
+                <dt className="text-[var(--fin-muted)]">Baseline session</dt>
+                <dd className="font-mono">
+                  {execution.baseline_session_id}
+                </dd>
+              </div>
+              <div className="flex justify-between gap-4">
+                <dt className="text-[var(--fin-muted)]">Scenario session</dt>
+                <dd className="font-mono">
+                  {execution.scenario_session_id ?? "—"}
+                </dd>
+              </div>
+              <div className="flex justify-between gap-4">
+                <dt className="text-[var(--fin-muted)]">Graph</dt>
+                <dd className="text-right font-mono">
+                  {execution.graph_id}
+                </dd>
+              </div>
+              <div className="flex justify-between gap-4">
+                <dt className="text-[var(--fin-muted)]">Calculators</dt>
+                <dd className="text-right">
+                  {execution.calculators_run.join(", ")}
+                </dd>
+              </div>
+            </dl>
+          </div>
+        ) : null}
+
         <button
           type="button"
           onClick={() => void confirmDraft()}
@@ -547,10 +617,15 @@ export function PlannerWorkspace() {
           className="mt-5 inline-flex h-12 w-full items-center justify-center gap-2 rounded-2xl bg-emerald-500 font-semibold text-emerald-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:bg-white/5 disabled:text-[var(--fin-muted)]"
         >
           <Check className="size-5" />
-          {isConfirmed ? "Đã xác nhận mapping" : "Xác nhận mapping"}
+          {submitting
+            ? "Đang chạy Finance–Risk–Decision..."
+            : isConfirmed
+              ? "Scenario pipeline đã hoàn tất"
+              : "Xác nhận và chạy scenario"}
         </button>
         <p className="mt-3 text-center text-xs leading-5 text-[var(--fin-muted)]">
-          Xác nhận chỉ khóa bản nháp, không gọi Finance–Risk–Decision.
+          Dùng Finance baseline session 92, chạy Risk–Decision bằng state cục bộ
+          và chỉ ghi ba package vào context khi toàn bộ luồng hoàn tất.
         </p>
       </aside>
     </section>

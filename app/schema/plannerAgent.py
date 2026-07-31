@@ -47,13 +47,13 @@ ChangeScope = Literal[
 
 
 class CrisisChange(StrictModel):
-    change_id: str = Field(pattern=r"^change-[12]$")
+    change_id: str = Field(pattern=r"^change-[1-9][0-9]*$")
     category: ChangeCategory
     operation: ChangeOperation
     value: str | float
     unit: ChangeUnit
     scope: ChangeScope
-    target_record_ids: list[str] = Field(default_factory=list, max_length=100)
+    target_record_ids: list[str] = Field(default_factory=list)
     source_text: str = Field(min_length=1, max_length=1_000)
     confidence: float = Field(ge=0, le=1)
 
@@ -145,14 +145,14 @@ class PlannerContractPayload(StrictModel):
     contract_match_basis: ContractMatchBasis
     contract_source_text: str | None = Field(default=None, max_length=500)
     contract_confidence: float = Field(ge=0, le=1)
-    changes: list[CrisisChange] = Field(default_factory=list, max_length=2)
+    changes: list[CrisisChange] = Field(default_factory=list)
     missing_fields: list[str] = Field(default_factory=list, max_length=8)
 
     @model_validator(mode="after")
     def validate_contract_payload(self) -> "PlannerContractPayload":
-        categories = [change.category for change in self.changes]
-        if len(categories) != len(set(categories)):
-            raise ValueError("each category may appear only once within a draft")
+        change_ids = [change.change_id for change in self.changes]
+        if len(change_ids) != len(set(change_ids)):
+            raise ValueError("change_id must be unique within a draft")
         if self.contract_id is None:
             if self.contract_match_basis != "AMBIGUOUS":
                 raise ValueError("missing contract selection must be AMBIGUOUS")
@@ -187,7 +187,7 @@ class CrisisPlannerOutput(StrictModel):
     contract_id: str = Field(min_length=1, max_length=100)
     status: PlannerStatus
     assistant_message: str = Field(min_length=1, max_length=500)
-    changes: list[CrisisChange] = Field(default_factory=list, max_length=2)
+    changes: list[CrisisChange] = Field(default_factory=list)
     missing_fields: list[str] = Field(default_factory=list, max_length=8)
     requires_confirmation: bool = False
 
@@ -196,10 +196,6 @@ class CrisisPlannerOutput(StrictModel):
         change_ids = [change.change_id for change in self.changes]
         if len(change_ids) != len(set(change_ids)):
             raise ValueError("change_id must be unique within a draft")
-        categories = [change.category for change in self.changes]
-        if len(categories) != len(set(categories)):
-            raise ValueError("each category may appear only once within a draft")
-
         if self.status == "READY_FOR_CONFIRMATION":
             if not self.changes:
                 raise ValueError("a ready draft must contain at least one change")
@@ -309,6 +305,7 @@ class PlannerScenarioExecutionResult(StrictModel):
     draft_id: str = Field(min_length=1, max_length=100)
     scenario_id: str = Field(min_length=1, max_length=100)
     baseline_session_id: int = Field(gt=0)
+    scenario_session_id: int | None = Field(default=None, gt=0)
     graph_id: str = Field(min_length=1)
     calculators_run: list[str] = Field(min_length=1)
     status: PlannerExecutionStatus

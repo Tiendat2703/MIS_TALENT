@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
+from threading import RLock
 from typing import Any
 
 from pydantic import Field
@@ -31,6 +34,79 @@ class PipelineContextRecord(StrictModel):
     finance_pack: FinanceBatchPack
     risk_pack: RiskBatchPack | None = None
     decision_pack: DecisionBatchOutput | None = None
+
+
+_ACTIVE_STAGED_SESSION_ID: ContextVar[int | None] = ContextVar(
+    "active_staged_pipeline_session_id",
+    default=None,
+)
+_STAGED_CONTEXTS: dict[int, PipelineContextRecord] = {}
+_STAGED_CONTEXTS_LOCK = RLock()
+
+
+def stage_pipeline_context(
+    session_id: int,
+    finance_pack: FinanceBatchPack,
+) -> PipelineContextRecord:
+    """Create an in-process handoff buffer without writing ``public.context``."""
+
+    if session_id <= 0:
+        raise ValueError("session_id must be greater than zero")
+    record = PipelineContextRecord(
+        session_id=session_id,
+        finance_pack=finance_pack.model_copy(deep=True),
+    )
+    with _STAGED_CONTEXTS_LOCK:
+        existing = _STAGED_CONTEXTS.get(session_id)
+        if (
+            existing is not None
+            and existing.finance_pack != record.finance_pack
+        ):
+            raise ValueError(
+                f"Staged pipeline context already exists: session_id={session_id}"
+            )
+        _STAGED_CONTEXTS[session_id] = existing or record
+        return _STAGED_CONTEXTS[session_id].model_copy(deep=True)
+
+
+@contextmanager
+def activate_staged_pipeline_context(session_id: int):
+    """Route context-store reads/writes for this task to the local buffer."""
+
+    with _STAGED_CONTEXTS_LOCK:
+        if session_id not in _STAGED_CONTEXTS:
+            raise LookupError(
+                f"Staged pipeline context not found: session_id={session_id}"
+            )
+    token = _ACTIVE_STAGED_SESSION_ID.set(session_id)
+    try:
+        yield
+    finally:
+        _ACTIVE_STAGED_SESSION_ID.reset(token)
+
+
+def get_staged_pipeline_context(session_id: int) -> PipelineContextRecord:
+    with _STAGED_CONTEXTS_LOCK:
+        record = _STAGED_CONTEXTS.get(session_id)
+        if record is None:
+            raise LookupError(
+                f"Staged pipeline context not found: session_id={session_id}"
+            )
+        return record.model_copy(deep=True)
+
+
+def discard_staged_pipeline_context(session_id: int) -> None:
+    with _STAGED_CONTEXTS_LOCK:
+        _STAGED_CONTEXTS.pop(session_id, None)
+
+
+def _active_staged_context(
+    session_id: int,
+) -> PipelineContextRecord | None:
+    if _ACTIVE_STAGED_SESSION_ID.get() != session_id:
+        return None
+    with _STAGED_CONTEXTS_LOCK:
+        return _STAGED_CONTEXTS.get(session_id)
 
 
 def validate_pipeline_schema() -> None:
@@ -95,6 +171,9 @@ def insert_finance_pack(session_id: int, finance_pack: FinanceBatchPack) -> None
 
 
 def load_pipeline_context(session_id: int) -> PipelineContextRecord:
+    staged = _active_staged_context(session_id)
+    if staged is not None:
+        return staged.model_copy(deep=True)
     rows = query_db(
         """
         SELECT session_id, finance_pack, risk_pack, decision_pack
@@ -218,6 +297,9 @@ def fetch_context_rows(limit: int = 100, offset: int = 0) -> list[dict[str, Any]
 
 def fetch_context_row(session_id: int) -> dict[str, Any] | None:
     """Đọc THÔ một run theo id (không ép schema). None nếu không có."""
+    staged = _active_staged_context(session_id)
+    if staged is not None:
+        return staged.model_dump(mode="json")
     rows = query_db(
         """
         SELECT session_id, finance_pack, risk_pack, decision_pack
@@ -280,6 +362,12 @@ def save_risk_pack(session_id: int, risk_pack: RiskBatchPack) -> None:
     finance_pack = load_finance_pack(session_id)
     if risk_pack.contract_ids != finance_pack.contract_ids:
         raise ValueError("RiskBatchPack contracts do not match FinanceBatchPack")
+    staged = _active_staged_context(session_id)
+    if staged is not None:
+        with _STAGED_CONTEXTS_LOCK:
+            staged.risk_pack = risk_pack.model_copy(deep=True)
+            staged.decision_pack = None
+        return
     rows = query_db(
         """
         UPDATE public.context
@@ -332,6 +420,11 @@ def save_decision_pack(
     if record.risk_pack is None:
         raise LookupError(f"RiskPack is not ready for session_id={session_id}")
     validate_decision_risk_policy(decision_pack, record.risk_pack)
+    staged = _active_staged_context(session_id)
+    if staged is not None:
+        with _STAGED_CONTEXTS_LOCK:
+            staged.decision_pack = decision_pack.model_copy(deep=True)
+        return
     rows = query_db(
         """
         UPDATE public.context
@@ -483,12 +576,15 @@ def decision_input_payload(
 
 __all__ = [
     "PipelineContextRecord",
+    "activate_staged_pipeline_context",
     "allocate_session_id",
     "backfill_finance_baseline",
     "count_pipeline_contexts",
     "decision_input_payload",
+    "discard_staged_pipeline_context",
     "fetch_context_row",
     "fetch_context_rows",
+    "get_staged_pipeline_context",
     "insert_finance_pack",
     "list_pipeline_contexts",
     "load_decision_inputs",
@@ -496,5 +592,6 @@ __all__ = [
     "load_pipeline_context",
     "save_decision_pack",
     "save_risk_pack",
+    "stage_pipeline_context",
     "validate_pipeline_schema",
 ]

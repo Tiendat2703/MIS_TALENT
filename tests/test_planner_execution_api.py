@@ -20,13 +20,16 @@ def _execution_result(
         draft_id=draft_id,
         scenario_id="CRISIS-PLN-001",
         baseline_session_id=baseline_session_id,
+        scenario_session_id=901,
         graph_id=f"CALC-RUN-{baseline_session_id}",
         calculators_run=["margin_analysis", "liquidity_funding"],
         status="COMPLETE",
     )
 
 
-def test_confirm_endpoint_accepts_baseline_and_auto_executes(monkeypatch) -> None:
+def test_confirm_endpoint_defaults_to_session_92_and_auto_executes(
+    monkeypatch,
+) -> None:
     captured = {}
 
     async def confirm(draft_id, *, baseline_session_id):
@@ -38,17 +41,32 @@ def test_confirm_endpoint_accepts_baseline_and_auto_executes(monkeypatch) -> Non
 
     monkeypatch.setattr(planner_service, "confirm_planner_draft", confirm)
 
+    monkeypatch.delenv("PLANNER_BASELINE_SESSION_ID", raising=False)
+
+    response = client.post("/planner/drafts/draft-001/confirm")
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "COMPLETE"
+    assert response.json()["tool_called"] == "create_crisis_scenario"
+    assert response.json()["graph_id"] == "CALC-RUN-92"
+    assert response.json()["scenario_session_id"] == 901
+    assert captured["draft_id"] == "draft-001"
+    assert captured["baseline_session_id"] == 92
+
+
+def test_confirm_endpoint_allows_explicit_baseline_override(monkeypatch) -> None:
+    async def confirm(draft_id, *, baseline_session_id):
+        return _execution_result(draft_id, baseline_session_id)
+
+    monkeypatch.setattr(planner_service, "confirm_planner_draft", confirm)
+
     response = client.post(
         "/planner/drafts/draft-001/confirm",
         json={"baseline_session_id": 82},
     )
 
     assert response.status_code == 200
-    assert response.json()["status"] == "COMPLETE"
-    assert response.json()["tool_called"] == "create_crisis_scenario"
-    assert response.json()["graph_id"] == "CALC-RUN-82"
-    assert captured["draft_id"] == "draft-001"
-    assert captured["baseline_session_id"] == 82
+    assert response.json()["baseline_session_id"] == 82
 
 
 def test_execute_endpoint_is_retry_and_rejects_reference_date(monkeypatch) -> None:

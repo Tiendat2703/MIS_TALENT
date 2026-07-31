@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -20,6 +21,7 @@ from app.service import (
     pipeline_service,
     planner_execution_service,
 )
+from app.Agent import validated_pipeline
 from tests.test_crisis_scenario_service import _context_record
 
 
@@ -160,11 +162,64 @@ def _wire_context(
         "_load_existing",
         lambda _scenario_id: None,
     )
+    staged: dict[str, object] = {}
+
+    def stage(session_id, finance_pack):
+        staged.update({
+            "session_id": session_id,
+            "finance_pack": finance_pack,
+        })
+
+    async def run_downstream(**_kwargs):
+        staged["risk_pack"] = object()
+        staged["decision_pack"] = object()
+        return SimpleNamespace(
+            status="COMPLETE",
+            pending_approvals=[],
+            validation_reports=[],
+        )
+
+    monkeypatch.setattr(
+        planner_execution_service,
+        "allocate_session_id",
+        lambda: 901,
+    )
+    monkeypatch.setattr(planner_execution_service, "stage_pipeline_context", stage)
+    monkeypatch.setattr(
+        planner_execution_service,
+        "activate_staged_pipeline_context",
+        lambda _session_id: __import__("contextlib").nullcontext(),
+    )
+    monkeypatch.setattr(
+        planner_execution_service,
+        "get_staged_pipeline_context",
+        lambda _session_id: SimpleNamespace(**staged),
+    )
+    monkeypatch.setattr(
+        planner_execution_service,
+        "commit_crisis_pipeline_context",
+        lambda **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        planner_execution_service,
+        "discard_staged_pipeline_context",
+        lambda _session_id: None,
+    )
+    monkeypatch.setattr(
+        planner_execution_service,
+        "record_crisis_pipeline_failure",
+        lambda **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        validated_pipeline,
+        "run_validated_downstream_pipeline",
+        run_downstream,
+    )
     return context
 
 
 @pytest.mark.asyncio
-async def test_execute_cost_builds_finance_pack_without_starting_pipeline(
+async def test_execute_cost_builds_finance_pack_and_starts_downstream(
     monkeypatch,
 ) -> None:
     context = _wire_context(monkeypatch, _draft())
@@ -190,6 +245,7 @@ async def test_execute_cost_builds_finance_pack_without_starting_pipeline(
     )
 
     assert result.status == "COMPLETE"
+    assert result.scenario_session_id == 901
     assert result.graph_id == "CALC-RUN-82"
     assert result.calculators_run == [
         "margin_analysis",
@@ -241,6 +297,45 @@ async def test_execute_payment_replaces_terms_in_valid_finance_pack(
     assert scenario_pack.packs[0].finance_details[
         "payment_terms"
     ] == "Working capital 40%"
+
+
+@pytest.mark.asyncio
+async def test_execute_invoice_payment_delay_moves_cashflow_in_finance_pack(
+    monkeypatch,
+) -> None:
+    _wire_context(monkeypatch, _draft(category="invoice_payment"))
+    saved: list[dict] = []
+    monkeypatch.setattr(
+        crisis_scenario_service,
+        "save_crisis_scenario",
+        lambda **kwargs: saved.append(kwargs) or kwargs,
+    )
+
+    result = await planner_execution_service.execute_confirmed_planner_draft(
+        draft_id="draft-001",
+        baseline_session_id=82,
+    )
+
+    scenario_pack = FinanceBatchPack.model_validate(
+        saved[0]["result_payload"].finance_pack
+    )
+    assert result.status == "COMPLETE"
+    assert result.calculators_run == ["liquidity_funding"]
+    assert scenario_pack.baseline_inputs["invoices"][0]["due_date"] == (
+        "2026-10-15"
+    )
+    cashflow = {
+        row["month"]: row
+        for row in scenario_pack.baseline_inputs["cashflow"]
+    }
+    assert cashflow["2026-09"]["expected_cash_in"] == 350_000_000
+    assert cashflow["2026-10"]["expected_cash_in"] == 650_000_000
+    assert cashflow["2026-09"]["projected_closing_cash"] == 100_000_000
+    assert cashflow["2026-10"]["projected_closing_cash"] == 300_000_000
+    request = saved[0]["request_payload"]
+    assert request.changes[0].target_key == "invoice:INV-007:due_date"
+    assert request.changes[0].operation.value == "SHIFT_DATE"
+    assert request.changes[0].value == 30
 
 
 @pytest.mark.asyncio
@@ -503,6 +598,10 @@ async def test_execute_retry_returns_existing_without_recalculation(
         "status": "COMPLETE",
         "request_payload": captured["request_payload"].model_dump(mode="json"),
         "result_payload": captured["result_payload"].model_dump(mode="json"),
+        "downstream": {
+            "session_id": first.scenario_session_id,
+            "status": "COMPLETE",
+        },
     }
     monkeypatch.setattr(
         planner_execution_service,
@@ -526,6 +625,49 @@ async def test_execute_retry_returns_existing_without_recalculation(
     assert context.finance_pack.baseline_inputs["orders"][0][
         "estimated_cost"
     ] == 568_000_000
+
+
+@pytest.mark.asyncio
+async def test_downstream_failure_does_not_commit_partial_context(
+    monkeypatch,
+) -> None:
+    _wire_context(monkeypatch, _draft())
+    committed: list[dict] = []
+    failures: list[dict] = []
+    monkeypatch.setattr(
+        crisis_scenario_service,
+        "save_crisis_scenario",
+        lambda **kwargs: kwargs,
+    )
+
+    async def fail_downstream(**_kwargs):
+        raise RuntimeError("Risk stage failed")
+
+    monkeypatch.setattr(
+        validated_pipeline,
+        "run_validated_downstream_pipeline",
+        fail_downstream,
+    )
+    monkeypatch.setattr(
+        planner_execution_service,
+        "commit_crisis_pipeline_context",
+        lambda **kwargs: committed.append(kwargs),
+    )
+    monkeypatch.setattr(
+        planner_execution_service,
+        "record_crisis_pipeline_failure",
+        lambda **kwargs: failures.append(kwargs),
+    )
+
+    with pytest.raises(RuntimeError, match="Risk stage failed"):
+        await planner_execution_service.execute_confirmed_planner_draft(
+            draft_id="draft-001",
+            baseline_session_id=82,
+        )
+
+    assert committed == []
+    assert failures[0]["scenario_session_id"] == 901
+    assert "Risk stage failed" in failures[0]["error_message"]
 
 
 @pytest.mark.asyncio
@@ -556,10 +698,9 @@ async def test_confirmed_draft_cannot_switch_baseline_session(
 @pytest.mark.parametrize(
     ("draft", "message"),
     [
-        (_draft(category="deadline"), "deadline_change"),
-        (_draft(category="funding_need"), "finance_condition_change"),
-        (_draft(category="invoice_payment"), "only supports replacing"),
-        (
+            (_draft(category="deadline"), "deadline_change"),
+            (_draft(category="funding_need"), "finance_condition_change"),
+            (
             _draft(category="payment", payment_terms=40.0),
             "must be text",
         ),

@@ -270,7 +270,8 @@ async def confirm_planner_draft(
         contract_id=current.contract_id,
         status="CONFIRMED",
         assistant_message=(
-            "Đã xác nhận mapping. Chưa chạy full pipeline."
+            "Đã xác nhận mapping; hệ thống sẽ tạo FinanceChange rồi chạy "
+            "Risk/Decision trên package scenario."
         ),
         changes=current.changes,
         missing_fields=[],

@@ -48,7 +48,11 @@ def build_decision_agent(
     handoffs: Sequence[Any] = (),
 ) -> Agent[AppContext]:
     """Create a Decision Agent; handoffs are injected by the pipeline factory."""
-    from app.Agent.config import OPENAI_MODEL, get_openai_client
+    from app.Agent.config import (
+        OPENAI_MODEL,
+        chat_completions_tool_reasoning,
+        get_openai_client,
+    )
 
     prompt = load_prompt(PROMPT_PATH)
     if handoffs:
@@ -69,7 +73,10 @@ def build_decision_agent(
             precheck_micro_credit,
         ],
         handoffs=list(handoffs),
-        model_settings=ModelSettings(parallel_tool_calls=False),
+        model_settings=ModelSettings(
+            parallel_tool_calls=False,
+            reasoning=chat_completions_tool_reasoning(),
+        ),
         hooks=CustomAgentHooks(AGENT_NAME),
     )
 

@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from itertools import combinations
 from types import SimpleNamespace
 
-from agents import Runner
+from agents import OpenAIResponsesModel, Runner
 from fastapi.testclient import TestClient
 from openai import AsyncOpenAI
 from pydantic import ValidationError
@@ -206,7 +206,7 @@ def fake_planner_persistence(monkeypatch):
         changes: list[CrisisChange] = []
         if "trễ" in lowered or "tiến độ" in lowered:
             changes.append(_change("deadline", "change-1"))
-        if "chi phí" in lowered and len(changes) < 2:
+        if "chi phí" in lowered:
             changes.append(_change("cost", f"change-{len(changes) + 1}"))
         return RoutedPlannerOutput(
             intent="CONTRACT",
@@ -329,35 +329,42 @@ def test_schema_accepts_all_six_two_change_combinations(
     assert [change.category for change in output.changes] == [first, second]
 
 
-def test_schema_rejects_third_change_duplicate_category_and_wrong_unit() -> None:
+def test_schema_accepts_unbounded_repeated_categories_and_rejects_duplicate_ids() -> None:
     with pytest.raises(ValidationError):
         CrisisPlannerOutput(
             draft_id="draft-three",
             contract_id="CON-025",
             status="READY_FOR_CONFIRMATION",
             assistant_message="Không hợp lệ.",
-            changes=[
-                _change("deadline", "change-1"),
-                _change("cost", "change-2"),
-                _change("payment", "change-2"),
+                changes=[
+                    _change("deadline", "change-1"),
+                    _change("cost", "change-2"),
+                    _change("payment", "change-2"),
             ],
             missing_fields=[],
             requires_confirmation=True,
         )
 
-    with pytest.raises(ValidationError):
-        CrisisPlannerOutput(
-            draft_id="draft-duplicate",
-            contract_id="CON-025",
-            status="READY_FOR_CONFIRMATION",
-            assistant_message="Không hợp lệ.",
-            changes=[
-                _change("cost", "change-1"),
-                _change("cost", "change-2"),
-            ],
-            missing_fields=[],
-            requires_confirmation=True,
-        )
+    output = CrisisPlannerOutput(
+        draft_id="draft-unbounded",
+        contract_id="CON-025",
+        status="READY_FOR_CONFIRMATION",
+        assistant_message="Hợp lệ.",
+        changes=[
+            _change("deadline", "change-1"),
+            _change("cost", "change-2"),
+            _change("payment", "change-3"),
+            _change("payment", "change-4"),
+        ],
+        missing_fields=[],
+        requires_confirmation=True,
+    )
+    assert [change.change_id for change in output.changes] == [
+        "change-1",
+        "change-2",
+        "change-3",
+        "change-4",
+    ]
 
     with pytest.raises(ValidationError):
         _change("cost", unit="DAYS")
@@ -400,15 +407,33 @@ def test_planner_model_settings_omit_tool_parameters_without_tools(
     )
 
     agent = planner_agent.build_planner_agent()
+    assert isinstance(agent.model, OpenAIResponsesModel)
+    assert agent.model.model == agent_config.OPENAI_MODEL
     assert agent.tools == []
     assert agent.model_settings.tool_choice is None
     assert agent.model_settings.parallel_tool_calls is None
     assert agent.model_settings.temperature == 0
-    assert agent.model_settings.max_tokens == 450
+    assert agent.model_settings.max_tokens == 2000
     assert agent.model_settings.extra_args["service_tier"] == "default"
     assert agent.model_settings.extra_args["prompt_cache_key"].startswith(
         "crisis-planner:"
     )
+
+
+def test_planner_execution_uses_responses_api_and_shared_model(monkeypatch) -> None:
+    monkeypatch.setattr(
+        agent_config,
+        "get_openai_client",
+        lambda: AsyncOpenAI(api_key="test"),
+    )
+
+    agent = planner_agent.build_planner_execution_agent()
+
+    assert isinstance(agent.model, OpenAIResponsesModel)
+    assert agent.model.model == agent_config.OPENAI_MODEL
+    assert agent.model_settings.max_tokens == 300
+    assert agent.model_settings.parallel_tool_calls is False
+    assert agent.model_settings.reasoning is None
 
 
 def test_planner_priority_and_token_settings_are_isolated(monkeypatch) -> None:
@@ -865,7 +890,7 @@ async def test_multiturn_add_and_correction_preserve_change_identity(
     assert confirmed.status == "COMPLETE"
     confirmed_draft = await planner_service.get_planner_draft(first.draft_id)
     assert confirmed_draft.status == "CONFIRMED"
-    assert "Chưa chạy full pipeline" in confirmed_draft.assistant_message
+    assert "chạy Risk/Decision" in confirmed_draft.assistant_message
     with pytest.raises(planner_service.PlannerDraftConflictError):
         await planner_service.process_planner_message(first.draft_id, "Thêm nữa")
 
@@ -975,7 +1000,7 @@ async def test_concurrent_execute_calls_agent_only_once(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_third_change_requires_replacement_then_reuses_selected_slot(
+async def test_third_change_is_added_without_replacing_existing_changes(
     monkeypatch,
 ) -> None:
     monkeypatch.setattr(planner_service, "load_planner_baseline", _baseline)
@@ -1001,27 +1026,22 @@ async def test_third_change_requires_replacement_then_reuses_selected_slot(
     draft = await planner_service.create_planner_draft(
         "Hợp đồng CON-025 trễ 10 ngày và chi phí tăng 15%.",
     )
-    blocked = await planner_service.process_planner_message(
+    expanded = await planner_service.process_planner_message(
         draft.draft_id,
         "Cần thêm 2 tỷ vốn.",
     )
 
-    assert blocked.status == "NEEDS_CLARIFICATION"
-    assert blocked.missing_fields == ["change_to_replace"]
-    assert [change.category for change in blocked.changes] == [
+    assert expanded.status == "READY_FOR_CONFIRMATION"
+    assert expanded.missing_fields == []
+    assert [change.category for change in expanded.changes] == [
         "deadline",
         "cost",
+        "funding_need",
     ]
-    assert blocked.assistant_message.count("?") == 1
-
-    replaced = await planner_service.process_planner_message(
-        draft.draft_id,
-        "Thay change-2.",
-    )
-    assert replaced.status == "READY_FOR_CONFIRMATION"
-    assert [(c.change_id, c.category) for c in replaced.changes] == [
+    assert [(c.change_id, c.category) for c in expanded.changes] == [
         ("change-1", "deadline"),
-        ("change-2", "funding_need"),
+        ("change-2", "cost"),
+        ("change-3", "funding_need"),
     ]
 
 
@@ -1311,12 +1331,11 @@ def test_planner_api_lifecycle(monkeypatch) -> None:
     assert message.status_code == 200
     assert message.json()["status"] == "READY_FOR_CONFIRMATION"
 
-    confirmed = client.post(
-        f"/planner/drafts/{draft_id}/confirm",
-        json={"baseline_session_id": 82},
-    )
+    monkeypatch.delenv("PLANNER_BASELINE_SESSION_ID", raising=False)
+    confirmed = client.post(f"/planner/drafts/{draft_id}/confirm")
     assert confirmed.status_code == 200
     assert confirmed.json()["status"] == "COMPLETE"
+    assert confirmed.json()["baseline_session_id"] == 92
     loaded = client.get(f"/planner/drafts/{draft_id}")
     assert loaded.status_code == 200
     assert loaded.json()["status"] == "CONFIRMED"

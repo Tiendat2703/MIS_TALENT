@@ -1,6 +1,7 @@
 import pytest
 
 from app.Agent import validated_pipeline
+from app.Agent.config import pipeline_skip_validator
 from app.Agent.bus import AgentEventBus
 from app.Agent.hooks import AppContext
 from app.schema.validatorAgent import (
@@ -29,6 +30,27 @@ def test_risk_validator_prompt_does_not_force_rr_005_inactive() -> None:
 
     assert "RR-005 là rule hoạt động" in evaluation_note
     assert "không được ép thành RULE_INACTIVE" in evaluation_note
+
+
+@pytest.mark.parametrize("value", ["1", "true", "YES", "on"])
+def test_pipeline_skip_validator_accepts_true_values(monkeypatch, value) -> None:
+    monkeypatch.setenv("PIPELINE_SKIP_VALIDATOR", value)
+
+    assert pipeline_skip_validator() is True
+
+
+@pytest.mark.parametrize("value", ["0", "false", "NO", "off", ""])
+def test_pipeline_skip_validator_accepts_false_values(monkeypatch, value) -> None:
+    monkeypatch.setenv("PIPELINE_SKIP_VALIDATOR", value)
+
+    assert pipeline_skip_validator() is False
+
+
+def test_pipeline_skip_validator_rejects_invalid_value(monkeypatch) -> None:
+    monkeypatch.setenv("PIPELINE_SKIP_VALIDATOR", "sometimes")
+
+    with pytest.raises(RuntimeError, match="PIPELINE_SKIP_VALIDATOR"):
+        pipeline_skip_validator()
 
 
 def _validation_report(verdict: str, attempt: int) -> ValidationReport:
@@ -125,6 +147,54 @@ async def test_stage_rework_sends_tickets_back_then_revalidates(
     assert second_attempt["target_agent"] == "Finance_Agent"
     assert second_attempt["data"]["validation_feedback"][0]["ticket_id"] == "FIN-1-01"
     assert events[-1]["type"] == "stage_rework_completed"
+
+
+@pytest.mark.asyncio
+async def test_stage_skip_runs_once_without_calling_validator(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    bus = AgentEventBus(log_dir=tmp_path)
+    monkeypatch.setattr(validated_pipeline, "event_bus", bus)
+    calls: list[tuple[int, list[ChallengeTicket]]] = []
+
+    async def run_stage(attempt, feedback):
+        calls.append((attempt, list(feedback)))
+        return {"stage": "finance"}
+
+    async def fail_gate(*_args, **_kwargs):
+        raise AssertionError("Validator must not run when it is skipped")
+
+    monkeypatch.setattr(validated_pipeline, "_gate", fail_gate)
+    context = AppContext(
+        document_id="BATCH-78",
+        original_input="{}",
+        run_id=78,
+        contract_ids=["CON-005"],
+    )
+    reports: list[ValidationReport] = []
+
+    output, report = await validated_pipeline._run_stage_with_optional_validator(
+        78,
+        "finance",
+        context,
+        reports,
+        run_stage,
+        max_attempts=3,
+        skip_validator=True,
+    )
+
+    assert output == {"stage": "finance"}
+    assert report is None
+    assert calls == [(1, [])]
+    assert reports == []
+    events = bus.get_snapshot(78)["events"]
+    assert [event["type"] for event in events] == [
+        "stage_attempt_started",
+        "stage_attempt_finished",
+        "validation_skipped",
+    ]
+    assert events[-1]["data"]["reason"] == "PIPELINE_SKIP_VALIDATOR=true"
 
 
 def test_validator_evidence_uses_latest_stage_attempt_only() -> None:

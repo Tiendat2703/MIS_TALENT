@@ -565,6 +565,16 @@ class CalculationGraphParser:
                 nodes,
                 edges,
             )
+            self._bind_invoice_due_date_cashflow_edges(
+                graph_id,
+                baseline_session_id,
+                contract_id,
+                baseline_inputs,
+                baseline_inputs_path,
+                contract_node,
+                nodes,
+                edges,
+            )
 
             baseline_payment_terms = (
                 self._parse_contract_payment_terms_input(
@@ -1068,6 +1078,7 @@ class CalculationGraphParser:
             )
 
         direct_cost_nodes: dict[str, CalculationGraphNode] = {}
+        expected_in_nodes: dict[str, CalculationGraphNode] = {}
         expected_out_nodes: dict[str, CalculationGraphNode] = {}
         closing_cash_nodes: dict[str, CalculationGraphNode] = {}
         reserve_gap_nodes: dict[str, CalculationGraphNode] = {}
@@ -1099,6 +1110,26 @@ class CalculationGraphParser:
                 calculator="liquidity_funding",
                 source_stage="FINANCE",
                 source_json_path=f"{row_path}.direct_cost",
+            )
+            expected_cash_in = self._make_node(
+                graph_id,
+                baseline_session_id,
+                CalculationNodeType.METRIC,
+                CalculationScopeType.PORTFOLIO,
+                portfolio_id,
+                f"cashflow:{month}:expected_cash_in",
+                f"{month} Expected Cash In",
+                value_json=cashflow_row.get("expected_cash_in"),
+                unit="VND",
+                formula_id="INVOICE_DUE_DATE_TO_EXPECTED_CASH_IN",
+                owner_agent="FINANCE",
+                calculator="liquidity_funding",
+                source_stage="FINANCE",
+                source_json_path=(
+                    f"{row_path}.expected_cash_in"
+                    if "expected_cash_in" in cashflow_row
+                    else None
+                ),
             )
             expected_cash_out = self._make_node(
                 graph_id,
@@ -1174,12 +1205,14 @@ class CalculationGraphParser:
 
             for node in (
                 direct_cost,
+                expected_cash_in,
                 expected_cash_out,
                 projected_closing_cash,
                 reserve_gap,
             ):
                 nodes[node.node_id] = node
             direct_cost_nodes[month] = direct_cost
+            expected_in_nodes[month] = expected_cash_in
             expected_out_nodes[month] = expected_cash_out
             closing_cash_nodes[month] = projected_closing_cash
             reserve_gap_nodes[month] = reserve_gap
@@ -1194,6 +1227,7 @@ class CalculationGraphParser:
                 source_json_path=direct_cost.source_json_path,
             )
             for metric in (
+                expected_cash_in,
                 expected_cash_out,
                 projected_closing_cash,
                 reserve_gap,
@@ -1234,6 +1268,23 @@ class CalculationGraphParser:
                     formula_id="CUMULATIVE_CASHFLOW_DELTA",
                     source_stage="FINANCE",
                     source_json_path=expected_cash_out.source_json_path,
+                )
+
+        # A delayed invoice removes expected cash-in from its original due
+        # month and adds it at the new due month. Each monthly cash-in therefore
+        # affects its own and every later closing balance.
+        for source_index, source_month in enumerate(ordered_months):
+            expected_cash_in = expected_in_nodes[source_month]
+            for affected_month in ordered_months[source_index:]:
+                self._add_edge(
+                    edges,
+                    graph_id,
+                    CalculationRelationType.INPUT_TO,
+                    expected_cash_in,
+                    closing_cash_nodes[affected_month],
+                    formula_id="CUMULATIVE_CASH_IN_DELTA",
+                    source_stage="FINANCE",
+                    source_json_path=expected_cash_in.source_json_path,
                 )
 
         for month in ordered_months:
@@ -1321,6 +1372,102 @@ class CalculationGraphParser:
                     source_stage="FINANCE",
                     source_json_path=source_json_path,
                 )
+
+    def _bind_invoice_due_date_cashflow_edges(
+        self,
+        graph_id: str,
+        baseline_session_id: int,
+        contract_id: str,
+        baseline_inputs: dict[str, Any],
+        baseline_inputs_path: str,
+        contract_node: CalculationGraphNode,
+        nodes: dict[str, CalculationGraphNode],
+        edges: dict[str, CalculationGraphEdge],
+    ) -> None:
+        """Connect unpaid invoice due dates to their forecast receipt month."""
+
+        order_rows = baseline_inputs.get("orders")
+        invoice_rows = baseline_inputs.get("invoices")
+        if not isinstance(order_rows, list) or not isinstance(invoice_rows, list):
+            return
+        contract_order_ids = {
+            str(order.get("order_id") or "")
+            for order in order_rows
+            if isinstance(order, dict)
+            and str(order.get("contract_id") or "") == contract_id
+        }
+        if not contract_order_ids:
+            return
+        expected_in_nodes = {
+            node.canonical_key: node
+            for node in nodes.values()
+            if node.canonical_key.startswith("cashflow:")
+            and node.canonical_key.endswith(":expected_cash_in")
+        }
+        if not expected_in_nodes:
+            return
+
+        paid_statuses = {"paid", "settled", "cancelled", "canceled"}
+        for invoice_index, invoice in enumerate(invoice_rows):
+            if not isinstance(invoice, dict):
+                continue
+            if str(invoice.get("order_id") or "") not in contract_order_ids:
+                continue
+            if invoice.get("paid_date") is not None or str(
+                invoice.get("status") or ""
+            ).strip().casefold() in paid_statuses:
+                continue
+            invoice_id = str(invoice.get("invoice_id") or "").strip()
+            due_month = _month_key(invoice.get("due_date"))
+            if not invoice_id or due_month is None:
+                continue
+            expected_cash_in = expected_in_nodes.get(
+                f"cashflow:{due_month}:expected_cash_in"
+            )
+            if expected_cash_in is None:
+                # The new receipt is allowed to move beyond the forecast
+                # horizon; only baseline due months represented in cashflow
+                # have a dependency edge.
+                continue
+            source_json_path = (
+                f"{baseline_inputs_path}.invoices[{invoice_index}].due_date"
+            )
+            input_node = self._make_node(
+                graph_id,
+                baseline_session_id,
+                CalculationNodeType.INPUT,
+                CalculationScopeType.CONTRACT,
+                contract_id,
+                f"invoice:{invoice_id}:due_date",
+                f"{invoice_id} Invoice Due Date",
+                contract_id=contract_id,
+                value_json=invoice.get("due_date"),
+                unit="DATE",
+                owner_agent="FINANCE",
+                calculator="liquidity_funding",
+                source_stage="FINANCE",
+                source_json_path=source_json_path,
+            )
+            nodes[input_node.node_id] = input_node
+            self._add_edge(
+                edges,
+                graph_id,
+                CalculationRelationType.HAS_INPUT,
+                contract_node,
+                input_node,
+                source_stage="FINANCE",
+                source_json_path=source_json_path,
+            )
+            self._add_edge(
+                edges,
+                graph_id,
+                CalculationRelationType.INPUT_TO,
+                input_node,
+                expected_cash_in,
+                formula_id="INVOICE_DUE_DATE_TO_EXPECTED_CASH_IN",
+                source_stage="FINANCE",
+                source_json_path=source_json_path,
+            )
 
     def _parse_team_inputs(
         self,

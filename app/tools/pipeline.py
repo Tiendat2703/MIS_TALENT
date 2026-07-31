@@ -124,7 +124,9 @@ async def prepare_finance_handoff(
     # Freeze the date used by the Finance run into the authoritative context.
     # Crisis must never reclassify an invoice against a later date.today().
     invoice_reference_date = (
-        context.context.reference_date or date.today().isoformat()
+        context.context.reference_date
+        or store["data"].get("invoice_reference_date")
+        or date.today().isoformat()
     )
     context.context.reference_date = invoice_reference_date
     store["data"]["invoice_reference_date"] = invoice_reference_date

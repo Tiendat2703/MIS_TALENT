@@ -24,7 +24,6 @@ create table planner_private.draft (
     changes jsonb not null default '[]'::jsonb
         check (
             jsonb_typeof(changes) = 'array'
-            and jsonb_array_length(changes) <= 2
         ),
     missing_fields jsonb not null default '[]'::jsonb
         check (jsonb_typeof(missing_fields) = 'array'),
@@ -39,13 +38,13 @@ create table planner_private.draft (
         (
             status = 'READY_FOR_CONFIRMATION'
             and requires_confirmation
-            and jsonb_array_length(changes) between 1 and 2
+            and jsonb_array_length(changes) >= 1
             and jsonb_array_length(missing_fields) = 0
         )
         or (
             status = 'CONFIRMED'
             and not requires_confirmation
-            and jsonb_array_length(changes) between 1 and 2
+            and jsonb_array_length(changes) >= 1
             and jsonb_array_length(missing_fields) = 0
         )
         or (

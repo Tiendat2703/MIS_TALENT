@@ -27,7 +27,11 @@ _STANDALONE_AGENT: Agent[AppContext] | None = None
 
 
 def build_risk_agent(*, handoffs: Sequence[Any] = ()) -> Agent[AppContext]:
-    from app.Agent.config import OPENAI_MODEL, get_openai_client
+    from app.Agent.config import (
+        OPENAI_MODEL,
+        chat_completions_tool_reasoning,
+        get_openai_client,
+    )
 
     prompt = load_prompt("riskAgent.md")
     if handoffs:
@@ -46,7 +50,10 @@ def build_risk_agent(*, handoffs: Sequence[Any] = ()) -> Agent[AppContext]:
         tools=[process_risk_context],
         output_type=RiskBatchPack,
         handoffs=list(handoffs),
-        model_settings=ModelSettings(parallel_tool_calls=False),
+        model_settings=ModelSettings(
+            parallel_tool_calls=False,
+            reasoning=chat_completions_tool_reasoning(),
+        ),
         hooks=CustomAgentHooks(AGENT_NAME),
     )
 

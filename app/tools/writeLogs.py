@@ -82,6 +82,7 @@ _FINANCE_INVOICE_BASELINE_FIELDS = (
     # receipt date used by forecast cashflow, not proof of actual payment.
     "issue_date",
     "due_date",
+    "paid_date",
     "status",
 )
 

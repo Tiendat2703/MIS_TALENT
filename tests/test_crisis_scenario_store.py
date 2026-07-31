@@ -6,6 +6,34 @@ import json
 import pytest
 
 from app.database import crisis_scenario_store
+from app.schema.handoff_packs import FinanceBatchPack
+from tests.test_crisis_scenario_service import _context_record
+
+
+def _finance_pack(*, order_id: str = "ORD-007") -> dict:
+    """A persisted scenario handoff must use the Finance Agent schema."""
+
+    return {
+        "contract_ids": ["CON-005"],
+        "packs": [{
+            "case_id": "CASE-CON-005",
+            "contract_id": "CON-005",
+            "company_id": "COM-001",
+            "generated_at": "2026-07-30T00:00:00Z",
+            "handoff_summary": "Scenario Finance result",
+        }],
+        "portfolio_analysis": {
+            "liquidity_brief": {"projected_closing_cash": 100.0},
+        },
+        "baseline_inputs": {
+            "orders": [{"order_id": order_id}],
+            "cashflow": [{"month": "2026-07"}],
+        },
+        "baseline_metadata": {
+            "source": "crisis-scenario",
+            "scenario_id": "CRISIS-BATCH-001",
+        },
+    }
 
 
 class _Cursor:
@@ -73,7 +101,7 @@ def test_save_crisis_scenario_appends_json_to_context_finance_change(
 
     assert saved["scenario_id"] == "CRISIS-001"
     assert saved["comparison"] == {
-        "baseline_path": "finance_pack.baseline_inputs",
+        "baseline_path": "public.context.finance_pack.baseline_inputs",
         "changed_path": "result_payload.finance_result.scenario_inputs",
     }
     assert 'SELECT "FinanceChange"' in cursor.executions[0][0]
@@ -154,12 +182,7 @@ def test_save_batch_scenario_preserves_all_changes_and_combined_inputs(
         result_payload={
             "scenario_kind": "BATCH",
             "created_at": "2026-07-30T00:00:00Z",
-            "finance_pack": {
-                "baseline_inputs": {
-                    "orders": [{"order_id": "ORD-007"}],
-                    "cashflow": [{"month": "2026-07"}],
-                },
-            },
+            "finance_pack": _finance_pack(),
             "finance_result": {
                 "changes": [
                     {"change_id": "CHG-001"},
@@ -181,8 +204,16 @@ def test_save_batch_scenario_preserves_all_changes_and_combined_inputs(
         for item in entry["result_payload"]["finance_result"]["changes"]
     ] == ["CHG-001", "CHG-002"]
     assert entry["comparison"]["changed_path"] == (
-        "result_payload.finance_pack.baseline_inputs"
+        "finance_pack.baseline_inputs"
     )
+    assert entry["comparison"]["baseline_path"] == (
+        "public.context.finance_pack.baseline_inputs"
+    )
+    assert entry["finance_pack_schema"] == "FinanceBatchPack"
+    assert FinanceBatchPack.model_validate(entry["finance_pack"])
+    assert entry["finance_pack"] == FinanceBatchPack.model_validate(
+        entry["result_payload"]["finance_pack"]
+    ).model_dump(mode="json")
 
 
 def test_list_crisis_scenarios_reads_context_history(monkeypatch) -> None:
@@ -243,6 +274,7 @@ def test_load_scenario_inputs_accepts_pack_and_rejects_divergence(
 ) -> None:
     scenario_inputs = {"orders": [{"order_id": "ORD-007"}]}
     entry = {
+        "finance_pack": {"baseline_inputs": scenario_inputs},
         "result_payload": {
             "finance_pack": {"baseline_inputs": scenario_inputs},
             "finance_result": {"scenario_inputs": scenario_inputs},
@@ -307,3 +339,52 @@ def test_scenario_and_field_audits_share_one_transaction(monkeypatch) -> None:
     assert "planner_private.crisis_change_audit" in query
     assert rows[0][0] == "CRISIS-001"
     assert rows[0][8:10] == ("ORD-007", "due_date")
+
+
+def test_commit_pipeline_writes_all_packs_and_scenario_link_atomically(
+    monkeypatch,
+) -> None:
+    context = _context_record()
+    document = {
+        "schema_version": "finance-change-v1",
+        "latest_scenario_id": "CRISIS-001",
+        "scenarios": [{
+            "scenario_id": "CRISIS-001",
+            "baseline_session_id": 82,
+            "status": "COMPLETE",
+        }],
+    }
+    cursor = _Cursor([
+        {"finance_change": json.dumps(document)},
+        {"session_id": 901},
+        {"session_id": 82},
+    ])
+    monkeypatch.setattr(
+        crisis_scenario_store,
+        "transaction_cursor",
+        _transaction(cursor),
+    )
+
+    entry = crisis_scenario_store.commit_crisis_pipeline_context(
+        scenario_id="CRISIS-001",
+        baseline_session_id=82,
+        scenario_session_id=901,
+        finance_pack=context.finance_pack,
+        risk_pack=context.risk_pack,
+        decision_pack=context.decision_pack,
+        pending_approval_count=1,
+        validation_reports=[{"stage": "risk", "verdict": "PASS"}],
+    )
+
+    insert_query, insert_params = cursor.executions[1]
+    assert "INSERT INTO public.context" in insert_query
+    assert "finance_pack, risk_pack, decision_pack" in insert_query
+    assert insert_params[0] == 901
+    assert all(isinstance(value, str) for value in insert_params[1:])
+    saved_document = json.loads(cursor.executions[2][1][0])
+    downstream = saved_document["scenarios"][0]["downstream"]
+    assert downstream["session_id"] == 901
+    assert downstream["status"] == "COMPLETE"
+    assert downstream["persistence"] == "ATOMIC_FINANCE_RISK_DECISION"
+    assert entry["downstream"] == downstream
+    assert "crisis_change_audit" in cursor.executions[3][0]

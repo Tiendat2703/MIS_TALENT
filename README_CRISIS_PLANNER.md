@@ -6,13 +6,17 @@ Crisis Planner là luồng độc lập để người dùng:
 
 1. Gửi Crisis Card bằng hội thoại tiếng Việt; có thể nêu mã, khách hàng hoặc mô tả hợp đồng.
 2. Planner suy luận hợp đồng từ catalog backend và nạp baseline tương ứng.
-3. Nhận mapping tối đa hai thay đổi.
+3. Nhận mapping đầy đủ mọi thay đổi có đủ dữ kiện.
 4. Bổ sung hoặc sửa dữ kiện qua các lượt chat tiếp theo.
 5. Kiểm tra mapping và nhấn **Xác nhận**.
 
-`CONFIRMED` chỉ khóa bản nháp. Một execution turn riêng sau đó gọi
-`create_crisis_scenario` đúng một lần để tạo snapshot bất biến, ghi audit từng
-field và khởi chạy lại validated pipeline. Không bước nào cập nhật master data.
+Khi người dùng xác nhận, backend khóa bản nháp rồi gọi
+`create_crisis_scenario` đúng một lần để tạo FinanceChange bất biến. Kết quả
+chứa một `FinanceBatchPack` scenario và được lưu trong
+`public.context."FinanceChange"`. Risk và Decision tiếp tục chạy trên state cục
+bộ theo `scenario_session_id`; khi cả hai gate PASS, Finance/Risk/Decision pack
+được insert vào một context row trong cùng một transaction. Không bước nào cập
+nhật master data.
 
 ## Thành phần
 
@@ -46,9 +50,7 @@ flowchart LR
 
     S -->|CONFIRMED| E[Planner execution turn]
     E -->|create_crisis_scenario × 1| T[Scenario tool]
-    T --> SNAP[(Immutable FinanceChange snapshot)]
-    T --> AUDIT[(crisis_change_audit)]
-    T --> P[Validated Finance → Risk → Decision]
+    T --> SNAP[(FinanceChange + scenario FinanceBatchPack)]
 ```
 
 ### Supabase persistence
@@ -82,7 +84,7 @@ mapping dưới đây.
 đồng gồm mã, khách hàng, mô tả và trạng thái, sau đó xếp hạng BM25 trực tiếp từ
 dữ liệu catalog và chỉ gửi tối đa ba ứng viên liên quan nhất. Không có keyword
 router hoặc danh sách câu chào hardcode. Trong đúng một model call, Planner chọn
-một `contract_id` thuộc catalog và đồng thời trích xuất tối đa hai thay đổi.
+một `contract_id` thuộc catalog và đồng thời trích xuất mọi thay đổi có đủ dữ kiện.
 Backend kiểm tra lựa chọn theo allowlist rồi mới đọc baseline và tạo draft. Không
 còn regex bắt buộc định dạng `CON-xxx`; người dùng có thể mô tả hợp đồng bằng
 ngôn ngữ tự nhiên. Model phải trả loại bằng chứng, đoạn nguồn nguyên văn và độ
@@ -124,22 +126,33 @@ tra kết quả bằng toàn bộ catalog. Cache chỉ đọc và không thay đ
 ### Xác nhận
 
 `POST /planner/drafts/{id}/confirm` chỉ nhận draft
-`READY_FOR_CONFIRMATION`, chuyển thành `CONFIRMED` và chặn message tiếp theo.
-Endpoint không gọi pipeline. Confirm lần hai là idempotent.
+`READY_FOR_CONFIRMATION`, chuyển thành `CONFIRMED`, chặn message tiếp theo và
+chạy FinanceChange. Trong giai đoạn tạm thời, nếu request không có body,
+backend dùng `PLANNER_BASELINE_SESSION_ID`, mặc định là session `92`.
+Finance package scenario được lưu trong `public.context."FinanceChange"` của
+baseline; Finance package gốc không bị ghi đè. Risk/Decision dùng package mới
+qua state theo session id, rồi ba package được persist đồng thời. Confirm lần
+hai là idempotent.
+
+Mỗi phần tử `FinanceChange.scenarios[]` lưu `finance_pack_schema` là
+`FinanceBatchPack` và một trường `finance_pack` độc lập. Payload này có đúng
+schema với `public.context.finance_pack` do Finance Agent tạo (gồm `packs`,
+`portfolio_analysis`, `baseline_inputs`, `baseline_metadata`).
+`result_payload` vẫn giữ toàn bộ trace/audit của Crisis để truy vết. Vì vậy có
+thể so sánh trực tiếp `context.finance_pack.baseline_inputs` với
+`FinanceChange.scenarios[].finance_pack.baseline_inputs` mà không ghi đè
+baseline.
 
 ### Execute scenario
 
-`POST /planner/drafts/{id}/execute` chỉ nhận `baseline_session_id` và
-`reference_date`; request không được gửi lại change. Execution agent gọi
+`POST /planner/drafts/{id}/execute` là endpoint retry cho draft đã xác nhận và
+chỉ nhận `baseline_session_id`; request không được gửi lại change. Execution agent gọi
 `create_crisis_scenario` đúng một lần. Backend đọc lại canonical draft
 `CONFIRMED`, kiểm tra hash của Finance baseline, resolve target, lưu snapshot
-trong `public.context."FinanceChange"` và ghi audit trong cùng transaction.
-Sau đó backend khởi chạy validated pipeline với `scenario_id`.
-
-Pipeline đọc snapshot thay vì master data. Deadline, cost, payment và funding
-được truyền xuyên suốt Finance, Risk và Decision; `reference_date` được dùng cho
-đánh giá overdue. Cùng draft version, baseline hash và reference date tạo cùng
-`scenario_id`, nên retry không tạo pipeline thứ hai sau khi run đã bắt đầu.
+và Finance scenario pack trong `public.context."FinanceChange"`, sau đó retry
+Risk/Decision từ state hoặc package bất biến đó. Cùng draft version và baseline
+hash tạo cùng `scenario_id`; retry không tạo FinanceChange hay context hoàn tất
+thứ hai.
 
 ### Reset
 
@@ -155,7 +168,7 @@ draft_id
 contract_id
 status: COLLECTING | NEEDS_CLARIFICATION | READY_FOR_CONFIRMATION | CONFIRMED
 assistant_message
-changes: tối đa 2 CrisisChange
+changes: danh sách CrisisChange không giới hạn số lượng
 missing_fields
 requires_confirmation
 ```
@@ -163,7 +176,7 @@ requires_confirmation
 `CrisisChange`:
 
 ```text
-change_id: change-1 | change-2
+change_id: change-1 | change-2 | change-3 | ...
 category: deadline | cost | payment | funding_need
 operation
 value
@@ -188,9 +201,8 @@ Mapping hợp lệ:
 | `payment` | `SET`, `INCREASE_BY`, `DECREASE_BY`, `DELAY_BY`, `ADVANCE_BY`, `REPLACE_SCHEDULE` | `DATE`, `DAYS`, `VND`, `PERCENT`, `SCHEDULE` | `UNPAID_INVOICES`, `SPECIFIC_INVOICES` |
 | `funding_need` | `SET`, `INCREASE_BY`, `DECREASE_BY` | `VND`, `PERCENT`, `MONTHS`, `TEXT` | `FUNDING_REQUEST` |
 
-Sửa lại cùng category sẽ cập nhật change cũ và giữ `change_id`. Nếu đã có hai
-change, category thứ ba chuyển draft sang `NEEDS_CLARIFICATION` và yêu cầu chọn
-`change-1` hoặc `change-2` cần thay.
+Sửa một change giữ nguyên `change_id`; change mới nhận id tiếp theo. Category
+có thể lặp lại, ví dụ vừa lùi ngày đến hạn invoice vừa thay điều khoản thanh toán.
 
 ## API
 
@@ -200,8 +212,8 @@ change, category thứ ba chuyển draft sang `NEEDS_CLARIFICATION` và yêu c�
 | `POST` | `/planner/drafts` | Nhận message đầu tiên, tạo draft và trả mapping |
 | `GET` | `/planner/drafts/{id}` | Đọc canonical draft |
 | `POST` | `/planner/drafts/{id}/messages` | Trích xuất/cập nhật mapping |
-| `POST` | `/planner/drafts/{id}/confirm` | Khóa mapping |
-| `POST` | `/planner/drafts/{id}/execute` | Tạo scenario và khởi chạy validated pipeline |
+| `POST` | `/planner/drafts/{id}/confirm` | Khóa mapping và tạo FinanceChange; mặc định session 92 |
+| `POST` | `/planner/drafts/{id}/execute` | Retry FinanceChange cho draft đã xác nhận |
 | `POST` | `/planner/drafts/{id}/reset` | Xóa draft và memory |
 | `GET` | `/crisis/scenarios/{scenario_id}/changes` | Đọc audit before/after từng field |
 
@@ -222,10 +234,10 @@ Content-Type: application/json
 ```
 
 ```http
-POST /planner/drafts/crisis-<uuid>/execute
+POST /planner/drafts/crisis-<uuid>/confirm
 Content-Type: application/json
 
-{"baseline_session_id": 82, "reference_date": "2026-07-30"}
+{}
 ```
 
 Mã lỗi chính:
@@ -254,9 +266,10 @@ hàng hoặc mô tả nghiệp vụ. Panel bên phải hiển thị:
 - trạng thái thu thập/chờ xác nhận/đã xác nhận.
 
 Sau lượt đầu, draft được khóa theo hợp đồng đã nhận diện. Nút **Bản nháp mới**
-reset draft hiện tại nếu người dùng muốn làm việc với hợp đồng khác. Không có
-nút chạy pipeline ở màn hình này; MVP hiện cung cấp execution endpoint để tích
-hợp UI ở bước tiếp theo.
+reset draft hiện tại nếu người dùng muốn làm việc với hợp đồng khác. Nút
+**Xác nhận và chạy scenario** dùng Finance baseline đã cấu hình, tạo Finance
+package mới, chạy Risk/Decision và hiển thị cả `scenario_id` lẫn
+`scenario_session_id`. Context scenario chỉ được ghi khi đủ cả ba package.
 
 ## Cấu hình và migration
 
@@ -268,7 +281,8 @@ Các biến môi trường:
 | `PLANNER_TIMEOUT_SECONDS` | `12` | Timeout cứng một lượt; mục tiêu warm p95 dưới 3 giây |
 | `PLANNER_CATALOG_TTL_SECONDS` | `300` | Thời gian cache catalog hợp đồng trong process |
 | `PLANNER_CANDIDATE_TOP_K` | `3` | Số contract candidate tối đa gửi vào model |
-| `PLANNER_MAX_OUTPUT_TOKENS` | `450` | Output budget riêng của Planner |
+| `PLANNER_BASELINE_SESSION_ID` | `92` | Finance baseline tạm dùng khi Confirm không gửi body |
+| `PLANNER_MAX_OUTPUT_TOKENS` | `2000` | Output budget riêng của Planner |
 | `PLANNER_SERVICE_TIER` | `default` | `default` hoặc `priority`; cần restart backend khi đổi |
 | `SUPABASE_PASSWORD` hoặc `SUPABASE_DB_PASSWORD` | Bắt buộc | Mật khẩu Postgres |
 | `SUPABASE_DB_USER` | `postgres` | User kết nối |

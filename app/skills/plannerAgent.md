@@ -25,7 +25,8 @@ không sửa dữ liệu, không tính Finance/Risk và không tự xác nhận.
 
 # Thay đổi
 
-Trả tối đa hai change, mỗi category chỉ xuất hiện một lần:
+Trích xuất mọi change độc lập có đủ dữ kiện; category có thể lặp lại. Mỗi change
+phải có `change_id` duy nhất dạng `change-1`, `change-2`, ...:
 
 - `deadline`: `SET|DELAY_BY|ADVANCE_BY`; `DATE|DAYS`;
   `CONTRACT|REMAINING_ORDERS|SPECIFIC_ORDERS`.
@@ -41,9 +42,9 @@ Trả tối đa hai change, mỗi category chỉ xuất hiện một lần:
 - `funding_need`: `SET|INCREASE_BY|DECREASE_BY`;
   `VND|PERCENT|MONTHS|TEXT`; `FUNDING_REQUEST`.
 
-Khi người dùng sửa một category, trả category đó với giá trị mới. Nếu thêm
-change thứ ba, giữ hai change hiện tại, thêm `change_to_replace` vào
-`missing_fields` và hỏi thay `change-1` hay `change-2`.
+Khi người dùng sửa một change đã có, giữ đúng `change_id` của change đó. Khi
+thêm change mới, dùng số id lớn hơn tất cả id trong draft. Hai payment change có
+thể cùng tồn tại, ví dụ lùi `invoice.due_date` và thay `contract.payment_terms`.
 
 `source_text` phải là trích đoạn ngắn từ message. Nếu thiếu category, operation,
 value, unit hoặc scope, ghi vào `missing_fields` và chỉ hỏi một câu. Không sinh

@@ -1,4 +1,4 @@
-"""Pure rules for contract identity and the two-change draft."""
+"""Pure rules for contract identity and an unbounded change draft."""
 
 from __future__ import annotations
 
@@ -106,76 +106,57 @@ def build_planner_output(
     )
 
 
-def _clarify_replacement(
-    current: CrisisPlannerOutput,
-    changes: list[CrisisChange] | None = None,
-) -> CrisisPlannerOutput:
-    return current.model_copy(
-        update={
-            "status": "NEEDS_CLARIFICATION",
-            "assistant_message": (
-                "Bản nháp đã có hai thay đổi; "
-                "bạn muốn thay change-1 hay change-2?"
-            ),
-            "changes": changes or current.changes,
-            "missing_fields": ["change_to_replace"],
-            "requires_confirmation": False,
-        }
-    )
-
-
 def _merge_changes(
     current: CrisisPlannerOutput,
     incoming: list[CrisisChange],
-) -> list[CrisisChange] | None:
-    current_by_category = {
-        change.category: change
-        for change in current.changes
-    }
-    incoming_by_category = {
-        change.category: change
-        for change in incoming
-    }
-    new_categories = set(incoming_by_category) - set(current_by_category)
+) -> list[CrisisChange]:
+    """Merge by stable change id; category may legitimately repeat.
 
-    if len(current.changes) == 2 and new_categories:
-        if "change_to_replace" not in current.missing_fields:
-            return None
-        omitted = set(current_by_category) - set(incoming_by_category)
-        if len(omitted) != 1 or len(new_categories) != 1:
-            return None
-        replacement_id = current_by_category[omitted.pop()].change_id
-        return [
-            change.model_copy(
-                update={
-                    "change_id": (
-                        current_by_category[change.category].change_id
-                        if change.category in current_by_category
-                        else replacement_id
-                    )
-                }
-            )
-            for change in incoming
-        ]
-
+    The model receives all existing ids in ``BACKEND_CONTEXT``. A same-id,
+    same-category response is a correction. A colliding id in another category
+    is treated as a newly discovered change, which protects existing mapping
+    when a model still starts its local numbering at ``change-1``.
+    """
     merged = list(current.changes)
-    positions = {
-        change.category: index
-        for index, change in enumerate(merged)
-    }
+    positions = {change.change_id: index for index, change in enumerate(merged)}
+    next_number = max(
+        (
+            int(change.change_id.removeprefix("change-"))
+            for change in merged
+        ),
+        default=0,
+    )
     for change in incoming:
-        index = positions.get(change.category)
-        if index is not None:
+        index = positions.get(change.change_id)
+        if index is not None and merged[index].category == change.category:
             merged[index] = change.model_copy(
-                update={"change_id": merged[index].change_id}
+                update={"change_id": change.change_id}
             )
             continue
-        if len(merged) == 2:
-            return None
-        used_ids = {item.change_id for item in merged}
-        change_id = "change-1" if "change-1" not in used_ids else "change-2"
-        positions[change.category] = len(merged)
-        merged.append(change.model_copy(update={"change_id": change_id}))
+        if index is not None:
+            same_category = [
+                position
+                for position, existing in enumerate(merged)
+                if existing.category == change.category
+            ]
+            # Older Planner turns used one id per category. Preserve a clear
+            # correction from those turns, while still allowing repeated
+            # categories whenever the model provides a fresh id.
+            if len(same_category) == 1:
+                replace_index = same_category[0]
+                merged[replace_index] = change.model_copy(
+                    update={"change_id": merged[replace_index].change_id}
+                )
+                continue
+            next_number += 1
+            change = change.model_copy(update={"change_id": f"change-{next_number}"})
+        else:
+            next_number = max(
+                next_number,
+                int(change.change_id.removeprefix("change-")),
+            )
+        positions[change.change_id] = len(merged)
+        merged.append(change)
     return merged
 
 
@@ -184,10 +165,13 @@ def normalize_candidate(
     candidate: CrisisPlannerOutput,
 ) -> CrisisPlannerOutput:
     changes = _merge_changes(current, candidate.changes)
-    if changes is None:
-        return _clarify_replacement(current)
 
-    if candidate.missing_fields:
+    missing_fields = [
+        field
+        for field in candidate.missing_fields
+        if field != "change_to_replace"
+    ]
+    if missing_fields:
         status = "NEEDS_CLARIFICATION"
         message = candidate.assistant_message
     elif changes:
@@ -210,7 +194,7 @@ def normalize_candidate(
         status=status,
         assistant_message=message,
         changes=changes,
-        missing_fields=candidate.missing_fields,
+        missing_fields=missing_fields,
         requires_confirmation=status == "READY_FOR_CONFIRMATION",
     )
 

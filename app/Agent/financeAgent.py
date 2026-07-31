@@ -90,7 +90,11 @@ def build_finance_agent(
     """
     from agents import Agent, ModelSettings, OpenAIChatCompletionsModel
     from agents.extensions.handoff_prompt import prompt_with_handoff_instructions
-    from app.Agent.config import OPENAI_MODEL, get_openai_client
+    from app.Agent.config import (
+        OPENAI_MODEL,
+        chat_completions_tool_reasoning,
+        get_openai_client,
+    )
     from app.Agent.hooks import CustomAgentHooks
     from app.tools.FinanceAgent.tools import FINANCE_TOOLS
     from app.tools.pipeline import prepare_finance_handoff
@@ -109,7 +113,10 @@ def build_finance_agent(
         output_type=FinanceSynthesis,
         tools=[*FINANCE_TOOLS, *([prepare_finance_handoff] if want_handoff_tool else [])],
         handoffs=list(handoffs),
-        model_settings=ModelSettings(parallel_tool_calls=True),
+        model_settings=ModelSettings(
+            parallel_tool_calls=True,
+            reasoning=chat_completions_tool_reasoning(),
+        ),
         hooks=CustomAgentHooks("Finance_Agent"),
     )
 
@@ -117,7 +124,11 @@ def build_finance_agent(
 def build_finance_preflight_agent():
     """Build an isolated Finance Agent with no persistence or handoff surface."""
     from agents import Agent, ModelSettings, OpenAIChatCompletionsModel
-    from app.Agent.config import OPENAI_MODEL, get_openai_client
+    from app.Agent.config import (
+        OPENAI_MODEL,
+        chat_completions_tool_reasoning,
+        get_openai_client,
+    )
     from app.tools.FinanceAgent.tools import (
         load_and_validate,
         load_service_catalog,
@@ -133,14 +144,21 @@ def build_finance_preflight_agent():
         instructions=load_prompt(PREFLIGHT_PROMPT_PATH),
         output_type=FinancePreflightSynthesis,
         tools=[load_and_validate, missing_data, load_service_catalog],
-        model_settings=ModelSettings(parallel_tool_calls=False),
+        model_settings=ModelSettings(
+            parallel_tool_calls=False,
+            reasoning=chat_completions_tool_reasoning(),
+        ),
     )
 
 
 def build_finance_completeness_agent():
     """Build the read-only Team Pack preflight agent."""
     from agents import Agent, ModelSettings, OpenAIChatCompletionsModel
-    from app.Agent.config import OPENAI_MODEL, get_openai_client
+    from app.Agent.config import (
+        OPENAI_MODEL,
+        chat_completions_tool_reasoning,
+        get_openai_client,
+    )
     from app.tools.FinanceAgent.tools import check_selected_contract_completeness
 
     return Agent(
@@ -153,7 +171,10 @@ def build_finance_completeness_agent():
         output_type=FinanceCompletenessSynthesis,
         tools=[check_selected_contract_completeness],
         handoffs=[],
-        model_settings=ModelSettings(parallel_tool_calls=False),
+        model_settings=ModelSettings(
+            parallel_tool_calls=False,
+            reasoning=chat_completions_tool_reasoning(),
+        ),
     )
 
 
@@ -310,6 +331,10 @@ async def _run_steps_deterministic(run_id: str | int, store: dict, today: date) 
     """Fallback: tự chạy 6 bước có bắn event (khi không dùng LLM)."""
     await _step(run_id, 1, "Bước 1/6: Load & validate dữ liệu", "start")
     data = store.get("data") or load_all()  # dùng dữ liệu DB đã preload/submission
+    # Keep the exact invoice classification date with deterministic runs too.
+    # The handoff tool can execute later, so it must not fall back to
+    # ``date.today()`` and change the baseline snapshot in the meantime.
+    data["invoice_reference_date"] = today.isoformat()
     store["data"] = data
     store["validation"] = validate_finance_data(data)
     await _step(run_id, 1, "Bước 1/6: Load & validate", "done",

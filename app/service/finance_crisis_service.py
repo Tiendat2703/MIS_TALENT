@@ -23,6 +23,7 @@ from typing import Any, Mapping
 from app.schema.calculation_graph import ChangeOperation, CrisisField
 from app.schema.finance_crisis import (
     CashflowChangeDetail,
+    CashflowIncomeChangeDetail,
     CrisisCostAllocation,
     FinanceAppliedChangeResult,
     FinanceCalculationStep,
@@ -35,6 +36,7 @@ from app.schema.finance_crisis import (
     FinanceCrisisRequest,
     FinanceCrisisResult,
     FinanceCrisisSnapshot,
+    InvoiceDueDateRecalculation,
     MonthlyCostAllocation,
     PaymentTermsRecalculation,
 )
@@ -48,6 +50,7 @@ _CASHFLOW_COST_TARGET = re.compile(
     r"^cashflow:(\d{4}-(?:0[1-9]|1[0-2])):direct_cost$"
 )
 _CONTRACT_PAYMENT_TARGET = re.compile(r"^contract:([^:]+):payment_terms$")
+_INVOICE_DUE_DATE_TARGET = re.compile(r"^invoice:([^:]+):due_date$")
 _PERCENT_UNITS = {"%", "PERCENT", "PERCENTAGE", "PCT"}
 _DAY_UNITS = {"DAY", "DAYS"}
 _TEXT_UNITS = {"TEXT"}
@@ -72,8 +75,10 @@ class _PlannedBatchChange:
     changed_value: Any
     delta: float | None
     cost_by_month: dict[str, float]
+    income_by_month: dict[str, float]
     allocation: CrisisCostAllocation | None
     payment_terms: PaymentTermsRecalculation | None
+    invoice_due_date: InvoiceDueDateRecalculation | None
 
 
 def _unit_key(unit: str | None) -> str | None:
@@ -249,6 +254,19 @@ def _unique_record(
     return found[0]
 
 
+_PAID_INVOICE_STATUSES = {"paid", "settled", "cancelled", "canceled"}
+
+
+def _invoice_is_unpaid(invoice: Mapping[str, Any]) -> bool:
+    """Return whether an invoice can still move forecast cash-in."""
+
+    return (
+        invoice.get("paid_date") is None
+        and str(invoice.get("status") or "").strip().casefold()
+        not in _PAID_INVOICE_STATUSES
+    )
+
+
 def _resolve_target(
     inputs: Mapping[str, Any],
     target_key: str,
@@ -301,6 +319,40 @@ def _resolve_target(
             before_value=before,
         )
 
+    invoice_match = _INVOICE_DUE_DATE_TARGET.fullmatch(target_key)
+    if invoice_match:
+        invoice_id = invoice_match.group(1)
+        invoices = _record_list(inputs, "invoices")
+        index, invoice = _unique_record(
+            invoices,
+            id_field="invoice_id",
+            record_id=invoice_id,
+            collection="invoices",
+        )
+        if not _invoice_is_unpaid(invoice):
+            raise ValueError(
+                f"Invoice {invoice_id!r} is already paid or closed"
+            )
+        before = _iso_date(
+            invoice.get("due_date"),
+            label=f"invoices[{invoice_id}].due_date",
+        ).isoformat()
+        invoice_amount = _number(
+            invoice.get("invoice_amount"),
+            label=f"invoices[{invoice_id}].invoice_amount",
+        )
+        if invoice_amount < 0:
+            raise ValueError(
+                f"Invoice {invoice_id!r} has a negative invoice_amount"
+            )
+        return _ResolvedTarget(
+            kind="INVOICE_DUE_DATE",
+            record_id=invoice_id,
+            field="due_date",
+            record_index=index,
+            before_value=before,
+        )
+
     payment_match = _CONTRACT_PAYMENT_TARGET.fullmatch(target_key)
     if payment_match:
         contract_id = payment_match.group(1)
@@ -327,7 +379,7 @@ def _resolve_target(
     raise ValueError(
         "Unsupported target_key. Expected order:{id}:estimated_cost or "
         "cashflow:{YYYY-MM}:direct_cost or "
-        "contract:{id}:payment_terms"
+        "invoice:{id}:due_date or contract:{id}:payment_terms"
     )
 
 
@@ -365,12 +417,80 @@ def _validate_finance_payment_change(change: FinanceCrisisChange) -> str:
     return change.value.strip()
 
 
+def _validate_invoice_due_date_change(
+    change: FinanceCrisisChange,
+    target: _ResolvedTarget,
+) -> str:
+    if change.crisis_field is not CrisisField.PAYMENT:
+        raise ValueError(
+            "Invoice due-date scenario requires crisis_field=payment_change"
+        )
+    normalized_unit = _unit_key(change.unit)
+    if change.operation is ChangeOperation.SHIFT_DATE:
+        if normalized_unit not in (None, *_DAY_UNITS):
+            raise ValueError("Invoice due-date shift unit must be DAY or DAYS")
+        return str(
+            apply_change_value(
+                target.before_value,
+                change.operation,
+                change.value,
+                change.unit,
+            )
+        )
+    if change.operation is ChangeOperation.SET:
+        if normalized_unit != "DATE":
+            raise ValueError("Invoice due-date SET unit must be DATE")
+        return _iso_date(
+            change.value,
+            label="invoice due-date SET value",
+        ).isoformat()
+    raise ValueError(
+        "Invoice due-date only supports operation=SHIFT_DATE or SET"
+    )
+
+
+def _invoice_due_date_recalculation(
+    inputs: Mapping[str, Any],
+    target: _ResolvedTarget,
+    after_due_date: str,
+    *,
+    cashflow_months: set[str],
+) -> InvoiceDueDateRecalculation:
+    invoice = _record_list(inputs, "invoices")[target.record_index]
+    before_due_date = _iso_date(
+        target.before_value,
+        label=f"invoices[{target.record_id}].due_date",
+    ).isoformat()
+    normalized_after = _iso_date(
+        after_due_date,
+        label="invoice due-date after value",
+    ).isoformat()
+    invoice_amount = _number(
+        invoice.get("invoice_amount"),
+        label=f"invoices[{target.record_id}].invoice_amount",
+    )
+    old_month = before_due_date[:7]
+    new_month = normalized_after[:7]
+    return InvoiceDueDateRecalculation(
+        invoice_id=target.record_id,
+        before_due_date=before_due_date,
+        after_due_date=normalized_after,
+        invoice_amount=invoice_amount,
+        old_month=old_month,
+        new_month=new_month,
+        old_month_in_horizon=old_month in cashflow_months,
+        new_month_in_horizon=new_month in cashflow_months,
+    )
+
+
 def _validate_change_for_target(
     change: FinanceCrisisChange,
     target: _ResolvedTarget,
 ) -> Any:
     if target.kind == "CONTRACT_PAYMENT_TERMS":
         return _validate_finance_payment_change(change)
+    if target.kind == "INVOICE_DUE_DATE":
+        return _validate_invoice_due_date_change(change, target)
     return _validate_finance_cost_change(change)
 
 
@@ -532,6 +652,85 @@ def _overlay_cost_deltas(
     return details
 
 
+def _invoice_income_deltas(
+    recalculation: InvoiceDueDateRecalculation,
+) -> dict[str, float]:
+    """Move a forecast receipt from the old due month to the new one."""
+
+    if recalculation.old_month == recalculation.new_month:
+        return {}
+    return {
+        recalculation.old_month: -recalculation.invoice_amount,
+        recalculation.new_month: recalculation.invoice_amount,
+    }
+
+
+def _overlay_invoice_income_deltas(
+    inputs: dict[str, Any],
+    income_by_month: Mapping[str, float],
+) -> list[CashflowIncomeChangeDetail]:
+    """Apply invoice receipt movements and carry them through closing cash."""
+
+    cashflow = _normalize_cashflow(inputs)
+    inputs["cashflow"] = cashflow
+
+    normalized_deltas: dict[str, float] = {}
+    for month, delta in income_by_month.items():
+        normalized_month = _validated_month(
+            month,
+            label="invoice income delta month",
+        )
+        normalized_deltas[normalized_month] = round(
+            normalized_deltas.get(normalized_month, 0.0)
+            + _number(delta, label=f"invoice income delta for {normalized_month}"),
+            2,
+        )
+
+    delta_months = sorted(normalized_deltas)
+    next_delta = 0
+    cumulative = 0.0
+    details: list[CashflowIncomeChangeDetail] = []
+    for row in cashflow:
+        month = row["month"]
+        while next_delta < len(delta_months) and delta_months[next_delta] <= month:
+            cumulative = round(
+                cumulative + normalized_deltas[delta_months[next_delta]],
+                2,
+            )
+            next_delta += 1
+
+        exact_delta = normalized_deltas.get(month, 0.0)
+        expected_in_before = _number(
+            row["expected_cash_in"],
+            label=f"cashflow[{month}].expected_cash_in",
+        )
+        closing_before = _number(
+            row["projected_closing_cash"],
+            label=f"cashflow[{month}].projected_closing_cash",
+        )
+        expected_in_after = round(expected_in_before + exact_delta, 2)
+        if expected_in_after < 0:
+            raise ValueError(
+                "Invoice due-date change would make expected_cash_in "
+                f"negative in {month}"
+            )
+        closing_after = round(closing_before + cumulative, 2)
+        row["expected_cash_in"] = expected_in_after
+        row["projected_closing_cash"] = closing_after
+        details.append(
+            CashflowIncomeChangeDetail(
+                month=month,
+                expected_cash_in_delta=exact_delta,
+                cumulative_expected_cash_in_delta=cumulative,
+                expected_cash_in_before=expected_in_before,
+                expected_cash_in_after=expected_in_after,
+                projected_closing_cash_before=closing_before,
+                projected_closing_cash_after=closing_after,
+            )
+        )
+    return details
+
+
 def _margin_delta(
     before: Mapping[str, Any],
     after: Mapping[str, Any],
@@ -616,6 +815,19 @@ def _cashflow_trace(
         detail.model_dump(mode="json")
         for detail in details
         if detail.cost_delta != 0 or detail.cumulative_cost_delta != 0
+    ]
+
+
+def _income_cashflow_trace(
+    details: list[CashflowIncomeChangeDetail],
+) -> list[dict[str, Any]]:
+    return [
+        detail.model_dump(mode="json")
+        for detail in details
+        if (
+            detail.expected_cash_in_delta != 0
+            or detail.cumulative_expected_cash_in_delta != 0
+        )
     ]
 
 
@@ -711,8 +923,33 @@ def _plan_batch_changes(
                     changed_value=changed_value,
                     delta=None,
                     cost_by_month={},
+                    income_by_month={},
                     allocation=None,
                     payment_terms=payment_terms,
+                    invoice_due_date=None,
+                )
+            )
+            continue
+
+        if target.kind == "INVOICE_DUE_DATE":
+            changed_value = str(validated_value)
+            invoice_due_date = _invoice_due_date_recalculation(
+                scenario_inputs,
+                target,
+                changed_value,
+                cashflow_months=cashflow_months,
+            )
+            planned.append(
+                _PlannedBatchChange(
+                    change=change,
+                    target=target,
+                    changed_value=changed_value,
+                    delta=None,
+                    cost_by_month={},
+                    income_by_month=_invoice_income_deltas(invoice_due_date),
+                    allocation=None,
+                    payment_terms=None,
+                    invoice_due_date=invoice_due_date,
                 )
             )
             continue
@@ -776,8 +1013,10 @@ def _plan_batch_changes(
                 changed_value=changed_value,
                 delta=delta,
                 cost_by_month=cost_by_month,
+                income_by_month={},
                 allocation=allocation,
                 payment_terms=None,
+                invoice_due_date=None,
             )
         )
     return planned
@@ -805,6 +1044,18 @@ def _sum_cost_deltas(
     for month, delta in explicit.items():
         combined[month] = round(combined.get(month, 0.0) + delta, 2)
     return derived, explicit, combined
+
+
+def _sum_invoice_income_deltas(
+    planned: list[_PlannedBatchChange],
+) -> dict[str, float]:
+    combined: dict[str, float] = {}
+    for item in planned:
+        if item.target.kind != "INVOICE_DUE_DATE":
+            continue
+        for month, delta in item.income_by_month.items():
+            combined[month] = round(combined.get(month, 0.0) + delta, 2)
+    return combined
 def recalculate_finance_crisis(
     request: FinanceCrisisRequest | Mapping[str, Any],
     *,
@@ -856,7 +1107,9 @@ def recalculate_finance_crisis(
     margin_after_payload: dict[str, Any] | None = None
     allocation: CrisisCostAllocation | None = None
     payment_terms_result: PaymentTermsRecalculation | None = None
+    invoice_due_date_result: InvoiceDueDateRecalculation | None = None
     requires_confirmation = False
+    income_details: list[CashflowIncomeChangeDetail] = []
 
     if target.kind == "CONTRACT_PAYMENT_TERMS":
         after_value = str(
@@ -925,6 +1178,59 @@ def recalculate_finance_crisis(
         ]
         margin_deltas = None
         details: list[CashflowChangeDetail] = []
+    elif target.kind == "INVOICE_DUE_DATE":
+        after_value = str(validated_change_value)
+        cashflow_months = {row["month"] for row in cashflow_before}
+        invoice_due_date_result = _invoice_due_date_recalculation(
+            scenario_inputs,
+            target,
+            after_value,
+            cashflow_months=cashflow_months,
+        )
+        invoices = _record_list(scenario_inputs, "invoices")
+        invoices[target.record_index][target.field] = after_value
+        target_delta = None
+        _append_calculation_step(
+            calculation_trace,
+            stage="APPLY_CHANGE",
+            component=(
+                "app.service.finance_crisis_service."
+                "_validate_invoice_due_date_change"
+            ),
+            inputs={
+                "operation": request.change.operation.value,
+                "operand": request.change.value,
+                "unit": request.change.unit,
+                "before_value": target.before_value,
+            },
+            outputs={
+                "after_value": after_value,
+                "delta": None,
+            },
+        )
+        income_by_month = _invoice_income_deltas(invoice_due_date_result)
+        income_details = _overlay_invoice_income_deltas(
+            scenario_inputs,
+            income_by_month,
+        )
+        _append_calculation_step(
+            calculation_trace,
+            stage="PROPAGATE_INVOICE_CASHFLOW",
+            component=(
+                "app.service.finance_crisis_service."
+                "_overlay_invoice_income_deltas"
+            ),
+            inputs={
+                "invoice_id": target.record_id,
+                "income_by_month": income_by_month,
+            },
+            outputs={
+                "affected_months": _income_cashflow_trace(income_details),
+            },
+        )
+        calculators_run = ["liquidity_funding"]
+        margin_deltas = None
+        details = []
     elif target.kind == "ORDER_ESTIMATED_COST":
         orders = _record_list(scenario_inputs, "orders")
         contracts = (
@@ -1202,6 +1508,7 @@ def recalculate_finance_crisis(
             target_value=target_delta,
             target_changed=after_value != target.before_value,
             cashflow=details,
+            cashflow_income=income_details,
             funding_need=round(
                 liquidity_after_payload["funding_need"]
                 - liquidity_before_payload["funding_need"],
@@ -1216,6 +1523,7 @@ def recalculate_finance_crisis(
         ),
         allocation=allocation,
         payment_terms=payment_terms_result,
+        invoice_due_date=invoice_due_date_result,
         scenario_inputs=scenario_inputs,
     )
 
@@ -1259,6 +1567,7 @@ def recalculate_finance_crisis_batch(
     derived_costs, explicit_costs, combined_costs = _sum_cost_deltas(
         planned
     )
+    combined_invoice_income = _sum_invoice_income_deltas(planned)
 
     overlapping_months = sorted({
         item.target.record_id
@@ -1309,6 +1618,10 @@ def recalculate_finance_crisis_batch(
             "overlapping_months": overlapping_months,
             "payment_change_count": sum(
                 item.target.kind == "CONTRACT_PAYMENT_TERMS"
+                for item in planned
+            ),
+            "invoice_due_date_change_count": sum(
+                item.target.kind == "INVOICE_DUE_DATE"
                 for item in planned
             ),
         },
@@ -1409,6 +1722,33 @@ def recalculate_finance_crisis_batch(
                     ),
                 },
             )
+        if item.invoice_due_date is not None:
+            _append_calculation_step(
+                calculation_trace,
+                stage="MAP_INVOICE_DUE_DATE",
+                component=(
+                    "app.service.finance_crisis_service."
+                    "_invoice_due_date_recalculation"
+                ),
+                inputs={
+                    "application_sequence": sequence,
+                    "change_id": item.change.change_id,
+                    "invoice_id": item.invoice_due_date.invoice_id,
+                    "before_due_date": (
+                        item.invoice_due_date.before_due_date
+                    ),
+                    "after_due_date": (
+                        item.invoice_due_date.after_due_date
+                    ),
+                },
+                outputs={
+                    "invoice_amount": item.invoice_due_date.invoice_amount,
+                    "income_by_month": item.income_by_month,
+                    "cashflow_effect": (
+                        item.invoice_due_date.cashflow_effect
+                    ),
+                },
+            )
 
     estimated_plans = [
         item
@@ -1438,6 +1778,18 @@ def recalculate_finance_crisis_batch(
                 item.target.field
             ] = item.changed_value
 
+    invoice_due_date_plans = [
+        item
+        for item in planned
+        if item.target.kind == "INVOICE_DUE_DATE"
+    ]
+    if invoice_due_date_plans:
+        invoices = _record_list(scenario_inputs, "invoices")
+        for item in invoice_due_date_plans:
+            invoices[item.target.record_index][
+                item.target.field
+            ] = item.changed_value
+
     cost_plans = [
         item
         for item in planned
@@ -1445,6 +1797,7 @@ def recalculate_finance_crisis_batch(
         in {"ORDER_ESTIMATED_COST", "CASHFLOW_DIRECT_COST"}
     ]
     cashflow_details: list[CashflowChangeDetail] = []
+    cashflow_income_details: list[CashflowIncomeChangeDetail] = []
     if cost_plans:
         _append_calculation_step(
             calculation_trace,
@@ -1474,6 +1827,25 @@ def recalculate_finance_crisis_batch(
             ),
             inputs={"cost_by_month": combined_costs},
             outputs={"affected_months": _cashflow_trace(cashflow_details)},
+        )
+    if invoice_due_date_plans:
+        cashflow_income_details = _overlay_invoice_income_deltas(
+            scenario_inputs,
+            combined_invoice_income,
+        )
+        _append_calculation_step(
+            calculation_trace,
+            stage="PROPAGATE_INVOICE_CASHFLOW",
+            component=(
+                "app.service.finance_crisis_service."
+                "_overlay_invoice_income_deltas"
+            ),
+            inputs={"income_by_month": combined_invoice_income},
+            outputs={
+                "affected_months": _income_cashflow_trace(
+                    cashflow_income_details
+                )
+            },
         )
 
     margin_before_payload: dict[str, Any] | None = None
@@ -1630,6 +2002,7 @@ def recalculate_finance_crisis_batch(
                 in {
                     "ORDER_ESTIMATED_COST",
                     "CONTRACT_PAYMENT_TERMS",
+                    "INVOICE_DUE_DATE",
                 }
                 else _number(
                     scenario_cashflow[item.target.record_id]["direct_cost"],
@@ -1641,6 +2014,7 @@ def recalculate_finance_crisis_batch(
             ),
             allocation=item.allocation,
             payment_terms=item.payment_terms,
+            invoice_due_date=item.invoice_due_date,
             planner_change_id=item.change.planner_change_id,
         )
         for sequence, item in enumerate(planned, start=1)
@@ -1679,6 +2053,7 @@ def recalculate_finance_crisis_batch(
         ),
         deltas=FinanceCrisisBatchDeltas(
             cashflow=cashflow_details,
+            cashflow_income=cashflow_income_details,
             funding_need=round(
                 liquidity_after_payload["funding_need"]
                 - liquidity_before_payload["funding_need"],

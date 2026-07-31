@@ -41,6 +41,15 @@ def _baseline_inputs() -> dict:
             "payment_terms": "Possible LC/trade finance",
         }],
         "services": [{"service_id": "SVC-001"}],
+        "invoices": [{
+            "invoice_id": "INV-007",
+            "order_id": "ORD-007",
+            "issue_date": "2026-08-15",
+            "due_date": "2026-09-15",
+            "status": "Open",
+            "invoice_amount": 150_000_000,
+            "paid_date": None,
+        }],
         "cashflow": [
             {
                 "month": "2026-06",
@@ -164,6 +173,19 @@ def _payment_change(
         unit="TEXT",
         crisis_field=CrisisField.PAYMENT,
         source_text="Điều khoản thanh toán thay đổi",
+        parse_confidence=0.99,
+    )
+
+
+def _invoice_due_date_change() -> FinanceCrisisChange:
+    return FinanceCrisisChange(
+        change_id="CHG-INVOICE-DUE",
+        target_key="invoice:INV-007:due_date",
+        operation=ChangeOperation.SHIFT_DATE,
+        value=30,
+        unit="DAYS",
+        crisis_field=CrisisField.PAYMENT,
+        source_text="Invoice INV-007 thanh toán chậm 30 ngày",
         parse_confidence=0.99,
     )
 
@@ -385,6 +407,43 @@ def test_payment_terms_without_contract_value_still_never_invents_cashflow() -> 
     )
 
 
+def test_invoice_due_date_delay_moves_expected_cash_in_and_recalculates_liquidity() -> None:
+    baseline = _baseline_inputs()
+    original = deepcopy(baseline)
+
+    result = run_finance_crisis(
+        FinanceCrisisRequest(
+            baseline_session_id=82,
+            graph_id="CALC-RUN-82",
+            change=_invoice_due_date_change(),
+        ),
+        baseline_inputs=baseline,
+    )
+
+    assert baseline == original
+    assert result.before.target_value == "2026-09-15"
+    assert result.after.target_value == "2026-10-15"
+    assert result.deltas.target_value is None
+    assert result.calculators_run == ["liquidity_funding"]
+    assert result.invoice_due_date is not None
+    assert result.invoice_due_date.cashflow_effect == "MOVE_EXPECTED_CASH_IN"
+    assert result.scenario_inputs["invoices"][0]["due_date"] == "2026-10-15"
+    cashflow = {
+        row["month"]: row for row in result.scenario_inputs["cashflow"]
+    }
+    assert cashflow["2026-09"]["expected_cash_in"] == 350_000_000
+    assert cashflow["2026-10"]["expected_cash_in"] == 600_000_000
+    assert cashflow["2026-09"]["projected_closing_cash"] == 100_000_000
+    assert cashflow["2026-10"]["projected_closing_cash"] == 300_000_000
+    assert [step.stage for step in result.calculation_trace] == [
+        "RESOLVE_TARGET",
+        "APPLY_CHANGE",
+        "PROPAGATE_INVOICE_CASHFLOW",
+        "RUN_LIQUIDITY_BASELINE",
+        "RUN_LIQUIDITY_SCENARIO",
+    ]
+
+
 def test_batch_stacks_estimated_and_direct_cost_atomically() -> None:
     baseline = _baseline_inputs()
     original = deepcopy(baseline)
@@ -515,6 +574,42 @@ def test_batch_combines_cost_and_payment_terms_from_one_baseline() -> None:
     assert stages.count("MAP_PAYMENT_TERMS") == 1
     assert stages.count("RUN_LIQUIDITY_BASELINE") == 1
     assert stages.count("RUN_LIQUIDITY_SCENARIO") == 1
+
+
+def test_batch_invoice_due_date_moves_receipt_and_preserves_margin() -> None:
+    baseline = _baseline_inputs()
+    result = recalculate_finance_crisis_batch(
+        FinanceCrisisBatchRequest(
+            baseline_session_id=82,
+            graph_id="CALC-RUN-82",
+            changes=[_invoice_due_date_change()],
+        ),
+        baseline_inputs=baseline,
+    )
+
+    assert result.calculators_run == ["liquidity_funding"]
+    assert result.before.margin_analysis is None
+    assert result.after.margin_analysis is None
+    applied = result.changes[0]
+    assert applied.target_kind == "INVOICE_DUE_DATE"
+    assert applied.baseline_before == "2026-09-15"
+    assert applied.change_after == "2026-10-15"
+    assert applied.change_delta is None
+    assert applied.scenario_after == "2026-10-15"
+    assert applied.invoice_due_date is not None
+    cashflow = {
+        row["month"]: row for row in result.scenario_inputs["cashflow"]
+    }
+    assert cashflow["2026-09"]["expected_cash_in"] == 350_000_000
+    assert cashflow["2026-10"]["expected_cash_in"] == 600_000_000
+    assert result.deltas.cashflow == []
+    assert result.deltas.cashflow_income
+    assert "MAP_INVOICE_DUE_DATE" in [
+        step.stage for step in result.calculation_trace
+    ]
+    assert "PROPAGATE_INVOICE_CASHFLOW" in [
+        step.stage for step in result.calculation_trace
+    ]
 
 
 def test_batch_rejects_overlapping_cost_effects_without_opt_in() -> None:

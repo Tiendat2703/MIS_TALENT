@@ -118,13 +118,21 @@ async def add_message(
 )
 async def confirm_draft(
     draft_id: str,
-    payload: PlannerExecuteRequest,
+    payload: PlannerExecuteRequest | None = None,
 ) -> PlannerScenarioExecutionResult:
     service = _planner_service()
     try:
+        from app.service.planner.config import (
+            planner_default_baseline_session_id,
+        )
+
         return await service.confirm_planner_draft(
             draft_id,
-            baseline_session_id=payload.baseline_session_id,
+            baseline_session_id=(
+                payload.baseline_session_id
+                if payload is not None
+                else planner_default_baseline_session_id()
+            ),
         )
     except Exception as exc:
         _raise_service_error(service, exc)

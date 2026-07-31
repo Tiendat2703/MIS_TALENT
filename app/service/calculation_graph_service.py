@@ -37,6 +37,7 @@ _MARGIN_KEYS = {
 
 _LIQUIDITY_KEYS = {
     "direct_cost",
+    "expected_cash_in",
     "expected_cash_out",
     "projected_closing_cash",
     "reserve_gap",

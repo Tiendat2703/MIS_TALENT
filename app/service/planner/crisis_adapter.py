@@ -10,7 +10,6 @@ from app.schema.calculation_graph import ChangeOperation, CrisisField
 from app.schema.crisis_scenario import CrisisBatchScenarioCreateRequest
 from app.schema.finance_crisis import (
     FinanceCrisisChange,
-    MAX_FINANCE_CRISIS_CHANGES,
 )
 from app.schema.handoff_packs import FinanceBatchPack
 from app.schema.plannerAgent import CrisisChange, CrisisDraft
@@ -24,6 +23,7 @@ _CLOSED_ORDER_STATUSES = {
     "delivered",
     "closed",
 }
+_PAID_INVOICE_STATUSES = {"paid", "settled", "cancelled", "canceled"}
 
 
 def _number(value: str | float, *, change_id: str) -> float:
@@ -209,7 +209,7 @@ def _cost_changes(
     return changes
 
 
-def _payment_change(
+def _payment_terms_change(
     change: CrisisChange,
     *,
     contract_id: str,
@@ -262,6 +262,139 @@ def _payment_change(
     )
 
 
+def _invoice_is_unpaid(invoice: dict[str, Any]) -> bool:
+    return (
+        invoice.get("paid_date") is None
+        and str(invoice.get("status") or "").strip().casefold()
+        not in _PAID_INVOICE_STATUSES
+    )
+
+
+def _selected_payment_invoices(
+    change: CrisisChange,
+    *,
+    contract_id: str,
+    finance_pack: FinanceBatchPack,
+) -> list[dict[str, Any]]:
+    order_ids = {
+        str(row.get("order_id") or "")
+        for row in _baseline_rows(finance_pack, "orders")
+        if str(row.get("contract_id") or "") == contract_id
+    }
+    invoices = [
+        row
+        for row in _baseline_rows(finance_pack, "invoices")
+        if str(row.get("order_id") or "") in order_ids
+    ]
+    by_id = {
+        str(row["invoice_id"]): row
+        for row in invoices
+        if row.get("invoice_id")
+    }
+    if change.scope == "SPECIFIC_INVOICES":
+        missing = sorted(set(change.target_record_ids) - set(by_id))
+        if missing:
+            raise ValueError(
+                "invoice target does not belong to the selected "
+                "contract/baseline: "
+                + ", ".join(missing)
+            )
+        selected = [by_id[invoice_id] for invoice_id in change.target_record_ids]
+        closed = [
+            str(invoice["invoice_id"])
+            for invoice in selected
+            if not _invoice_is_unpaid(invoice)
+        ]
+        if closed:
+            raise ValueError(
+                "invoice due-date change requires unpaid invoices: "
+                + ", ".join(sorted(closed))
+            )
+    elif change.scope == "UNPAID_INVOICES":
+        selected = [invoice for invoice in invoices if _invoice_is_unpaid(invoice)]
+    else:
+        raise ValueError(
+            f"{change.change_id} uses unsupported payment scope "
+            f"{change.scope!r}"
+        )
+    if not selected:
+        raise ValueError(
+            f"{change.change_id} has no unpaid invoice in the selected baseline"
+        )
+    return sorted(selected, key=lambda invoice: str(invoice["invoice_id"]))
+
+
+def _invoice_due_date_changes(
+    change: CrisisChange,
+    *,
+    contract_id: str,
+    finance_pack: FinanceBatchPack,
+) -> list[FinanceCrisisChange]:
+    if change.operation in {"DELAY_BY", "ADVANCE_BY"}:
+        if change.unit != "DAYS":
+            raise ValueError("invoice due-date shift must use unit DAYS")
+        days = _number(change.value, change_id=change.change_id)
+        if days < 0:
+            raise ValueError("invoice due-date shift value cannot be negative")
+        operation = ChangeOperation.SHIFT_DATE
+        value = days if change.operation == "DELAY_BY" else -days
+        unit = "DAYS"
+    elif change.operation == "SET":
+        if change.unit != "DATE" or not isinstance(change.value, str):
+            raise ValueError("invoice due-date SET must use an ISO DATE value")
+        operation = ChangeOperation.SET
+        value = change.value
+        unit = "DATE"
+    else:
+        raise ValueError(
+            "invoice due-date change only supports DELAY_BY, ADVANCE_BY or SET"
+        )
+
+    return [
+        FinanceCrisisChange(
+            change_id=f"{change.change_id}::invoice:{invoice['invoice_id']}:due_date",
+            planner_change_id=change.change_id,
+            target_key=f"invoice:{invoice['invoice_id']}:due_date",
+            operation=operation,
+            value=value,
+            unit=unit,
+            crisis_field=CrisisField.PAYMENT,
+            source_text=change.source_text,
+            parse_confidence=change.confidence,
+        )
+        for invoice in _selected_payment_invoices(
+            change,
+            contract_id=contract_id,
+            finance_pack=finance_pack,
+        )
+    ]
+
+
+def _payment_changes(
+    change: CrisisChange,
+    *,
+    contract_id: str,
+    finance_pack: FinanceBatchPack,
+) -> list[FinanceCrisisChange]:
+    if (
+        change.operation == "REPLACE_SCHEDULE"
+        and change.unit in {"SCHEDULE", "TEXT"}
+        and change.scope == "CONTRACT"
+    ):
+        return [
+            _payment_terms_change(
+                change,
+                contract_id=contract_id,
+                finance_pack=finance_pack,
+            )
+        ]
+    return _invoice_due_date_changes(
+        change,
+        contract_id=contract_id,
+        finance_pack=finance_pack,
+    )
+
+
 def build_planner_crisis_request(
     draft: CrisisDraft,
     *,
@@ -290,8 +423,8 @@ def build_planner_crisis_request(
                 )
             )
         elif change.category == "payment":
-            resolved.append(
-                _payment_change(
+            resolved.extend(
+                _payment_changes(
                     change,
                     contract_id=contract_id,
                     finance_pack=finance_pack,
@@ -306,10 +439,6 @@ def build_planner_crisis_request(
 
     if not resolved:
         raise ValueError("confirmed Planner draft has no supported changes")
-    if len(resolved) > MAX_FINANCE_CRISIS_CHANGES:
-        raise ValueError(
-            "Planner change expands to more than 101 atomic Finance targets"
-        )
     return CrisisBatchScenarioCreateRequest(
         scenario_id=scenario_id,
         baseline_session_id=baseline_session_id,

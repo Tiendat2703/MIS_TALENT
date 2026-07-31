@@ -603,6 +603,75 @@ def test_cashflow_direct_cost_reaches_liquidity_and_funding_by_depth() -> None:
     assert result["required_calculators"] == ["liquidity_funding"]
 
 
+def test_invoice_due_date_reaches_expected_cash_in_and_liquidity() -> None:
+    finance, risk, decision = _baseline_logs()
+    finance["baseline_inputs"] = {
+        "orders": [{
+            "order_id": "ORD-007",
+            "contract_id": "CON-005",
+            "order_date": "2026-08-01",
+            "due_date": "2026-10-31",
+            "estimated_cost": 568_000_000,
+        }],
+        "invoices": [{
+            "invoice_id": "INV-007",
+            "order_id": "ORD-007",
+            "issue_date": "2026-08-15",
+            "due_date": "2026-09-15",
+            "status": "Open",
+            "invoice_amount": 150_000_000,
+            "paid_date": None,
+        }],
+        "cashflow": [
+            {
+                "month": "2026-09",
+                "expected_cash_in": 500_000_000,
+                "expected_cash_out": 300_000_000,
+                "direct_cost": 150_000_000,
+                "cash_reserve_minimum": 550_000_000,
+                "projected_closing_cash": 250_000_000,
+            },
+            {
+                "month": "2026-10",
+                "expected_cash_in": 450_000_000,
+                "expected_cash_out": 280_000_000,
+                "direct_cost": 140_000_000,
+                "cash_reserve_minimum": 550_000_000,
+                "projected_closing_cash": 300_000_000,
+            },
+        ],
+        "profile": {"target_gross_margin": 0.28},
+    }
+
+    pack = CalculationGraphParser().parse(82, finance, risk, decision)
+    by_key = {node.canonical_key: node for node in pack.nodes}
+
+    invoice_due_date = by_key["invoice:INV-007:due_date"]
+    assert invoice_due_date.node_type is CalculationNodeType.INPUT
+    assert invoice_due_date.scope_id == "CON-005"
+    assert invoice_due_date.value_json == "2026-09-15"
+    assert invoice_due_date.unit == "DATE"
+    assert invoice_due_date.source_json_path == (
+        "$.baseline_inputs.invoices[0].due_date"
+    )
+
+    result = get_impacted_nodes_from_pack(
+        pack,
+        "invoice:INV-007:due_date",
+        scope_id="CON-005",
+    )
+    depth_by_key = {
+        item["canonical_key"]: item["depth"]
+        for item in result["impacted_nodes"]
+    }
+    assert depth_by_key["cashflow:2026-09:expected_cash_in"] == 1
+    assert depth_by_key["cashflow:2026-09:projected_closing_cash"] == 2
+    assert depth_by_key["cashflow:2026-10:projected_closing_cash"] == 2
+    assert depth_by_key["cashflow:2026-09:reserve_gap"] == 3
+    assert depth_by_key["funding_need"] == 4
+    assert result["required_calculators"] == ["liquidity_funding"]
+
+
 def test_order_estimated_cost_connects_to_cashflow_allocation_window() -> None:
     finance, risk, decision = _baseline_logs()
     finance["baseline_inputs"] = {

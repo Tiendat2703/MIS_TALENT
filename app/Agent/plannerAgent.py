@@ -86,12 +86,12 @@ def get_planner_service_tier() -> str:
 
 def get_planner_max_output_tokens() -> int:
     try:
-        value = int(os.getenv("PLANNER_MAX_OUTPUT_TOKENS", "450"))
+        value = int(os.getenv("PLANNER_MAX_OUTPUT_TOKENS", "2000"))
     except ValueError as exc:
         raise RuntimeError("PLANNER_MAX_OUTPUT_TOKENS must be an integer") from exc
-    if not 200 <= value <= 1_000:
+    if not 200 <= value <= 8_000:
         raise RuntimeError(
-            "PLANNER_MAX_OUTPUT_TOKENS must be between 200 and 1000"
+            "PLANNER_MAX_OUTPUT_TOKENS must be between 200 and 8000"
         )
     return value
 
@@ -132,13 +132,13 @@ def _instructions(run_context: Any, _agent: Any) -> str:
 
 
 def build_planner_agent():
-    from agents import Agent, ModelSettings, OpenAIChatCompletionsModel
+    from agents import Agent, ModelSettings, OpenAIResponsesModel
 
     from app.Agent.config import OPENAI_MODEL, get_openai_client
 
     return Agent(
         name=AGENT_NAME,
-        model=OpenAIChatCompletionsModel(
+        model=OpenAIResponsesModel(
             model=OPENAI_MODEL,
             openai_client=get_openai_client(),
         ),
@@ -176,13 +176,13 @@ def _execution_instructions(run_context: Any, _agent: Any) -> str:
 
 
 def build_planner_execution_agent():
-    from agents import Agent, ModelSettings, OpenAIChatCompletionsModel
+    from agents import Agent, ModelSettings, OpenAIResponsesModel
 
     from app.Agent.config import OPENAI_MODEL, get_openai_client
 
     return Agent(
         name="Crisis_Planner_Execution_Agent",
-        model=OpenAIChatCompletionsModel(
+        model=OpenAIResponsesModel(
             model=OPENAI_MODEL,
             openai_client=get_openai_client(),
         ),

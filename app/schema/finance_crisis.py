@@ -16,9 +16,6 @@ from app.schema.calculation_graph import ChangeOperation, CrisisField
 from app.schema.handoff_packs import StrictModel
 
 
-MAX_FINANCE_CRISIS_CHANGES = 101
-
-
 class FinanceCrisisChange(StrictModel):
     """One resolved change ready to be applied to Finance baseline inputs."""
 
@@ -53,10 +50,7 @@ class FinanceCrisisBatchRequest(StrictModel):
 
     baseline_session_id: int = Field(gt=0)
     graph_id: str = Field(min_length=1)
-    changes: list[FinanceCrisisChange] = Field(
-        min_length=1,
-        max_length=MAX_FINANCE_CRISIS_CHANGES,
-    )
+    changes: list[FinanceCrisisChange] = Field(min_length=1)
     allow_stacked_cost_effects: bool = False
 
     @model_validator(mode="after")
@@ -81,6 +75,35 @@ class CashflowChangeDetail(StrictModel):
     expected_cash_out_after: float
     projected_closing_cash_before: float
     projected_closing_cash_after: float
+
+
+class CashflowIncomeChangeDetail(StrictModel):
+    """One monthly receipt movement caused by an invoice due-date change."""
+
+    month: str
+    expected_cash_in_delta: float
+    cumulative_expected_cash_in_delta: float
+    expected_cash_in_before: float
+    expected_cash_in_after: float
+    projected_closing_cash_before: float
+    projected_closing_cash_after: float
+
+
+class InvoiceDueDateRecalculation(StrictModel):
+    """Auditable movement of one unpaid invoice between forecast months."""
+
+    invoice_id: str = Field(min_length=1)
+    before_due_date: str
+    after_due_date: str
+    invoice_amount: float
+    old_month: str
+    new_month: str
+    old_month_in_horizon: bool
+    new_month_in_horizon: bool
+    cashflow_effect: Literal["MOVE_EXPECTED_CASH_IN"] = (
+        "MOVE_EXPECTED_CASH_IN"
+    )
+    cashflow_recalculated: Literal[True] = True
 
 
 class PaymentTermsRecalculation(StrictModel):
@@ -125,6 +148,9 @@ class FinanceCrisisDeltas(StrictModel):
     target_value: float | None = None
     target_changed: bool = True
     cashflow: list[CashflowChangeDetail] = Field(default_factory=list)
+    cashflow_income: list[CashflowIncomeChangeDetail] = Field(
+        default_factory=list
+    )
     funding_need: float
     max_reserve_gap: float
     margin_analysis: dict[str, float] | None = None
@@ -140,6 +166,7 @@ class FinanceAppliedChangeResult(StrictModel):
         "ORDER_ESTIMATED_COST",
         "CASHFLOW_DIRECT_COST",
         "CONTRACT_PAYMENT_TERMS",
+        "INVOICE_DUE_DATE",
     ]
     baseline_before: str | int | float
     change_after: str | int | float
@@ -147,6 +174,7 @@ class FinanceAppliedChangeResult(StrictModel):
     scenario_after: str | int | float
     allocation: CrisisCostAllocation | None = None
     payment_terms: PaymentTermsRecalculation | None = None
+    invoice_due_date: InvoiceDueDateRecalculation | None = None
     planner_change_id: str | None = Field(default=None, min_length=1)
 
 
@@ -157,6 +185,9 @@ class FinanceCrisisBatchSnapshot(StrictModel):
 
 class FinanceCrisisBatchDeltas(StrictModel):
     cashflow: list[CashflowChangeDetail] = Field(default_factory=list)
+    cashflow_income: list[CashflowIncomeChangeDetail] = Field(
+        default_factory=list
+    )
     funding_need: float
     max_reserve_gap: float
     margin_analysis: dict[str, float] | None = None
@@ -192,6 +223,7 @@ class FinanceCrisisResult(StrictModel):
     deltas: FinanceCrisisDeltas
     allocation: CrisisCostAllocation | None = None
     payment_terms: PaymentTermsRecalculation | None = None
+    invoice_due_date: InvoiceDueDateRecalculation | None = None
     scenario_inputs: dict[str, Any]
 
 
@@ -205,10 +237,7 @@ class FinanceCrisisBatchResult(StrictModel):
     # single replay and never invoke Runner.run() or the SDK Finance_Agent.
     finance_sdk_agent_called: Literal[False] = False
     requires_confirmation: bool = False
-    changes: list[FinanceAppliedChangeResult] = Field(
-        min_length=1,
-        max_length=MAX_FINANCE_CRISIS_CHANGES,
-    )
+    changes: list[FinanceAppliedChangeResult] = Field(min_length=1)
     calculators_run: list[str] = Field(min_length=1)
     calculation_trace: list[FinanceCalculationStep] = Field(min_length=1)
     before: FinanceCrisisBatchSnapshot
@@ -221,6 +250,7 @@ class FinanceCrisisBatchResult(StrictModel):
 
 __all__ = [
     "CashflowChangeDetail",
+    "CashflowIncomeChangeDetail",
     "CrisisCostAllocation",
     "FinanceAppliedChangeResult",
     "FinanceCalculationStep",
@@ -233,7 +263,7 @@ __all__ = [
     "FinanceCrisisRequest",
     "FinanceCrisisResult",
     "FinanceCrisisSnapshot",
-    "MAX_FINANCE_CRISIS_CHANGES",
+    "InvoiceDueDateRecalculation",
     "MonthlyCostAllocation",
     "PaymentTermsRecalculation",
 ]

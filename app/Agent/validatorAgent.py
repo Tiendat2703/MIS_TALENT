@@ -38,7 +38,11 @@ def build_validator_agent(*, handoffs: Sequence[Any] = ()):
     """Create the Validate Agent. Handoffs bình thường không cần (validator là cổng)."""
     from agents import Agent, ModelSettings, OpenAIChatCompletionsModel
 
-    from app.Agent.config import OPENAI_MODEL, get_openai_client
+    from app.Agent.config import (
+        OPENAI_MODEL,
+        chat_completions_tool_reasoning,
+        get_openai_client,
+    )
     from app.Agent.hooks import CustomAgentHooks
     from app.tools.ValidatorAgent import load_validation_evidence
 
@@ -57,7 +61,10 @@ def build_validator_agent(*, handoffs: Sequence[Any] = ()):
         output_type=ValidationReport,
         tools=[load_validation_evidence],
         handoffs=list(handoffs),
-        model_settings=ModelSettings(parallel_tool_calls=False),
+        model_settings=ModelSettings(
+            parallel_tool_calls=False,
+            reasoning=chat_completions_tool_reasoning(),
+        ),
         hooks=CustomAgentHooks(AGENT_NAME),
     )
 

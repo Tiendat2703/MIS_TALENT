@@ -65,7 +65,15 @@ def _context_record(
             "status": "Active",
             "payment_terms": payment_terms,
         }],
-        "invoices": [],
+        "invoices": [{
+            "invoice_id": "INV-007",
+            "order_id": "ORD-007",
+            "issue_date": "2026-08-15",
+            "due_date": "2026-09-15",
+            "status": "Open",
+            "invoice_amount": 150_000_000,
+            "paid_date": None,
+        }],
         "cashflow": [
             _cashflow("2026-06", 420_000_000, -160_000_000),
             _cashflow("2026-07", 200_000_000, 100_000_000),

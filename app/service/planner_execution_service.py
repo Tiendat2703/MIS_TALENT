@@ -12,9 +12,18 @@ from typing import Any
 from app.database import planner_store
 from app.database.context_store import (
     PipelineContextRecord,
+    activate_staged_pipeline_context,
+    allocate_session_id,
+    discard_staged_pipeline_context,
+    get_staged_pipeline_context,
     load_pipeline_context,
+    stage_pipeline_context,
 )
-from app.database.crisis_scenario_store import load_crisis_scenario
+from app.database.crisis_scenario_store import (
+    commit_crisis_pipeline_context,
+    load_crisis_scenario,
+    record_crisis_pipeline_failure,
+)
 from app.schema.crisis_scenario import CrisisBatchScenarioCreateRequest
 from app.schema.handoff_packs import FinanceBatchPack
 from app.schema.plannerAgent import (
@@ -195,13 +204,68 @@ def _existing_result(
         raise PlannerDraftConflictError(
             "existing Planner scenario is not COMPLETE"
         )
+    downstream = entry.get("downstream")
+    if not isinstance(downstream, dict) or downstream.get("status") != "COMPLETE":
+        return None
+    scenario_session_id = int(downstream.get("session_id") or 0)
+    if scenario_session_id <= 0:
+        raise ValueError(
+            "existing Planner scenario has invalid downstream session_id"
+        )
+    downstream_context = load_pipeline_context(scenario_session_id)
+    if (
+        downstream_context.risk_pack is None
+        or downstream_context.decision_pack is None
+    ):
+        raise ValueError(
+            "completed Planner scenario is missing Risk/Decision packages"
+        )
     return PlannerScenarioExecutionResult(
         draft_id=prepared.draft.output.draft_id,
         scenario_id=prepared.scenario_id,
         baseline_session_id=prepared.request.baseline_session_id,
+        scenario_session_id=scenario_session_id,
         status="COMPLETE",
         graph_id=prepared.graph_id,
         calculators_run=[str(value) for value in calculators],
+    )
+
+
+def _existing_finance_pack(
+    prepared: _PreparedExecution,
+) -> tuple[FinanceBatchPack, list[str], int | None] | None:
+    """Return a previously persisted FinanceChange for downstream retry."""
+
+    entry = _load_existing(prepared.scenario_id)
+    if entry is None:
+        return None
+    # Reuse all provenance/schema validation in the idempotency reader. A
+    # completed downstream returns there; an incomplete/failed one returns None
+    # only after validating the Finance scenario itself.
+    completed = _existing_result(prepared)
+    if completed is not None:
+        return (
+            FinanceBatchPack.model_validate(entry["finance_pack"]),
+            list(completed.calculators_run),
+            completed.scenario_session_id,
+        )
+    result_payload = entry["result_payload"]
+    finance_pack = FinanceBatchPack.model_validate(
+        entry.get("finance_pack") or result_payload.get("finance_pack")
+    )
+    calculators = result_payload.get("calculators_run")
+    if not isinstance(calculators, list) or not calculators:
+        calculators = result_payload["finance_result"].get("calculators_run")
+    downstream = entry.get("downstream")
+    retry_session_id = (
+        int(downstream.get("session_id") or 0)
+        if isinstance(downstream, dict)
+        else 0
+    )
+    return (
+        finance_pack,
+        [str(value) for value in calculators],
+        retry_session_id if retry_session_id > 0 else None,
     )
 
 
@@ -243,7 +307,7 @@ async def execute_confirmed_planner_draft(
     draft_id: str,
     baseline_session_id: int,
 ) -> PlannerScenarioExecutionResult:
-    """Create and persist one graph-aware Finance scenario; never start a pipeline."""
+    """Create FinanceChange, run staged Risk–Decision, then atomically persist."""
 
     draft = await asyncio.to_thread(_load_draft, draft_id)
     prepared = await asyncio.to_thread(
@@ -256,36 +320,123 @@ async def execute_confirmed_planner_draft(
     if existing is not None:
         return existing
 
-    try:
-        envelope = await asyncio.to_thread(
-            partial(
-                crisis_scenario_service.create_crisis_batch_scenario,
-                prepared.request,
-                context_record=prepared.context,
+    persisted_finance = await asyncio.to_thread(
+        _existing_finance_pack,
+        prepared,
+    )
+    if persisted_finance is None:
+        try:
+            envelope = await asyncio.to_thread(
+                partial(
+                    crisis_scenario_service.create_crisis_batch_scenario,
+                    prepared.request,
+                    context_record=prepared.context,
+                )
             )
-        )
-    except ValueError as exc:
-        # A concurrent retry may win the row lock after both requests have
-        # calculated. Re-read the deterministic scenario before surfacing the
-        # duplicate as an error.
-        if "already exists" not in str(exc):
-            raise
-        existing = await asyncio.to_thread(_existing_result, prepared)
-        if existing is None:
-            raise
-        return existing
+        except ValueError as exc:
+            # A concurrent request may have persisted the same deterministic
+            # FinanceChange. Continue from that immutable package.
+            if "already exists" not in str(exc):
+                raise
+            persisted_finance = await asyncio.to_thread(
+                _existing_finance_pack,
+                prepared,
+            )
+            if persisted_finance is None:
+                raise
+        else:
+            if envelope.status != "COMPLETE":
+                raise RuntimeError(
+                    "Planner Finance scenario did not complete deterministically"
+                )
+            persisted_finance = (
+                envelope.finance_pack,
+                list(envelope.calculators_run),
+                None,
+            )
 
-    if envelope.status != "COMPLETE":
-        raise RuntimeError(
-            "Planner Finance scenario did not complete deterministically"
+    finance_pack, calculators_run, retry_session_id = persisted_finance
+    scenario_session_id = retry_session_id or await asyncio.to_thread(
+        allocate_session_id
+    )
+    await asyncio.to_thread(
+        stage_pipeline_context,
+        scenario_session_id,
+        finance_pack,
+    )
+    reference_date = finance_pack.baseline_inputs.get("invoice_reference_date")
+    from datetime import date
+
+    parsed_reference_date = (
+        date.fromisoformat(str(reference_date))
+        if reference_date is not None
+        else None
+    )
+    try:
+        from app.Agent.validated_pipeline import (
+            run_validated_downstream_pipeline,
         )
+
+        with activate_staged_pipeline_context(scenario_session_id):
+            downstream_result = await run_validated_downstream_pipeline(
+                session_id=scenario_session_id,
+                scenario_id=prepared.scenario_id,
+                source_data=finance_pack.baseline_inputs,
+                reference_date=parsed_reference_date,
+            )
+            if downstream_result.status != "COMPLETE":
+                raise RuntimeError(
+                    "Crisis downstream pipeline did not pass all validation gates: "
+                    f"{downstream_result.status}"
+                )
+            staged = get_staged_pipeline_context(scenario_session_id)
+            if staged.risk_pack is None or staged.decision_pack is None:
+                raise RuntimeError(
+                    "Crisis downstream pipeline did not produce all packages"
+                )
+            await asyncio.to_thread(
+                commit_crisis_pipeline_context,
+                scenario_id=prepared.scenario_id,
+                baseline_session_id=baseline_session_id,
+                scenario_session_id=scenario_session_id,
+                finance_pack=staged.finance_pack,
+                risk_pack=staged.risk_pack,
+                decision_pack=staged.decision_pack,
+                pending_approval_count=len(
+                    downstream_result.pending_approvals
+                ),
+                validation_reports=[
+                    report.model_dump(mode="json")
+                    for report in downstream_result.validation_reports
+                ],
+            )
+    except Exception as exc:
+        try:
+            await asyncio.to_thread(
+                record_crisis_pipeline_failure,
+                scenario_id=prepared.scenario_id,
+                baseline_session_id=baseline_session_id,
+                scenario_session_id=scenario_session_id,
+                error_message=f"{type(exc).__name__}: {exc}",
+            )
+        except Exception as persistence_exc:
+            print(
+                "[planner-execution] could not record downstream failure "
+                f"for {prepared.scenario_id}: "
+                f"{type(persistence_exc).__name__}: {persistence_exc}"
+            )
+        raise
+    else:
+        discard_staged_pipeline_context(scenario_session_id)
+
     return PlannerScenarioExecutionResult(
         draft_id=draft_id,
-        scenario_id=envelope.scenario_id,
+        scenario_id=prepared.scenario_id,
         baseline_session_id=baseline_session_id,
+        scenario_session_id=scenario_session_id,
         status="COMPLETE",
-        graph_id=envelope.graph_id,
-        calculators_run=envelope.calculators_run,
+        graph_id=prepared.graph_id,
+        calculators_run=calculators_run,
     )
 
 

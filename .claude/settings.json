@@ -1,7 +1,9 @@
 {
   "permissions": {
     "allow": [
-      "Bash(python3 -c ' *)"
+      "Bash(python3 -c ' *)",
+      "Bash(curl -s -o /dev/null -w \"agent %{http_code}\\\\n\" http://localhost:3000/agent)",
+      "Bash(git fetch *)"
     ]
   }
 }

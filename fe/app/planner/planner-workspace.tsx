@@ -1,7 +1,6 @@
 "use client";
 
 import {
-  ArrowUpRight,
   Bot,
   Check,
   CircleAlert,
@@ -10,7 +9,7 @@ import {
   Send,
   UserRound,
 } from "lucide-react";
-import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { FormEvent, KeyboardEvent, useMemo, useState } from "react";
 
 import { GraphExplorer } from "@/app/graph/graph-explorer";
@@ -44,17 +43,6 @@ type PlannerChatResponse = {
   draft: PlannerOutput | null;
 };
 
-type PlannerScenarioExecutionResult = {
-  draft_id: string;
-  scenario_id: string;
-  baseline_session_id: number;
-  scenario_session_id: number | null;
-  graph_id: string;
-  calculators_run: string[];
-  status: "RUNNING" | "COMPLETE" | "FAILED";
-  tool_called: "create_crisis_scenario";
-};
-
 type ChatMessage = {
   id: string;
   role: "user" | "assistant";
@@ -78,12 +66,12 @@ async function readJson<T>(response: Response): Promise<T> {
 }
 
 export function PlannerWorkspace() {
+  const router = useRouter();
   const [draft, setDraft] = useState<PlannerOutput | null>(null);
-  const [execution, setExecution] =
-    useState<PlannerScenarioExecutionResult | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [redirecting, setRedirecting] = useState(false);
   const [error, setError] = useState("");
 
   const isConfirmed = draft?.status === "CONFIRMED";
@@ -92,9 +80,9 @@ export function PlannerWorkspace() {
   );
 
   const graphContractId = draft?.contract_id || null;
-  // Before confirmation there is no scenario graph yet, so the panel reads the
-  // most recent graph in Neo4j; after it, the run pins its own graph_id.
-  const graphId = execution?.graph_id || null;
+  // The confirm hands off to /agent before the scenario exists, so this panel
+  // only ever shows the baseline graph.
+  const graphId: string | null = null;
   const graphHighlights = useMemo(
     () =>
       graphContractId
@@ -179,8 +167,13 @@ export function PlannerWorkspace() {
     setSubmitting(true);
     setError("");
     try {
+      // Start the run in the background and hand over immediately: confirm is
+      // dominated by a Planner LLM turn, so awaiting it here would mean the
+      // whole trace is already over before the log page can subscribe.
       const response = await fetch(
-        apiUrl(`/planner/drafts/${encodeURIComponent(draft.draft_id)}/confirm`),
+        apiUrl(
+          `/planner/drafts/${encodeURIComponent(draft.draft_id)}/confirm/start`,
+        ),
         {
           method: "POST",
           headers: {
@@ -189,29 +182,13 @@ export function PlannerWorkspace() {
           },
         },
       );
-      const confirmed =
-        await readJson<PlannerScenarioExecutionResult>(response);
-      setExecution(confirmed);
-      setDraft({
-        ...draft,
-        status: "CONFIRMED",
-        assistant_message:
-          "Đã xác nhận mapping và hoàn tất Finance–Risk–Decision scenario.",
-        missing_fields: [],
-        requires_confirmation: false,
-      });
-      setMessages((current) => [
-        ...current,
-        {
-          id: crypto.randomUUID(),
-          role: "assistant",
-          content: (
-            `Đã hoàn tất ${confirmed.scenario_id} trên session ` +
-            `${confirmed.baseline_session_id}: FinanceChange, RiskChange và ` +
-            "DecisionChange đã được cập nhật."
-          ),
-        },
-      ]);
+      await readJson<{ draft_id: string; status: string }>(response);
+      setRedirecting(true);
+      router.push(
+        `/agent?draft=${encodeURIComponent(draft.draft_id)}`
+          + `&contract=${encodeURIComponent(draft.contract_id)}`,
+      );
+      return;
     } catch (confirmError) {
       setError(
         confirmError instanceof Error
@@ -239,7 +216,6 @@ export function PlannerWorkspace() {
         await readJson<{ reset: true }>(response);
       }
       setDraft(null);
-      setExecution(null);
       setMessages([]);
       setInput("");
     } catch (resetError) {
@@ -489,73 +465,24 @@ export function PlannerWorkspace() {
             </div>
           ) : null}
 
-          {execution ? (
-            <div className="mt-4 rounded-2xl border border-emerald-500/20 bg-emerald-500/10 p-4 text-sm">
-              <p className="font-semibold text-emerald-400">
-                Finance–Risk–Decision đã hoàn tất
-              </p>
-              <dl className="mt-3 space-y-2 text-xs">
-                <div className="flex justify-between gap-4">
-                  <dt className="text-[var(--fin-muted)]">Scenario</dt>
-                  <dd className="text-right font-mono">
-                    {execution.scenario_id}
-                  </dd>
-                </div>
-                <div className="flex justify-between gap-4">
-                  <dt className="text-[var(--fin-muted)]">Session</dt>
-                  <dd className="font-mono">
-                    {execution.baseline_session_id}
-                  </dd>
-                </div>
-                <div className="flex justify-between gap-4">
-                  <dt className="text-[var(--fin-muted)]">Đã ghi</dt>
-                  <dd className="text-right">
-                    FinanceChange, RiskChange, DecisionChange
-                  </dd>
-                </div>
-                <div className="flex justify-between gap-4">
-                  <dt className="text-[var(--fin-muted)]">Graph</dt>
-                  <dd className="text-right font-mono">
-                    {execution.graph_id}
-                  </dd>
-                </div>
-                <div className="flex justify-between gap-4">
-                  <dt className="text-[var(--fin-muted)]">Calculators</dt>
-                  <dd className="text-right">
-                    {execution.calculators_run.join(", ")}
-                  </dd>
-                </div>
-              </dl>
-              <Link
-                href={{
-                  pathname: "/dashboard",
-                  query: {
-                    run: execution.baseline_session_id,
-                    scenario: execution.scenario_id,
-                    view: "compare",
-                    ...(draft?.contract_id ? { contract: draft.contract_id } : {}),
-                  },
-                }}
-                className="mt-4 inline-flex min-h-10 w-full items-center justify-center gap-2 rounded-xl border border-emerald-400/25 bg-emerald-400/10 px-4 text-xs font-semibold text-emerald-300 transition hover:bg-emerald-400/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300/60"
-              >
-                Mở dashboard so sánh
-                <ArrowUpRight className="size-3.5" aria-hidden="true" />
-              </Link>
-            </div>
-          ) : null}
-
           <button
             type="button"
             onClick={() => void confirmDraft()}
-            disabled={!canConfirm || submitting}
+            disabled={!canConfirm || submitting || redirecting}
             className="mt-5 inline-flex h-12 w-full items-center justify-center gap-2 rounded-2xl bg-emerald-500 font-semibold text-emerald-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:bg-white/5 disabled:text-[var(--fin-muted)]"
           >
-            <Check className="size-5" />
-            {submitting
-              ? "Đang chạy Finance–Risk–Decision..."
-              : isConfirmed
-                ? "Scenario pipeline đã hoàn tất"
-                : "Xác nhận và chạy scenario"}
+            {redirecting ? (
+              <LoaderCircle className="size-5 animate-spin" />
+            ) : (
+              <Check className="size-5" />
+            )}
+            {redirecting
+              ? "Đang mở nhật ký tính toán..."
+              : submitting
+                ? "Đang chạy Finance–Risk–Decision..."
+                : isConfirmed
+                  ? "Scenario pipeline đã hoàn tất"
+                  : "Xác nhận và chạy scenario"}
           </button>
           <p className="mt-3 text-center text-xs leading-5 text-[var(--fin-muted)]">
             Dùng Finance baseline đã chọn, chạy Risk–Decision bằng state cục bộ
@@ -580,7 +507,7 @@ export function PlannerWorkspace() {
             </p>
           </div>
           <span className="shrink-0 rounded-full bg-white/5 px-3 py-1 font-mono text-xs font-semibold text-[var(--fin-muted)]">
-            {execution ? execution.graph_id : "Graph baseline gần nhất"}
+            Graph baseline gần nhất
           </span>
         </div>
 

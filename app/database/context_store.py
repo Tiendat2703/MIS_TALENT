@@ -191,16 +191,29 @@ def load_finance_pack(session_id: int) -> FinanceBatchPack:
     return load_pipeline_context(session_id).finance_pack
 
 
-def load_latest_baseline_session_id() -> int:
+def load_latest_baseline_session_id(contract_id: str | None = None) -> int:
     """Return the newest completed pipeline run usable as a Crisis baseline.
 
     Scenario rows written by a Crisis run also carry all three packs, so they
     are excluded by their Finance provenance: a crisis must always compare
     against a real pipeline run, never against another scenario.
+
+    ``contract_id`` restricts the search to runs whose Finance pack is actually
+    scoped to that contract. Without it the newest run wins even when it covers
+    a different contract, which then fails deep inside the Crisis adapter with
+    no indication that the baseline choice was the problem.
     """
 
+    normalized_contract_id = (contract_id or "").strip()
+    filters = ""
+    params: tuple[Any, ...] = ()
+    if normalized_contract_id:
+        # ``finance_pack`` is a json column and ``?`` exists only on jsonb.
+        filters = "AND (finance_pack::jsonb) -> 'contract_ids' ? %s"
+        params = (normalized_contract_id,)
+
     rows = query_db(
-        """
+        f"""
         SELECT session_id
         FROM public.context
         WHERE finance_pack IS NOT NULL
@@ -209,11 +222,19 @@ def load_latest_baseline_session_id() -> int:
           AND COALESCE(
                 finance_pack -> 'baseline_metadata' ->> 'source', ''
               ) <> 'crisis-scenario'
+          {filters}
         ORDER BY session_id DESC
         LIMIT 1
-        """
+        """,
+        params,
     )
     if not rows:
+        if normalized_contract_id:
+            raise LookupError(
+                "No completed pipeline context covers contract "
+                f"{normalized_contract_id}; run the pipeline for it before "
+                "confirming a Crisis Card"
+            )
         raise LookupError(
             "No completed pipeline context is available as a Crisis baseline"
         )

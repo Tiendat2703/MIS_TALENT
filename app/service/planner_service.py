@@ -155,12 +155,18 @@ def clear_planner_contract_catalog_cache() -> None:
         _contract_catalog_cache = None
 
 
-def resolve_planner_baseline_session_id() -> int:
+def resolve_planner_baseline_session_id(
+    contract_id: str | None = None,
+) -> int:
     """Return the Finance baseline a Confirm without an explicit session uses.
 
     The newest completed pipeline run is the live baseline, so a Crisis Card is
     always measured against the latest Finance/Risk/Decision packages instead
     of a session id frozen in configuration.
+
+    ``contract_id`` keeps that choice runnable: the newest run may be scoped to
+    a different contract, and a baseline that does not cover the draft's
+    contract can only fail later inside the Crisis adapter.
     """
 
     pinned = planner_pinned_baseline_session_id()
@@ -168,7 +174,7 @@ def resolve_planner_baseline_session_id() -> int:
         return pinned
     from app.database.context_store import load_latest_baseline_session_id
 
-    return load_latest_baseline_session_id()
+    return load_latest_baseline_session_id(contract_id)
 
 
 def load_planner_baseline(contract_id: str):
@@ -250,13 +256,22 @@ async def process_planner_message(
 async def confirm_planner_draft(
     draft_id: str,
     *,
-    baseline_session_id: int,
+    baseline_session_id: int | None = None,
 ) -> PlannerScenarioExecutionResult:
-    """Freeze a ready draft, then create its Finance scenario."""
+    """Freeze a ready draft, then create its Finance scenario.
+
+    ``baseline_session_id`` is resolved here rather than by the caller because
+    only the loaded draft names the contract the baseline has to cover.
+    """
 
     workflow = _workflow()
     draft = await workflow.load_draft(draft_id)
     current = draft.output
+    if baseline_session_id is None:
+        baseline_session_id = await asyncio.to_thread(
+            resolve_planner_baseline_session_id,
+            current.contract_id,
+        )
     if current.status == "CONFIRMED":
         return await execute_planner_draft(
             draft_id,

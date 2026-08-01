@@ -51,6 +51,7 @@ from app.service.finance_crisis_service import (
     recalculate_finance_crisis_batch,
 )
 from app.service.credit_profile import load_contract_credit_profiles
+from app.service.crisis_trace_stream import publish_step
 from app.service.finance_scenario_pack_service import (
     build_scenario_finance_pack,
 )
@@ -66,16 +67,17 @@ def _append_trace(
     status: str = "COMPLETE",
     details: Mapping[str, Any] | None = None,
 ) -> None:
-    steps.append(
-        CrisisTraceStep(
-            sequence=len(steps) + 1,
-            stage=stage,
-            component=component,
-            status=status,
-            occurred_at=datetime.now(UTC),
-            details=dict(details or {}),
-        )
+    step = CrisisTraceStep(
+        sequence=len(steps) + 1,
+        stage=stage,
+        component=component,
+        status=status,
+        occurred_at=datetime.now(UTC),
+        details=dict(details or {}),
     )
+    steps.append(step)
+    # Let a subscribed caller watch the run instead of waiting for the envelope.
+    publish_step(step.model_dump(mode="json"))
 
 
 def _merge_graph_impacts(

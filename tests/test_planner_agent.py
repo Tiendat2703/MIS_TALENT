@@ -1337,7 +1337,8 @@ def test_planner_api_lifecycle(monkeypatch) -> None:
     monkeypatch.setattr(
         planner_service,
         "resolve_planner_baseline_session_id",
-        lambda: 92,
+        # Called with the draft's contract so the baseline can actually run it.
+        lambda contract_id=None: 92,
     )
     confirmed = client.post(f"/planner/drafts/{draft_id}/confirm")
     assert confirmed.status_code == 200

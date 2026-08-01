@@ -1,8 +1,11 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useRouter } from "next/navigation";
+import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
 import Bar from "@/components/ui/about/Bar";
+import { CrisisRunStream } from "@/components/ui/crisis-run-stream";
+import { FinanceRecomputeLog } from "@/components/ui/finance-recompute-log";
 import { API_REQUEST_HEADERS, apiUrl } from "@/lib/api";
 import {
   ACTIVE_RUN_STORAGE_KEY,
@@ -23,6 +26,7 @@ import {
   Play,
   Scale,
   ShieldCheck,
+  Sparkles,
   Wrench,
 } from "lucide-react";
 
@@ -780,6 +784,13 @@ function ToolUsagePanel({
 
 export function AgentWorkspace() {
   const router = useRouter();
+  // Set by the Crisis Planner's confirm redirect. A crisis never runs the SDK
+  // pipeline, so its log is a separate section rather than agent tool tabs.
+  const searchParams = useSearchParams();
+  // ?draft= follows a run that is still going; ?scenario= opens a finished one.
+  const crisisDraftId = searchParams.get("draft")?.trim() || null;
+  const crisisScenarioId = searchParams.get("scenario")?.trim() || null;
+  const crisisRunId = crisisDraftId || crisisScenarioId;
   // `selected` is the only tab state: clicking a card and an agent starting work
   // both move the log and tool panel to that agent.
   const [selected, setSelected] = useState<AgentId>("Finance");
@@ -795,6 +806,10 @@ export function AgentWorkspace() {
   const shouldRedirectToDashboardRef = useRef(false);
 
   useEffect(() => {
+    // Restoring a stale pipeline run here would reconnect its stream and could
+    // redirect to /dashboard on its finish event, throwing the reader off the
+    // crisis log they were just sent to.
+    if (crisisRunId) return;
     const activeRunId = window.localStorage.getItem(ACTIVE_RUN_STORAGE_KEY);
     const lastRunId = window.localStorage.getItem(LAST_RUN_STORAGE_KEY);
     const storedRunId = activeRunId && /^\d+$/.test(activeRunId)
@@ -806,7 +821,7 @@ export function AgentWorkspace() {
     window.localStorage.setItem(LAST_RUN_STORAGE_KEY, storedRunId);
     const restoreTimer = window.setTimeout(() => setSessionId(Number(storedRunId)), 0);
     return () => window.clearTimeout(restoreTimer);
-  }, []);
+  }, [crisisRunId]);
 
   const activityItems = useMemo(() => buildActivityItems(activity), [activity]);
   const toolUsage = useMemo(() => buildToolUsage(activityItems), [activityItems]);
@@ -1148,6 +1163,47 @@ export function AgentWorkspace() {
             <CircleAlert className="mt-0.5 size-4 shrink-0" strokeWidth={1.8} />
             <p>{errorMessage}</p>
           </div>
+        )}
+
+        {crisisRunId && (
+          <section className="mt-6">
+            <div className="mb-3 flex flex-wrap items-end justify-between gap-3">
+              <div className="min-w-0">
+                <p className="flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.18em] text-emerald-400">
+                  <Sparkles className="size-3.5" strokeWidth={1.8} />
+                  Crisis scenario
+                </p>
+                <h2 className="mt-2 text-xl font-semibold tracking-[-0.02em] text-white sm:text-2xl">
+                  Nhật ký tính lại sau Crisis Card
+                </h2>
+                <p className="mt-2 max-w-2xl text-sm leading-6 text-zinc-500">
+                  Finance Agent không tham gia: engine tất định tính lại thay
+                  nó, nên thẻ Finance bên dưới đứng yên. Risk, Decision và
+                  Validator vẫn là agent thật và sẽ chạy như pipeline thường.
+                </p>
+                <p className="mt-2 font-mono text-[11px] text-zinc-600">
+                  {crisisRunId}
+                </p>
+              </div>
+              <Link
+                href="/planner"
+                className="inline-flex min-h-9 shrink-0 items-center gap-2 rounded-lg border border-white/10 px-3 text-xs font-medium text-zinc-400 transition hover:border-white/20 hover:text-zinc-100"
+              >
+                Quay lại Crisis Planner
+              </Link>
+            </div>
+            {crisisDraftId ? (
+              <CrisisRunStream
+                draftId={crisisDraftId}
+                contractId={searchParams.get("contract")?.trim() || null}
+                onPipelineEvent={(event) =>
+                  handlePipelineEvent(event as PipelineEvent)
+                }
+              />
+            ) : (
+              <FinanceRecomputeLog scenarioId={crisisScenarioId!} />
+            )}
+          </section>
         )}
 
         <section className="mt-6 grid gap-4 xl:grid-cols-[minmax(0,1.5fr)_minmax(280px,.5fr)]">

@@ -67,10 +67,37 @@ declare global {
   var __finwiseNeo4jDriver: Driver | undefined;
 }
 
+// The driver rejects anything else, and Aura's console shows an https:// URL
+// that looks copy-pasteable but is not a Bolt endpoint.
+const BOLT_SCHEMES = [
+  "neo4j+s",
+  "neo4j+ssc",
+  "neo4j",
+  "bolt+s",
+  "bolt+ssc",
+  "bolt",
+];
+
 function requiredEnvironment(name: string): string {
   const value = process.env[name]?.trim();
   if (!value) {
-    throw new Neo4jConfigurationError(`Missing ${name}`);
+    throw new Neo4jConfigurationError(
+      `Thiếu biến môi trường ${name}. Hãy đặt NEO4J_URI, NEO4J_USERNAME, ` +
+        "NEO4J_PASSWORD và NEO4J_DATABASE cho môi trường đang chạy.",
+    );
+  }
+  return value;
+}
+
+function requiredBoltUri(): string {
+  const value = requiredEnvironment("NEO4J_URI");
+  const scheme = value.split("://", 1)[0].toLowerCase();
+  if (!BOLT_SCHEMES.includes(scheme)) {
+    throw new Neo4jConfigurationError(
+      `NEO4J_URI dùng scheme "${scheme}" mà driver không hỗ trợ. Dùng địa chỉ ` +
+        `Bolt của Aura, ví dụ neo4j+s://<instance>.databases.neo4j.io ` +
+        `(scheme hợp lệ: ${BOLT_SCHEMES.join(", ")}).`,
+    );
   }
   return value;
 }
@@ -81,7 +108,7 @@ function getDriver(): Driver {
   }
 
   const driver = neo4j.driver(
-    requiredEnvironment("NEO4J_URI"),
+    requiredBoltUri(),
     neo4j.auth.basic(
       requiredEnvironment("NEO4J_USERNAME"),
       requiredEnvironment("NEO4J_PASSWORD"),
@@ -317,13 +344,8 @@ export async function GET(request: Request): Promise<Response> {
     }
   } catch (error) {
     if (error instanceof Neo4jConfigurationError) {
-      return Response.json(
-        {
-          error:
-            "Neo4j chưa được cấu hình. Hãy thêm NEO4J_URI, NEO4J_USERNAME, NEO4J_PASSWORD và NEO4J_DATABASE vào fe/.env.local.",
-        },
-        { status: 503 },
-      );
+      console.error("Neo4j configuration error:", error.message);
+      return Response.json({ error: error.message }, { status: 503 });
     }
 
     console.error(

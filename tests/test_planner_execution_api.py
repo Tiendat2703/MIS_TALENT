@@ -27,25 +27,80 @@ def _execution_result(
     )
 
 
-def test_confirm_endpoint_defaults_to_the_latest_baseline_and_auto_executes(
+def test_confirm_endpoint_leaves_baseline_choice_to_the_service(
     monkeypatch,
 ) -> None:
+    """Only the loaded draft names the contract the baseline has to cover.
+
+    Resolving in the endpoint picked the newest run regardless of contract,
+    which failed later inside the Crisis adapter with a 422.
+    """
+
     captured = {}
 
-    async def confirm(draft_id, *, baseline_session_id):
+    async def confirm(draft_id, *, baseline_session_id=None):
         captured.update({
             "draft_id": draft_id,
             "baseline_session_id": baseline_session_id,
         })
-        return _execution_result(draft_id, baseline_session_id)
+        return _execution_result(draft_id, 108)
+
+    def unexpected_lookup(contract_id=None):
+        raise AssertionError("the endpoint must not resolve the baseline")
 
     monkeypatch.setattr(planner_service, "confirm_planner_draft", confirm)
     monkeypatch.setattr(
         context_store,
         "load_latest_baseline_session_id",
-        lambda: 108,
+        unexpected_lookup,
     )
     monkeypatch.delenv("PLANNER_BASELINE_SESSION_ID", raising=False)
+
+    response = client.post("/planner/drafts/draft-001/confirm")
+
+    assert response.status_code == 200
+    assert captured == {"draft_id": "draft-001", "baseline_session_id": None}
+
+
+def test_resolver_asks_for_a_baseline_covering_the_draft_contract(
+    monkeypatch,
+) -> None:
+    seen = {}
+
+    def lookup(contract_id=None):
+        seen["contract_id"] = contract_id
+        return 108
+
+    monkeypatch.setattr(
+        context_store, "load_latest_baseline_session_id", lookup
+    )
+    monkeypatch.delenv("PLANNER_BASELINE_SESSION_ID", raising=False)
+
+    resolved = planner_service.resolve_planner_baseline_session_id("CON-005")
+
+    assert resolved == 108
+    assert seen["contract_id"] == "CON-005"
+
+
+def test_resolver_without_a_contract_keeps_the_newest_run(monkeypatch) -> None:
+    monkeypatch.setattr(
+        context_store,
+        "load_latest_baseline_session_id",
+        lambda contract_id=None: 111,
+    )
+    monkeypatch.delenv("PLANNER_BASELINE_SESSION_ID", raising=False)
+
+    assert planner_service.resolve_planner_baseline_session_id() == 111
+
+
+def test_confirm_endpoint_still_auto_executes(monkeypatch) -> None:
+    captured = {}
+
+    async def confirm(draft_id, *, baseline_session_id=None):
+        captured["draft_id"] = draft_id
+        return _execution_result(draft_id, 108)
+
+    monkeypatch.setattr(planner_service, "confirm_planner_draft", confirm)
 
     response = client.post("/planner/drafts/draft-001/confirm")
 
@@ -55,20 +110,12 @@ def test_confirm_endpoint_defaults_to_the_latest_baseline_and_auto_executes(
     assert response.json()["graph_id"] == "CALC-RUN-108"
     assert response.json()["scenario_session_id"] == 901
     assert captured["draft_id"] == "draft-001"
-    assert captured["baseline_session_id"] == 108
 
 
-def test_confirm_endpoint_honours_a_pinned_baseline_session(monkeypatch) -> None:
-    captured = {}
-
-    async def confirm(draft_id, *, baseline_session_id):
-        captured["baseline_session_id"] = baseline_session_id
-        return _execution_result(draft_id, baseline_session_id)
-
-    def unexpected_lookup():
+def test_pinned_baseline_session_skips_the_contract_lookup(monkeypatch) -> None:
+    def unexpected_lookup(contract_id=None):
         raise AssertionError("a pinned session must not query the newest run")
 
-    monkeypatch.setattr(planner_service, "confirm_planner_draft", confirm)
     monkeypatch.setattr(
         context_store,
         "load_latest_baseline_session_id",
@@ -76,10 +123,7 @@ def test_confirm_endpoint_honours_a_pinned_baseline_session(monkeypatch) -> None
     )
     monkeypatch.setenv("PLANNER_BASELINE_SESSION_ID", "92")
 
-    response = client.post("/planner/drafts/draft-001/confirm")
-
-    assert response.status_code == 200
-    assert captured["baseline_session_id"] == 92
+    assert planner_service.resolve_planner_baseline_session_id("CON-005") == 92
 
 
 def test_confirm_endpoint_allows_explicit_baseline_override(monkeypatch) -> None:

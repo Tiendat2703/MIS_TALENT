@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from app.schema.calculation_graph import ChangeOperation, CrisisField
+from app.schema.crisis_condition import CrisisConditionChange
 from app.schema.crisis_scenario import CrisisBatchScenarioCreateRequest
 from app.schema.finance_crisis import (
     FinanceCrisisChange,
@@ -310,7 +311,9 @@ def _selected_payment_invoices(
                 "invoice due-date change requires unpaid invoices: "
                 + ", ".join(sorted(closed))
             )
-    elif change.scope == "UNPAID_INVOICES":
+    elif change.scope in {"UNPAID_INVOICES", "CONTRACT"}:
+        # "Thanh toán hợp đồng chậm 30 ngày" moves every receipt still open on
+        # that contract, mirroring how CONTRACT scope works for cost.
         selected = [invoice for invoice in invoices if _invoice_is_unpaid(invoice)]
     else:
         raise ValueError(
@@ -395,6 +398,208 @@ def _payment_changes(
     )
 
 
+def _date_operation(change: CrisisChange) -> tuple[ChangeOperation, Any, str]:
+    """Return the graph operation for one delivery-date movement."""
+
+    if change.operation in {"DELAY_BY", "ADVANCE_BY"}:
+        if change.unit != "DAYS":
+            raise ValueError(
+                f"{change.change_id} date shift must use unit DAYS"
+            )
+        days = _number(change.value, change_id=change.change_id)
+        if days < 0:
+            raise ValueError(
+                f"{change.change_id} date shift value cannot be negative"
+            )
+        return (
+            ChangeOperation.SHIFT_DATE,
+            days if change.operation == "DELAY_BY" else -days,
+            "DAYS",
+        )
+    if change.operation == "SET":
+        if change.unit != "DATE" or not isinstance(change.value, str):
+            raise ValueError(
+                f"{change.change_id} date SET must use an ISO DATE value"
+            )
+        return ChangeOperation.SET, change.value, "DATE"
+    raise ValueError(
+        f"{change.change_id} uses unsupported deadline operation "
+        f"{change.operation!r}"
+    )
+
+
+def _selected_deadline_orders(
+    change: CrisisChange,
+    *,
+    contract_id: str,
+    finance_pack: FinanceBatchPack,
+) -> list[dict[str, Any]]:
+    contract_orders = [
+        row
+        for row in _baseline_rows(finance_pack, "orders")
+        if str(row.get("contract_id") or "") == contract_id
+    ]
+    by_id = {
+        str(row["order_id"]): row
+        for row in contract_orders
+        if row.get("order_id")
+    }
+    if change.scope == "SPECIFIC_ORDERS":
+        missing = sorted(set(change.target_record_ids) - set(by_id))
+        if missing:
+            raise ValueError(
+                "deadline target does not belong to the selected "
+                "contract/baseline: " + ", ".join(missing)
+            )
+        selected = [by_id[record_id] for record_id in change.target_record_ids]
+    else:
+        selected = [
+            row
+            for row in contract_orders
+            if str(row.get("status") or "").strip().casefold()
+            not in _CLOSED_ORDER_STATUSES
+        ]
+    if not selected:
+        raise ValueError(
+            f"{change.change_id} has no open order in the selected baseline"
+        )
+    return sorted(selected, key=lambda row: str(row["order_id"]))
+
+
+def _deadline_changes(
+    change: CrisisChange,
+    *,
+    contract_id: str,
+    finance_pack: FinanceBatchPack,
+) -> list[FinanceCrisisChange]:
+    """Map a deadline_change onto contract or order delivery dates.
+
+    ``CONTRACT`` moves the contract end date, which is the commitment Risk
+    scores for penalty exposure. Order-level scopes move the order due dates.
+    """
+
+    operation, value, unit = _date_operation(change)
+    if change.scope == "CONTRACT":
+        contracts = _baseline_rows(finance_pack, "contracts")
+        matches = [
+            row
+            for row in contracts
+            if str(row.get("contract_id") or "") == contract_id
+        ]
+        if len(matches) != 1:
+            raise ValueError(
+                "deadline target does not belong to the selected "
+                "contract/baseline"
+            )
+        if matches[0].get("end_date") is None:
+            raise ValueError(
+                f"contract {contract_id} has no end_date baseline"
+            )
+        target_key = f"contract:{contract_id}:end_date"
+        return [
+            FinanceCrisisChange(
+                change_id=f"{change.change_id}::{target_key}",
+                planner_change_id=change.change_id,
+                target_key=target_key,
+                operation=operation,
+                value=value,
+                unit=unit,
+                crisis_field=CrisisField.DEADLINE,
+                source_text=change.source_text,
+                parse_confidence=change.confidence,
+            )
+        ]
+
+    resolved: list[FinanceCrisisChange] = []
+    for order in _selected_deadline_orders(
+        change,
+        contract_id=contract_id,
+        finance_pack=finance_pack,
+    ):
+        order_id = str(order["order_id"])
+        if order.get("due_date") is None:
+            raise ValueError(f"order {order_id} has no due_date baseline")
+        target_key = f"order:{order_id}:due_date"
+        resolved.append(
+            FinanceCrisisChange(
+                change_id=f"{change.change_id}::{target_key}",
+                planner_change_id=change.change_id,
+                target_key=target_key,
+                operation=operation,
+                value=value,
+                unit=unit,
+                crisis_field=CrisisField.DEADLINE,
+                source_text=change.source_text,
+                parse_confidence=change.confidence,
+            )
+        )
+    return resolved
+
+
+def _condition_operation(change: CrisisChange) -> ChangeOperation:
+    if change.operation == "SET":
+        return (
+            ChangeOperation.REPLACE
+            if change.unit == "TEXT"
+            else ChangeOperation.SET
+        )
+    if change.operation == "INCREASE_BY":
+        return (
+            ChangeOperation.INCREASE_PERCENT
+            if change.unit == "PERCENT"
+            else ChangeOperation.ADD
+        )
+    if change.operation == "DECREASE_BY":
+        return (
+            ChangeOperation.DECREASE_PERCENT
+            if change.unit == "PERCENT"
+            else ChangeOperation.SUBTRACT
+        )
+    raise ValueError(
+        f"{change.change_id} uses unsupported finance condition operation "
+        f"{change.operation!r}"
+    )
+
+
+def _condition_change(change: CrisisChange) -> CrisisConditionChange:
+    """Map a finance_condition_change onto a bank or credit-profile term.
+
+    ``PERCENTAGE_POINTS`` is deliberately kept as an absolute move on a ratio
+    stored in 0-1 form: "collateral ratio +5 percentage points" is 0.25 -> 0.30,
+    never 0.25 * 1.05.
+    """
+
+    if change.target_field is None:
+        raise ValueError(
+            f"{change.change_id} requires target_field for a finance condition"
+        )
+    operation = _condition_operation(change)
+    value: str | float
+    if operation is ChangeOperation.REPLACE:
+        if not isinstance(change.value, str) or not change.value.strip():
+            raise ValueError(
+                f"{change.change_id} text condition requires a text value"
+            )
+        value = change.value.strip()
+    else:
+        value = _number(change.value, change_id=change.change_id)
+        if change.unit == "PERCENTAGE_POINTS":
+            value = value / 100
+    return CrisisConditionChange(
+        change_id=f"{change.change_id}::{change.scope.casefold()}"
+        f":{change.target_field}",
+        planner_change_id=change.change_id,
+        target="BANK_PRODUCT" if change.scope == "BANK_PRODUCT" else "CREDIT_PROFILE",
+        target_record_ids=list(change.target_record_ids),
+        target_field=change.target_field,
+        operation=operation,
+        value=value,
+        unit=change.unit,
+        source_text=change.source_text,
+        parse_confidence=change.confidence,
+    )
+
+
 def build_planner_crisis_request(
     draft: CrisisDraft,
     *,
@@ -413,6 +618,7 @@ def build_planner_crisis_request(
         )
 
     resolved: list[FinanceCrisisChange] = []
+    conditions: list[CrisisConditionChange] = []
     for change in draft.output.changes:
         if change.category == "cost":
             resolved.extend(
@@ -431,19 +637,24 @@ def build_planner_crisis_request(
                 )
             )
         elif change.category == "deadline":
-            raise ValueError("deadline_change is not supported in this MVP")
-        else:
-            raise ValueError(
-                "finance_condition_change is not supported in this MVP"
+            resolved.extend(
+                _deadline_changes(
+                    change,
+                    contract_id=contract_id,
+                    finance_pack=finance_pack,
+                )
             )
+        else:
+            conditions.append(_condition_change(change))
 
-    if not resolved:
+    if not resolved and not conditions:
         raise ValueError("confirmed Planner draft has no supported changes")
     return CrisisBatchScenarioCreateRequest(
         scenario_id=scenario_id,
         baseline_session_id=baseline_session_id,
         graph_id=graph_id,
         changes=resolved,
+        condition_changes=conditions,
         allow_stacked_cost_effects=(
             sum(
                 item.crisis_field == CrisisField.COST

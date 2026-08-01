@@ -122,16 +122,12 @@ async def confirm_draft(
 ) -> PlannerScenarioExecutionResult:
     service = _planner_service()
     try:
-        from app.service.planner.config import (
-            planner_default_baseline_session_id,
-        )
-
         return await service.confirm_planner_draft(
             draft_id,
             baseline_session_id=(
                 payload.baseline_session_id
                 if payload is not None
-                else planner_default_baseline_session_id()
+                else service.resolve_planner_baseline_session_id()
             ),
         )
     except Exception as exc:

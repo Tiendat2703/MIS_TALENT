@@ -35,13 +35,19 @@ def planner_candidate_top_k() -> int:
     return top_k
 
 
-def planner_default_baseline_session_id() -> int:
-    """Temporary Finance baseline used when Confirm omits an explicit session."""
+def planner_pinned_baseline_session_id() -> int | None:
+    """Return the pinned Finance baseline, or ``None`` to use the newest run.
 
+    Confirm normally targets the latest completed pipeline context. Setting
+    ``PLANNER_BASELINE_SESSION_ID`` pins one session instead, which is only
+    useful for replaying a specific run.
+    """
+
+    raw = os.getenv("PLANNER_BASELINE_SESSION_ID", "").strip()
+    if not raw:
+        return None
     try:
-        session_id = int(
-            os.getenv("PLANNER_BASELINE_SESSION_ID", "92")
-        )
+        session_id = int(raw)
     except ValueError as exc:
         raise RuntimeError(
             "PLANNER_BASELINE_SESSION_ID must be an integer"
@@ -56,6 +62,6 @@ def planner_default_baseline_session_id() -> int:
 __all__ = [
     "contract_catalog_ttl_seconds",
     "planner_candidate_top_k",
-    "planner_default_baseline_session_id",
+    "planner_pinned_baseline_session_id",
     "planner_timeout_seconds",
 ]

@@ -33,6 +33,7 @@ from app.service.planner.catalog import (
 )
 from app.service.planner.config import (
     contract_catalog_ttl_seconds,
+    planner_pinned_baseline_session_id,
     planner_timeout_seconds,
 )
 from app.service.planner.errors import (
@@ -152,6 +153,22 @@ def clear_planner_contract_catalog_cache() -> None:
     global _contract_catalog_cache
     with _contract_catalog_lock:
         _contract_catalog_cache = None
+
+
+def resolve_planner_baseline_session_id() -> int:
+    """Return the Finance baseline a Confirm without an explicit session uses.
+
+    The newest completed pipeline run is the live baseline, so a Crisis Card is
+    always measured against the latest Finance/Risk/Decision packages instead
+    of a session id frozen in configuration.
+    """
+
+    pinned = planner_pinned_baseline_session_id()
+    if pinned is not None:
+        return pinned
+    from app.database.context_store import load_latest_baseline_session_id
+
+    return load_latest_baseline_session_id()
 
 
 def load_planner_baseline(contract_id: str):
@@ -347,5 +364,6 @@ __all__ = [
     "process_planner_chat_with_metrics",
     "process_planner_message",
     "reset_planner_draft",
+    "resolve_planner_baseline_session_id",
     "retrieve_planner_contract_candidates",
 ]

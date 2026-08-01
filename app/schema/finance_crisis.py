@@ -27,9 +27,11 @@ class FinanceCrisisChange(StrictModel):
 
     # Optional parse/audit fields make this schema directly compatible with the
     # Crisis Card parsing stage without making them part of the calculation.
-    crisis_field: Literal[CrisisField.COST, CrisisField.PAYMENT] = (
-        CrisisField.COST
-    )
+    crisis_field: Literal[
+        CrisisField.COST,
+        CrisisField.PAYMENT,
+        CrisisField.DEADLINE,
+    ] = CrisisField.COST
     source_text: str | None = None
     parse_confidence: float | None = Field(default=None, ge=0, le=1)
     # Preserve the logical Planner change when one user change expands into
@@ -50,7 +52,9 @@ class FinanceCrisisBatchRequest(StrictModel):
 
     baseline_session_id: int = Field(gt=0)
     graph_id: str = Field(min_length=1)
-    changes: list[FinanceCrisisChange] = Field(min_length=1)
+    # An empty batch is a valid "condition only" scenario: the snapshot is
+    # re-measured so Risk/Decision compare against the same formulas.
+    changes: list[FinanceCrisisChange] = Field(default_factory=list)
     allow_stacked_cost_effects: bool = False
 
     @model_validator(mode="after")
@@ -167,6 +171,8 @@ class FinanceAppliedChangeResult(StrictModel):
         "CASHFLOW_DIRECT_COST",
         "CONTRACT_PAYMENT_TERMS",
         "INVOICE_DUE_DATE",
+        "ORDER_DUE_DATE",
+        "CONTRACT_END_DATE",
     ]
     baseline_before: str | int | float
     change_after: str | int | float
@@ -237,7 +243,9 @@ class FinanceCrisisBatchResult(StrictModel):
     # single replay and never invoke Runner.run() or the SDK Finance_Agent.
     finance_sdk_agent_called: Literal[False] = False
     requires_confirmation: bool = False
-    changes: list[FinanceAppliedChangeResult] = Field(min_length=1)
+    # Empty for a condition-only scenario, which re-measures the same snapshot
+    # so Risk and Decision can be compared against the baseline session.
+    changes: list[FinanceAppliedChangeResult] = Field(default_factory=list)
     calculators_run: list[str] = Field(min_length=1)
     calculation_trace: list[FinanceCalculationStep] = Field(min_length=1)
     before: FinanceCrisisBatchSnapshot

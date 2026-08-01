@@ -93,7 +93,21 @@ def get_portfolio_bank_transactions_impl() -> list[BankTransaction]:
 
 
 def get_contract_orders_impl(contract_id: str) -> list[OrderRecord]:
-    """Read the authoritative order/progress rows for one contract."""
+    """Read the authoritative order/progress rows for one contract.
+
+    Inside a Crisis scenario a ``deadline_change`` or ``cost_change`` has
+    already moved these rows in the scenario snapshot. Risk must score the
+    announced schedule, so the run-local rows replace the database read while
+    the ``orders`` table keeps its baseline values.
+    """
+    from app.service.scenario_overrides import active_order_overrides
+
+    overrides = active_order_overrides(contract_id)
+    if overrides is not None:
+        return sorted(
+            (OrderRecord(**row) for row in overrides),
+            key=lambda order: order.order_id,
+        )
     rows = query_db(
         """
         SELECT order_id, contract_id, customer_id, order_date, due_date, status,

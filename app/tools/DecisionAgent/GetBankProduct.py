@@ -48,7 +48,21 @@ def serialize_bank_product(product: BankProduct) -> dict[str, Any]:
 
 
 def load_bank_product_catalog() -> list[dict[str, Any]]:
-    """Shared raw catalog reader used by the tool and deterministic guards."""
+    """Shared raw catalog reader used by the tool and deterministic guards.
+
+    Inside a Crisis scenario a ``finance_condition_change`` may have moved a
+    rate, fee or collateral ratio. That run-local catalog replaces the database
+    read so Decision, its financing scenarios and the deterministic guards all
+    rank options against the same announced conditions.
+    """
+    from app.service.scenario_overrides import active_bank_product_overrides
+
+    overrides = active_bank_product_overrides()
+    if overrides is not None:
+        return [
+            serialize_bank_product(BankProduct(**product))
+            for product in overrides
+        ]
     return [serialize_bank_product(product) for product in get_bank_products()]
 
 

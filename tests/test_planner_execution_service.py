@@ -71,15 +71,16 @@ def _draft(
             source_text="Đổi điều khoản thanh toán thành working capital 40%",
             confidence=0.99,
         )
-    elif category == "funding_need":
+    elif category == "finance_condition":
         change = CrisisChange(
             change_id="change-1",
-            category="funding_need",
-            operation="SET",
-            value=2_000_000_000,
-            unit="VND",
-            scope="FUNDING_REQUEST",
-            source_text="Cần thêm 2 tỷ vốn",
+            category="finance_condition",
+            operation="INCREASE_BY",
+            value=5,
+            unit="PERCENTAGE_POINTS",
+            scope="BANK_PRODUCT",
+            target_field="collateral_ratio",
+            source_text="Collateral ratio tăng 5 điểm phần trăm",
             confidence=0.99,
         )
     elif category == "invoice_payment":
@@ -179,11 +180,6 @@ def _wire_context(
             validation_reports=[],
         )
 
-    monkeypatch.setattr(
-        planner_execution_service,
-        "allocate_session_id",
-        lambda: 901,
-    )
     monkeypatch.setattr(planner_execution_service, "stage_pipeline_context", stage)
     monkeypatch.setattr(
         planner_execution_service,
@@ -209,6 +205,14 @@ def _wire_context(
         planner_execution_service,
         "record_crisis_pipeline_failure",
         lambda **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        planner_execution_service,
+        "load_crisis_scenario_packs",
+        lambda _baseline_session_id, _scenario_id: {
+            "risk_pack": {"contract_ids": ["CON-005"]},
+            "decision_pack": {"decisions": []},
+        },
     )
     monkeypatch.setattr(
         validated_pipeline,
@@ -245,7 +249,7 @@ async def test_execute_cost_builds_finance_pack_and_starts_downstream(
     )
 
     assert result.status == "COMPLETE"
-    assert result.scenario_session_id == 901
+    assert result.scenario_session_id == 82
     assert result.graph_id == "CALC-RUN-82"
     assert result.calculators_run == [
         "margin_analysis",
@@ -628,6 +632,45 @@ async def test_execute_retry_returns_existing_without_recalculation(
 
 
 @pytest.mark.asyncio
+async def test_scenario_writes_back_to_the_baseline_session(monkeypatch) -> None:
+    """A crisis reuses its baseline session instead of allocating a new one."""
+
+    _wire_context(monkeypatch, _draft())
+    committed: list[dict] = []
+    staged_sessions: list[int] = []
+    monkeypatch.setattr(
+        crisis_scenario_service,
+        "save_crisis_scenario",
+        lambda **kwargs: kwargs,
+    )
+    monkeypatch.setattr(
+        planner_execution_service,
+        "commit_crisis_pipeline_context",
+        lambda **kwargs: committed.append(kwargs),
+    )
+    original_stage = planner_execution_service.stage_pipeline_context
+    monkeypatch.setattr(
+        planner_execution_service,
+        "stage_pipeline_context",
+        lambda session_id, finance_pack: (
+            staged_sessions.append(session_id),
+            original_stage(session_id, finance_pack),
+        )[1],
+    )
+
+    result = await planner_execution_service.execute_confirmed_planner_draft(
+        draft_id="draft-001",
+        baseline_session_id=82,
+    )
+
+    assert staged_sessions == [82]
+    assert result.scenario_session_id == 82
+    assert committed[0]["baseline_session_id"] == 82
+    assert "scenario_session_id" not in committed[0]
+    assert {"finance_pack", "risk_pack", "decision_pack"} <= set(committed[0])
+
+
+@pytest.mark.asyncio
 async def test_downstream_failure_does_not_commit_partial_context(
     monkeypatch,
 ) -> None:
@@ -666,7 +709,7 @@ async def test_downstream_failure_does_not_commit_partial_context(
         )
 
     assert committed == []
-    assert failures[0]["scenario_session_id"] == 901
+    assert failures[0]["baseline_session_id"] == 82
     assert "Risk stage failed" in failures[0]["error_message"]
 
 
@@ -698,9 +741,7 @@ async def test_confirmed_draft_cannot_switch_baseline_session(
 @pytest.mark.parametrize(
     ("draft", "message"),
     [
-            (_draft(category="deadline"), "deadline_change"),
-            (_draft(category="funding_need"), "finance_condition_change"),
-            (
+        (
             _draft(category="payment", payment_terms=40.0),
             "must be text",
         ),

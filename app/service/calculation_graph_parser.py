@@ -736,6 +736,19 @@ class CalculationGraphParser:
                         source_json_path=metric.source_json_path,
                     )
 
+            self._parse_delivery_deadline_inputs(
+                graph_id,
+                baseline_session_id,
+                contract_id,
+                baseline_inputs,
+                baseline_inputs_path,
+                contract_node,
+                risk_nodes_by_contract[contract_id],
+                decision_node,
+                nodes,
+                edges,
+            )
+
         return CalculationGraphPack(
             graph_id=graph_id,
             baseline_session_id=baseline_session_id,
@@ -1372,6 +1385,129 @@ class CalculationGraphParser:
                     source_stage="FINANCE",
                     source_json_path=source_json_path,
                 )
+
+    def _parse_delivery_deadline_inputs(
+        self,
+        graph_id: str,
+        baseline_session_id: int,
+        contract_id: str,
+        baseline_inputs: dict[str, Any],
+        baseline_inputs_path: str,
+        contract_node: CalculationGraphNode,
+        risk_nodes: list[CalculationGraphNode],
+        decision_node: CalculationGraphNode,
+        nodes: dict[str, CalculationGraphNode],
+        edges: dict[str, CalculationGraphEdge],
+    ) -> None:
+        """Materialize the delivery dates a ``deadline_change`` can move.
+
+        Sheet ``17_CRISIS_CARD_TEMPLATE`` assigns this crisis field to Risk &
+        Compliance: a moved date changes delivery-risk and penalty exposure, so
+        the seeds depend on risk rules and the decision, not on the cashflow
+        calculators.
+        """
+
+        contract_risk_nodes = [
+            node
+            for node in risk_nodes
+            if node.scope_type is CalculationScopeType.CONTRACT
+            and node.scope_id == contract_id
+        ]
+
+        def bind(node: CalculationGraphNode) -> None:
+            nodes[node.node_id] = node
+            self._add_edge(
+                edges,
+                graph_id,
+                CalculationRelationType.HAS_INPUT,
+                contract_node,
+                node,
+                source_stage="FINANCE",
+                source_json_path=node.source_json_path,
+            )
+            for risk_node in contract_risk_nodes:
+                self._add_edge(
+                    edges,
+                    graph_id,
+                    CalculationRelationType.EVALUATED_BY,
+                    node,
+                    risk_node,
+                    formula_id="DELIVERY_DEADLINE_TO_RISK_RULE",
+                    source_stage="RISK",
+                    source_json_path=node.source_json_path,
+                )
+            self._add_edge(
+                edges,
+                graph_id,
+                CalculationRelationType.INFORMS,
+                node,
+                decision_node,
+                source_stage="DECISION",
+                source_json_path=node.source_json_path,
+            )
+
+        contract_rows = baseline_inputs.get("contracts")
+        if isinstance(contract_rows, list):
+            for contract_index, contract in enumerate(contract_rows):
+                if not isinstance(contract, dict):
+                    continue
+                if str(contract.get("contract_id") or "").strip() != contract_id:
+                    continue
+                if contract.get("end_date") is None:
+                    break
+                bind(
+                    self._make_node(
+                        graph_id,
+                        baseline_session_id,
+                        CalculationNodeType.INPUT,
+                        CalculationScopeType.CONTRACT,
+                        contract_id,
+                        f"contract:{contract_id}:end_date",
+                        f"{contract_id} Contract End Date",
+                        contract_id=contract_id,
+                        value_json=contract.get("end_date"),
+                        unit="DATE",
+                        owner_agent="FINANCE",
+                        source_stage="FINANCE",
+                        source_json_path=(
+                            f"{baseline_inputs_path}.contracts"
+                            f"[{contract_index}].end_date"
+                        ),
+                    )
+                )
+                break
+
+        order_rows = baseline_inputs.get("orders")
+        if not isinstance(order_rows, list):
+            return
+        for order_index, order in enumerate(order_rows):
+            if not isinstance(order, dict):
+                continue
+            if str(order.get("contract_id") or "") != contract_id:
+                continue
+            order_id = str(order.get("order_id") or "").strip()
+            if not order_id or order.get("due_date") is None:
+                continue
+            bind(
+                self._make_node(
+                    graph_id,
+                    baseline_session_id,
+                    CalculationNodeType.INPUT,
+                    CalculationScopeType.CONTRACT,
+                    contract_id,
+                    f"order:{order_id}:due_date",
+                    f"{order_id} Order Due Date",
+                    contract_id=contract_id,
+                    value_json=order.get("due_date"),
+                    unit="DATE",
+                    owner_agent="FINANCE",
+                    source_stage="FINANCE",
+                    source_json_path=(
+                        f"{baseline_inputs_path}.orders"
+                        f"[{order_index}].due_date"
+                    ),
+                )
+            )
 
     def _bind_invoice_due_date_cashflow_edges(
         self,

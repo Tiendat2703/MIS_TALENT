@@ -64,11 +64,12 @@ _CHANGE_DATA = {
         "unit": "DAYS",
         "scope": "UNPAID_INVOICES",
     },
-    "funding_need": {
-        "operation": "SET",
-        "value": 2_000_000_000,
-        "unit": "VND",
-        "scope": "FUNDING_REQUEST",
+    "finance_condition": {
+        "operation": "INCREASE_BY",
+        "value": 5,
+        "unit": "PERCENTAGE_POINTS",
+        "scope": "BANK_PRODUCT",
+        "target_field": "collateral_ratio",
     },
 }
 
@@ -412,7 +413,8 @@ def test_planner_model_settings_omit_tool_parameters_without_tools(
     assert agent.tools == []
     assert agent.model_settings.tool_choice is None
     assert agent.model_settings.parallel_tool_calls is None
-    assert agent.model_settings.temperature == 0
+    # The configured GPT-5 model rejects `temperature` outright (HTTP 400).
+    assert agent.model_settings.temperature is None
     assert agent.model_settings.max_tokens == 2000
     assert agent.model_settings.extra_args["service_tier"] == "default"
     assert agent.model_settings.extra_args["prompt_cache_key"].startswith(
@@ -1012,13 +1014,13 @@ async def test_third_change_is_added_without_replacing_existing_changes(
         if call_number == 1:
             return _ready_output(
                 current_draft,
-                [_change("funding_need", "change-1")],
+                [_change("finance_condition", "change-1")],
             )
         return _ready_output(
             current_draft,
             [
                 _change("deadline", "change-1"),
-                _change("funding_need", "change-2"),
+                _change("finance_condition", "change-2"),
             ],
         )
 
@@ -1036,12 +1038,12 @@ async def test_third_change_is_added_without_replacing_existing_changes(
     assert [change.category for change in expanded.changes] == [
         "deadline",
         "cost",
-        "funding_need",
+        "finance_condition",
     ]
     assert [(c.change_id, c.category) for c in expanded.changes] == [
         ("change-1", "deadline"),
         ("change-2", "cost"),
-        ("change-3", "funding_need"),
+        ("change-3", "finance_condition"),
     ]
 
 
@@ -1332,6 +1334,11 @@ def test_planner_api_lifecycle(monkeypatch) -> None:
     assert message.json()["status"] == "READY_FOR_CONFIRMATION"
 
     monkeypatch.delenv("PLANNER_BASELINE_SESSION_ID", raising=False)
+    monkeypatch.setattr(
+        planner_service,
+        "resolve_planner_baseline_session_id",
+        lambda: 92,
+    )
     confirmed = client.post(f"/planner/drafts/{draft_id}/confirm")
     assert confirmed.status_code == 200
     assert confirmed.json()["status"] == "COMPLETE"

@@ -25,7 +25,7 @@ ContractMatchBasis = Literal[
     "CURRENT_DRAFT",
     "AMBIGUOUS",
 ]
-ChangeCategory = Literal["deadline", "cost", "payment", "funding_need"]
+ChangeCategory = Literal["deadline", "cost", "payment", "finance_condition"]
 ChangeOperation = Literal[
     "SET",
     "INCREASE_BY",
@@ -34,7 +34,16 @@ ChangeOperation = Literal[
     "ADVANCE_BY",
     "REPLACE_SCHEDULE",
 ]
-ChangeUnit = Literal["DAYS", "DATE", "VND", "PERCENT", "SCHEDULE", "MONTHS", "TEXT"]
+ChangeUnit = Literal[
+    "DAYS",
+    "DATE",
+    "VND",
+    "PERCENT",
+    "PERCENTAGE_POINTS",
+    "SCHEDULE",
+    "MONTHS",
+    "TEXT",
+]
 ChangeScope = Literal[
     "CONTRACT",
     "REMAINING_ORDERS",
@@ -42,8 +51,40 @@ ChangeScope = Literal[
     "SPECIFIC_CASHFLOW_MONTHS",
     "UNPAID_INVOICES",
     "SPECIFIC_INVOICES",
-    "FUNDING_REQUEST",
+    "BANK_PRODUCT",
+    "CREDIT_PROFILE",
 ]
+# ``17_CRISIS_CARD_TEMPLATE`` scopes finance_condition_change to "bank product
+# or credit profile"; the exact column stays explicit so Crisis never guesses
+# which commercial term a live announcement moves.
+BankProductField = Literal[
+    "collateral_ratio",
+    "annual_rate_or_fee",
+    "processing_fee_rate",
+    "minimum_amount",
+]
+CreditProfileField = Literal[
+    "requested_amount",
+    "tenor",
+    "eligibility_score",
+    "collateral_or_basis",
+]
+ConditionField = Literal[
+    "collateral_ratio",
+    "annual_rate_or_fee",
+    "processing_fee_rate",
+    "minimum_amount",
+    "requested_amount",
+    "tenor",
+    "eligibility_score",
+    "collateral_or_basis",
+]
+_BANK_PRODUCT_FIELDS: frozenset[str] = frozenset(
+    ("collateral_ratio", "annual_rate_or_fee", "processing_fee_rate", "minimum_amount")
+)
+_CREDIT_PROFILE_FIELDS: frozenset[str] = frozenset(
+    ("requested_amount", "tenor", "eligibility_score", "collateral_or_basis")
+)
 
 
 class CrisisChange(StrictModel):
@@ -54,6 +95,9 @@ class CrisisChange(StrictModel):
     unit: ChangeUnit
     scope: ChangeScope
     target_record_ids: list[str] = Field(default_factory=list)
+    # Only finance_condition names an exact commercial column; the other three
+    # categories derive their column from category + scope.
+    target_field: ConditionField | None = None
     source_text: str = Field(min_length=1, max_length=1_000)
     confidence: float = Field(ge=0, le=1)
 
@@ -97,10 +141,10 @@ class CrisisChange(StrictModel):
                 {"DAYS", "DATE", "VND", "PERCENT", "SCHEDULE", "TEXT"},
                 {"CONTRACT", "UNPAID_INVOICES", "SPECIFIC_INVOICES"},
             ),
-            "funding_need": (
+            "finance_condition": (
                 {"SET", "INCREASE_BY", "DECREASE_BY"},
-                {"VND", "PERCENT", "MONTHS", "TEXT"},
-                {"FUNDING_REQUEST"},
+                {"VND", "PERCENT", "PERCENTAGE_POINTS", "MONTHS", "TEXT"},
+                {"BANK_PRODUCT", "CREDIT_PROFILE"},
             ),
         }
         operations, units, scopes = allowed[self.category]
@@ -117,13 +161,48 @@ class CrisisChange(StrictModel):
             "SPECIFIC_CASHFLOW_MONTHS",
             "SPECIFIC_INVOICES",
         }
+        # A live finance condition may name its rows ("BANKPROD-003") or apply
+        # to every candidate row the Decision stage can still choose from.
+        optional_target_scope = self.scope in {"BANK_PRODUCT", "CREDIT_PROFILE"}
         if specific_scope and not self.target_record_ids:
             raise ValueError(
                 "specific scopes require at least one target_record_id"
             )
-        if not specific_scope and self.target_record_ids:
+        if (
+            not specific_scope
+            and not optional_target_scope
+            and self.target_record_ids
+        ):
             raise ValueError(
                 "target_record_ids are only valid for specific scopes"
+            )
+        if self.category == "finance_condition":
+            if self.target_field is None:
+                raise ValueError(
+                    "finance_condition requires target_field"
+                )
+            allowed_fields = (
+                _BANK_PRODUCT_FIELDS
+                if self.scope == "BANK_PRODUCT"
+                else _CREDIT_PROFILE_FIELDS
+            )
+            if self.target_field not in allowed_fields:
+                raise ValueError(
+                    f"target_field {self.target_field!r} is invalid for "
+                    f"scope {self.scope!r}"
+                )
+            if self.unit == "PERCENTAGE_POINTS" and self.target_field not in {
+                "collateral_ratio",
+                "annual_rate_or_fee",
+                "processing_fee_rate",
+                "eligibility_score",
+            }:
+                raise ValueError(
+                    "PERCENTAGE_POINTS only applies to a ratio or rate field"
+                )
+        elif self.target_field is not None:
+            raise ValueError(
+                "target_field is only valid for finance_condition"
             )
         return self
 
@@ -340,11 +419,14 @@ class CrisisChangeAuditRecord(StrictModel):
 
 
 __all__ = [
+    "BankProductField",
     "ChangeCategory",
     "ChangeOperation",
     "ChangeScope",
     "ChangeUnit",
+    "ConditionField",
     "ContractMatchBasis",
+    "CreditProfileField",
     "CreatePlannerDraftRequest",
     "CrisisChange",
     "CrisisDraft",

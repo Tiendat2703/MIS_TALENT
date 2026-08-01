@@ -10,7 +10,6 @@ from enum import Enum
 from typing import Any
 
 from pydantic import BaseModel
-from psycopg2.extras import Json
 
 from app.database.repository import query_db, transaction_cursor
 from app.schema.decisionAgent import DecisionBatchOutput
@@ -19,6 +18,10 @@ from app.schema.handoff_packs import FinanceBatchPack, RiskBatchPack
 
 FINANCE_CHANGE_SCHEMA_VERSION = "finance-change-v1"
 FINANCE_PACK_SCHEMA_NAME = "FinanceBatchPack"
+RISK_CHANGE_SCHEMA_VERSION = "risk-change-v1"
+RISK_PACK_SCHEMA_NAME = "RiskBatchPack"
+DECISION_CHANGE_SCHEMA_VERSION = "decision-change-v1"
+DECISION_PACK_SCHEMA_NAME = "DecisionBatchOutput"
 
 
 def _json_default(value: Any) -> Any:
@@ -56,12 +59,69 @@ def _positive_session_id(value: Any) -> int:
     return normalized
 
 
-def _empty_document() -> dict[str, Any]:
+def _empty_document(
+    schema_version: str = FINANCE_CHANGE_SCHEMA_VERSION,
+) -> dict[str, Any]:
     return {
-        "schema_version": FINANCE_CHANGE_SCHEMA_VERSION,
+        "schema_version": schema_version,
         "latest_scenario_id": None,
         "scenarios": [],
     }
+
+
+def _parse_change_document(value: Any, column: str, schema_version: str) -> dict[str, Any]:
+    """Parse a ``RiskChange``/``DecisionChange`` history column.
+
+    These columns are ``text`` and mirror the ``FinanceChange`` shape so the
+    three crisis histories of one baseline row can be read the same way.
+    """
+
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return _empty_document(schema_version)
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f'context."{column}" contains invalid JSON text'
+            ) from exc
+    if not isinstance(value, dict) or not isinstance(value.get("scenarios"), list):
+        raise ValueError(f'context."{column}" must contain a scenario history')
+    stored_version = value.get("schema_version")
+    if stored_version not in (None, schema_version):
+        raise ValueError(
+            f"Unsupported {column} schema version: {stored_version!r}"
+        )
+    document = dict(value)
+    document["schema_version"] = schema_version
+    scenario_ids = [
+        str(item.get("scenario_id") or "").strip()
+        for item in document["scenarios"]
+    ]
+    if not all(scenario_ids):
+        raise ValueError(f"{column} scenarios must have scenario_id")
+    if len(scenario_ids) != len(set(scenario_ids)):
+        raise ValueError(f"{column} contains duplicate scenario_id values")
+    return document
+
+
+def _upsert_change_entry(
+    document: dict[str, Any],
+    *,
+    scenario_id: str,
+    entry: dict[str, Any],
+) -> dict[str, Any]:
+    """Replace or append one scenario entry, keeping the newest one addressable."""
+
+    scenarios = document["scenarios"]
+    for index, item in enumerate(scenarios):
+        if str(item.get("scenario_id")) == scenario_id:
+            scenarios[index] = entry
+            break
+    else:
+        scenarios.append(entry)
+    document["latest_scenario_id"] = scenario_id
+    return document
 
 
 def _parse_document(value: Any) -> dict[str, Any]:
@@ -148,7 +208,6 @@ def save_crisis_scenario(
     request_payload: Any,
     result_payload: Any,
     status: str = "COMPLETE",
-    audit_rows: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Append one immutable comparison to the baseline context row.
 
@@ -235,45 +294,6 @@ def save_crisis_scenario(
         updated = cursor.fetchone()
         if updated is None:
             raise RuntimeError("FinanceChange update returned no row")
-        if audit_rows:
-            cursor.executemany(
-                """
-                INSERT INTO planner_private.crisis_change_audit (
-                    scenario_id, draft_id, baseline_session_id, contract_id,
-                    change_id, crisis_field, business_field, target_table,
-                    target_record_id, target_column, operation, unit,
-                    requested_value, before_value, after_value, source_text,
-                    parse_confidence, baseline_hash, execution_status
-                )
-                VALUES (
-                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                    %s, %s, %s, %s, %s, %s, %s, %s, 'RUNNING'
-                )
-                """,
-                [
-                    (
-                        normalized_scenario_id,
-                        row["draft_id"],
-                        normalized_session_id,
-                        row["contract_id"],
-                        row["change_id"],
-                        row["crisis_field"],
-                        row["business_field"],
-                        row["target_table"],
-                        row["target_record_id"],
-                        row["target_column"],
-                        row["operation"],
-                        row.get("unit"),
-                        Json(_json_safe(row.get("requested_value"))),
-                        Json(_json_safe(row.get("before_value"))),
-                        Json(_json_safe(row.get("after_value"))),
-                        row["source_text"],
-                        row["parse_confidence"],
-                        row["baseline_hash"],
-                    )
-                    for row in audit_rows
-                ],
-            )
     return entry
 
 
@@ -306,20 +326,22 @@ def commit_crisis_pipeline_context(
     *,
     scenario_id: str,
     baseline_session_id: int,
-    scenario_session_id: int,
     finance_pack: FinanceBatchPack,
     risk_pack: RiskBatchPack,
     decision_pack: DecisionBatchOutput,
     pending_approval_count: int = 0,
     validation_reports: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Persist all three packs and the FinanceChange link in one transaction."""
+    """Write the three crisis histories of one baseline row in one transaction.
+
+    A scenario never creates a pipeline session of its own: ``FinanceChange``,
+    ``RiskChange`` and ``DecisionChange`` all belong to the baseline row, so one
+    session id carries both the original packages and every scenario compared
+    against them.
+    """
 
     normalized_scenario_id = _required_text(scenario_id, "scenario_id")
     baseline_id = _positive_session_id(baseline_session_id)
-    downstream_id = _positive_session_id(scenario_session_id)
-    if baseline_id == downstream_id:
-        raise ValueError("scenario_session_id must differ from baseline_session_id")
     if risk_pack.contract_ids != finance_pack.contract_ids:
         raise ValueError("RiskBatchPack contracts do not match FinanceBatchPack")
     returned_ids = [item.contract_id for item in decision_pack.decisions]
@@ -329,7 +351,9 @@ def commit_crisis_pipeline_context(
     with transaction_cursor() as cursor:
         cursor.execute(
             """
-            SELECT "FinanceChange" AS finance_change
+            SELECT "FinanceChange" AS finance_change,
+                   "RiskChange" AS risk_change,
+                   "DecisionChange" AS decision_change
             FROM public.context
             WHERE session_id = %s
             FOR UPDATE
@@ -345,62 +369,71 @@ def commit_crisis_pipeline_context(
         entry = _scenario_entry(document, normalized_scenario_id)
         existing = entry.get("downstream")
         if isinstance(existing, dict) and existing.get("status") == "COMPLETE":
-            if int(existing.get("session_id") or 0) != downstream_id:
-                raise ValueError(
-                    "Crisis scenario is already linked to another pipeline session"
-                )
             return deepcopy(entry)
 
-        cursor.execute(
-            """
-            INSERT INTO public.context (
-                session_id, finance_pack, risk_pack, decision_pack
-            )
-            VALUES (%s, %s::json, %s::json, %s::json)
-            RETURNING session_id
-            """,
-            (
-                downstream_id,
-                finance_pack.model_dump_json(),
-                risk_pack.model_dump_json(),
-                decision_pack.model_dump_json(),
-            ),
-        )
-        inserted = cursor.fetchone()
-        if inserted is None or int(inserted["session_id"]) != downstream_id:
-            raise RuntimeError("Scenario pipeline context insert returned no row")
-
+        completed_at = datetime.now(UTC).isoformat()
         entry["downstream"] = {
-            "session_id": downstream_id,
+            "session_id": baseline_id,
             "status": "COMPLETE",
-            "completed_at": datetime.now(UTC).isoformat(),
+            "completed_at": completed_at,
             "pending_approval_count": max(0, int(pending_approval_count)),
             "validation_reports": _json_safe(validation_reports or []),
-            "persistence": "ATOMIC_FINANCE_RISK_DECISION",
+            "persistence": "BASELINE_ROW_FINANCE_RISK_DECISION_CHANGE",
         }
+
+        risk_document = _upsert_change_entry(
+            _parse_change_document(
+                row.get("risk_change"),
+                "RiskChange",
+                RISK_CHANGE_SCHEMA_VERSION,
+            ),
+            scenario_id=normalized_scenario_id,
+            entry={
+                "scenario_id": normalized_scenario_id,
+                "baseline_session_id": baseline_id,
+                "created_at": completed_at,
+                "status": "COMPLETE",
+                "pack_schema": RISK_PACK_SCHEMA_NAME,
+                "pack": _json_safe(risk_pack),
+            },
+        )
+        decision_document = _upsert_change_entry(
+            _parse_change_document(
+                row.get("decision_change"),
+                "DecisionChange",
+                DECISION_CHANGE_SCHEMA_VERSION,
+            ),
+            scenario_id=normalized_scenario_id,
+            entry={
+                "scenario_id": normalized_scenario_id,
+                "baseline_session_id": baseline_id,
+                "created_at": completed_at,
+                "status": "COMPLETE",
+                "pending_approval_count": max(0, int(pending_approval_count)),
+                "pack_schema": DECISION_PACK_SCHEMA_NAME,
+                "pack": _json_safe(decision_pack),
+            },
+        )
+
         cursor.execute(
             """
             UPDATE public.context
-            SET "FinanceChange" = %s
+            SET "FinanceChange" = %s,
+                "RiskChange" = %s,
+                "DecisionChange" = %s
             WHERE session_id = %s
             RETURNING session_id
             """,
-            (_serialize_document(document), baseline_id),
+            (
+                _serialize_document(document),
+                _serialize_document(risk_document),
+                _serialize_document(decision_document),
+                baseline_id,
+            ),
         )
         updated = cursor.fetchone()
         if updated is None:
-            raise RuntimeError("FinanceChange downstream update returned no row")
-        cursor.execute(
-            """
-            UPDATE planner_private.crisis_change_audit
-            SET execution_status = 'COMPLETE',
-                after_session_id = %s,
-                error_message = NULL,
-                updated_at = now()
-            WHERE scenario_id = %s
-            """,
-            (downstream_id, normalized_scenario_id),
-        )
+            raise RuntimeError("Crisis change update returned no row")
     return deepcopy(entry)
 
 
@@ -408,14 +441,12 @@ def record_crisis_pipeline_failure(
     *,
     scenario_id: str,
     baseline_session_id: int,
-    scenario_session_id: int,
     error_message: str,
 ) -> dict[str, Any]:
     """Record a failed downstream attempt without persisting partial packs."""
 
     normalized_scenario_id = _required_text(scenario_id, "scenario_id")
     baseline_id = _positive_session_id(baseline_session_id)
-    downstream_id = _positive_session_id(scenario_session_id)
     with transaction_cursor() as cursor:
         cursor.execute(
             """
@@ -434,7 +465,7 @@ def record_crisis_pipeline_failure(
         document = _parse_document(row.get("finance_change"))
         entry = _scenario_entry(document, normalized_scenario_id)
         entry["downstream"] = {
-            "session_id": downstream_id,
+            "session_id": baseline_id,
             "status": "FAILED",
             "failed_at": datetime.now(UTC).isoformat(),
             "error": _required_text(error_message, "error_message")[:2000],
@@ -451,21 +482,6 @@ def record_crisis_pipeline_failure(
         )
         if cursor.fetchone() is None:
             raise RuntimeError("FinanceChange failure update returned no row")
-        cursor.execute(
-            """
-            UPDATE planner_private.crisis_change_audit
-            SET execution_status = 'FAILED',
-                after_session_id = %s,
-                error_message = %s,
-                updated_at = now()
-            WHERE scenario_id = %s
-            """,
-            (
-                downstream_id,
-                entry["downstream"]["error"],
-                normalized_scenario_id,
-            ),
-        )
     return deepcopy(entry)
 
 
@@ -493,6 +509,74 @@ def load_crisis_scenario(scenario_id: str) -> dict[str, Any]:
             f"Duplicate Crisis scenario across context rows: {normalized_scenario_id}"
         )
     return matches[0]
+
+
+def load_crisis_scenario_packs(
+    baseline_session_id: int,
+    scenario_id: str,
+) -> dict[str, Any]:
+    """Return the Finance/Risk/Decision packages one scenario produced.
+
+    All three live on the baseline row, so a caller compares "before" against
+    "after" by reading a single session id.
+    """
+
+    normalized_scenario_id = _required_text(scenario_id, "scenario_id")
+    baseline_id = _positive_session_id(baseline_session_id)
+    rows = query_db(
+        """
+        SELECT "FinanceChange" AS finance_change,
+               "RiskChange" AS risk_change,
+               "DecisionChange" AS decision_change
+        FROM public.context
+        WHERE session_id = %s
+        """,
+        (baseline_id,),
+    )
+    if not rows:
+        raise LookupError(f"Pipeline context not found: session_id={baseline_id}")
+    row = rows[0]
+
+    finance_entry = next(
+        (
+            item
+            for item in _parse_document(row.get("finance_change"))["scenarios"]
+            if item["scenario_id"] == normalized_scenario_id
+        ),
+        None,
+    )
+    if finance_entry is None:
+        raise LookupError(f"Crisis scenario not found: {normalized_scenario_id}")
+
+    def pack_of(column: str, value: Any, schema_version: str) -> Any:
+        document = _parse_change_document(value, column, schema_version)
+        entry = next(
+            (
+                item
+                for item in document["scenarios"]
+                if str(item.get("scenario_id")) == normalized_scenario_id
+            ),
+            None,
+        )
+        return entry.get("pack") if entry is not None else None
+
+    return {
+        "scenario_id": normalized_scenario_id,
+        "baseline_session_id": baseline_id,
+        "status": finance_entry.get("status"),
+        "downstream": finance_entry.get("downstream"),
+        "finance_pack": finance_entry.get("finance_pack"),
+        "risk_pack": pack_of(
+            "RiskChange",
+            row.get("risk_change"),
+            RISK_CHANGE_SCHEMA_VERSION,
+        ),
+        "decision_pack": pack_of(
+            "DecisionChange",
+            row.get("decision_change"),
+            DECISION_CHANGE_SCHEMA_VERSION,
+        ),
+    }
 
 
 def load_crisis_scenario_inputs(scenario_id: str) -> dict[str, Any]:
@@ -573,11 +657,16 @@ def list_crisis_scenarios(
 
 __all__ = [
     "commit_crisis_pipeline_context",
+    "DECISION_CHANGE_SCHEMA_VERSION",
+    "DECISION_PACK_SCHEMA_NAME",
     "FINANCE_CHANGE_SCHEMA_VERSION",
     "FINANCE_PACK_SCHEMA_NAME",
+    "RISK_CHANGE_SCHEMA_VERSION",
+    "RISK_PACK_SCHEMA_NAME",
     "list_crisis_scenarios",
     "load_crisis_scenario",
     "load_crisis_scenario_inputs",
+    "load_crisis_scenario_packs",
     "record_crisis_pipeline_failure",
     "save_crisis_scenario",
 ]

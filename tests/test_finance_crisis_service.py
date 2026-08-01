@@ -106,6 +106,7 @@ def _request(
     operation: ChangeOperation = ChangeOperation.INCREASE_PERCENT,
     value: str | int | float = 15,
     unit: str | None = "PERCENT",
+    crisis_field: CrisisField = CrisisField.COST,
 ) -> FinanceCrisisRequest:
     return FinanceCrisisRequest(
         baseline_session_id=82,
@@ -116,6 +117,7 @@ def _request(
             operation=operation,
             value=value,
             unit=unit,
+            crisis_field=crisis_field,
             source_text="Chi phí tăng 15%",
             parse_confidence=0.97,
         ),
@@ -897,7 +899,9 @@ def test_requires_exactly_one_baseline_source() -> None:
         )
 
 
-def test_cost_schema_rejects_another_crisis_field() -> None:
+def test_cost_schema_rejects_an_unsupported_crisis_field() -> None:
+    # deadline_change joined cost/payment as a Finance-applied change; only
+    # scope_change from sheet 17 is still outside this schema.
     with pytest.raises(ValidationError, match="cost_change"):
         FinanceCrisisChange(
             change_id="CHG-002",
@@ -905,5 +909,16 @@ def test_cost_schema_rejects_another_crisis_field() -> None:
             operation=ChangeOperation.ADD,
             value=1,
             unit="VND",
-            crisis_field=CrisisField.DEADLINE,
+            crisis_field=CrisisField.SCOPE,
+        )
+
+
+def test_cost_target_rejects_a_deadline_change() -> None:
+    with pytest.raises(ValueError, match="cost_change"):
+        run_finance_crisis(
+            _request(
+                "cashflow:2026-06:direct_cost",
+                crisis_field=CrisisField.DEADLINE,
+            ),
+            baseline_inputs=_baseline_inputs(),
         )

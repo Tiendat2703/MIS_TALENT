@@ -160,29 +160,10 @@ def _on_run_done(
     exc = task.exception()
     if exc is not None:
         print(f"[pipeline-service] run {session_id} failed: {type(exc).__name__}: {exc}")
-    if scenario is not None:
-        from app.database.crisis_change_audit_store import (
-            update_scenario_execution,
-        )
-
-        async def _update_audit() -> None:
-            try:
-                await asyncio.to_thread(
-                    update_scenario_execution,
-                    scenario,
-                    status="FAILED" if exc is not None else "COMPLETE",
-                    after_session_id=session_id,
-                    error_message=(
-                        f"{type(exc).__name__}: {exc}" if exc is not None else None
-                    ),
-                )
-            except Exception as audit_exc:
-                print(
-                    "[pipeline-service] could not update crisis audit "
-                    f"{scenario}: {type(audit_exc).__name__}: {audit_exc}"
-                )
-
-        asyncio.create_task(_update_audit())
+    if scenario is not None and exc is not None:
+        # Scenario outcomes are recorded in ``context."FinanceChange"``; the
+        # field-level audit table is not part of this pipeline.
+        print(f"[pipeline-service] scenario {scenario} run {session_id} failed")
 
 
 async def run_pipeline_and_wait(

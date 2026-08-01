@@ -191,6 +191,35 @@ def load_finance_pack(session_id: int) -> FinanceBatchPack:
     return load_pipeline_context(session_id).finance_pack
 
 
+def load_latest_baseline_session_id() -> int:
+    """Return the newest completed pipeline run usable as a Crisis baseline.
+
+    Scenario rows written by a Crisis run also carry all three packs, so they
+    are excluded by their Finance provenance: a crisis must always compare
+    against a real pipeline run, never against another scenario.
+    """
+
+    rows = query_db(
+        """
+        SELECT session_id
+        FROM public.context
+        WHERE finance_pack IS NOT NULL
+          AND risk_pack IS NOT NULL
+          AND decision_pack IS NOT NULL
+          AND COALESCE(
+                finance_pack -> 'baseline_metadata' ->> 'source', ''
+              ) <> 'crisis-scenario'
+        ORDER BY session_id DESC
+        LIMIT 1
+        """
+    )
+    if not rows:
+        raise LookupError(
+            "No completed pipeline context is available as a Crisis baseline"
+        )
+    return int(rows[0]["session_id"])
+
+
 def backfill_finance_baseline(
     session_id: int,
     *,
@@ -589,6 +618,7 @@ __all__ = [
     "list_pipeline_contexts",
     "load_decision_inputs",
     "load_finance_pack",
+    "load_latest_baseline_session_id",
     "load_pipeline_context",
     "save_decision_pack",
     "save_risk_pack",

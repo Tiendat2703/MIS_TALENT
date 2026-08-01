@@ -22,6 +22,7 @@ from app.database.crisis_scenario_store import (
     load_crisis_scenario,
     save_crisis_scenario,
 )
+from app.schema.crisis_condition import CrisisConditionOutcome
 from app.schema.crisis_scenario import (
     CrisisBatchScenarioCreateRequest,
     CrisisBatchScenarioEnvelope,
@@ -39,13 +40,21 @@ from app.service.calculation_graph_service import (
     get_impacted_nodes_from_pack,
     parse_calculation_graph_from_context,
 )
+from app.service.crisis_condition_service import (
+    BANK_PRODUCT_SECTION,
+    CREDIT_PROFILE_SECTION,
+    apply_condition_changes,
+    resolve_condition_sections,
+)
 from app.service.finance_crisis_service import (
     recalculate_finance_crisis,
     recalculate_finance_crisis_batch,
 )
+from app.service.credit_profile import load_contract_credit_profiles
 from app.service.finance_scenario_pack_service import (
     build_scenario_finance_pack,
 )
+from app.tools.DecisionAgent.GetBankProduct import load_bank_product_catalog
 from app.tools.writeLogs import verify_finance_baseline_snapshot
 
 
@@ -494,6 +503,43 @@ def create_crisis_batch_scenario(
         raise ValueError(
             "baseline_hash does not match the selected Finance baseline"
         )
+    condition_outcomes: list[CrisisConditionOutcome] = []
+    if request.condition_changes:
+        sections = resolve_condition_sections(
+            baseline_inputs,
+            record.finance_pack.contract_ids,
+            load_products=load_bank_product_catalog,
+            load_profiles=load_contract_credit_profiles,
+        )
+        overridden, condition_outcomes = apply_condition_changes(
+            sections,
+            request.condition_changes,
+        )
+        # The overlay travels inside the scenario snapshot, so Risk, Decision
+        # and every replay of this scenario read the announced conditions.
+        baseline_inputs[BANK_PRODUCT_SECTION] = overridden[
+            BANK_PRODUCT_SECTION
+        ]
+        baseline_inputs[CREDIT_PROFILE_SECTION] = overridden[
+            CREDIT_PROFILE_SECTION
+        ]
+        _append_trace(
+            execution_steps,
+            stage="APPLY_FINANCE_CONDITIONS",
+            component=(
+                "app.service.crisis_condition_service."
+                "apply_condition_changes"
+            ),
+            details={
+                "change_count": len(request.condition_changes),
+                "outcome_count": len(condition_outcomes),
+                "downstream_owner": "DECISION",
+                "outcomes": [
+                    outcome.model_dump(mode="json")
+                    for outcome in condition_outcomes
+                ],
+            },
+        )
     _append_trace(
         execution_steps,
         stage="VERIFY_BASELINE",
@@ -558,7 +604,20 @@ def create_crisis_batch_scenario(
             },
         )
 
-    graph_impact = _merge_graph_impacts(per_change_impacts)
+    graph_impact = (
+        _merge_graph_impacts(per_change_impacts)
+        if per_change_impacts
+        else {
+            # A condition-only scenario seeds no Finance node: it moves terms
+            # the Decision stage reads, so no calculator is required.
+            "graph_id": graph.graph_id,
+            "baseline_session_id": request.baseline_session_id,
+            "changed_nodes": [],
+            "by_change": [],
+            "impacted_nodes": [],
+            "required_calculators": [],
+        }
+    )
     _append_trace(
         execution_steps,
         stage="MERGE_GRAPH_IMPACTS",
@@ -694,6 +753,8 @@ def create_crisis_batch_scenario(
         created_at=datetime.now(UTC),
         baseline_metadata=baseline_metadata,
         changes=request.changes,
+        condition_changes=request.condition_changes,
+        condition_outcomes=condition_outcomes,
         graph_impact=graph_impact,
         finance_result=finance_result,
         calculators_run=finance_result.calculators_run,

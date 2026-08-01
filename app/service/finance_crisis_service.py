@@ -51,6 +51,9 @@ _CASHFLOW_COST_TARGET = re.compile(
 )
 _CONTRACT_PAYMENT_TARGET = re.compile(r"^contract:([^:]+):payment_terms$")
 _INVOICE_DUE_DATE_TARGET = re.compile(r"^invoice:([^:]+):due_date$")
+_ORDER_DUE_DATE_TARGET = re.compile(r"^order:([^:]+):due_date$")
+_CONTRACT_END_DATE_TARGET = re.compile(r"^contract:([^:]+):end_date$")
+_DELIVERY_DATE_KINDS = {"ORDER_DUE_DATE", "CONTRACT_END_DATE"}
 _PERCENT_UNITS = {"%", "PERCENT", "PERCENTAGE", "PCT"}
 _DAY_UNITS = {"DAY", "DAYS"}
 _TEXT_UNITS = {"TEXT"}
@@ -353,6 +356,50 @@ def _resolve_target(
             before_value=before,
         )
 
+    order_due_match = _ORDER_DUE_DATE_TARGET.fullmatch(target_key)
+    if order_due_match:
+        order_id = order_due_match.group(1)
+        orders = _record_list(inputs, "orders")
+        index, order = _unique_record(
+            orders,
+            id_field="order_id",
+            record_id=order_id,
+            collection="orders",
+        )
+        before = _iso_date(
+            order.get("due_date"),
+            label=f"orders[{order_id}].due_date",
+        ).isoformat()
+        return _ResolvedTarget(
+            kind="ORDER_DUE_DATE",
+            record_id=order_id,
+            field="due_date",
+            record_index=index,
+            before_value=before,
+        )
+
+    contract_end_match = _CONTRACT_END_DATE_TARGET.fullmatch(target_key)
+    if contract_end_match:
+        contract_id = contract_end_match.group(1)
+        contracts = _record_list(inputs, "contracts")
+        index, contract = _unique_record(
+            contracts,
+            id_field="contract_id",
+            record_id=contract_id,
+            collection="contracts",
+        )
+        before = _iso_date(
+            contract.get("end_date"),
+            label=f"contracts[{contract_id}].end_date",
+        ).isoformat()
+        return _ResolvedTarget(
+            kind="CONTRACT_END_DATE",
+            record_id=contract_id,
+            field="end_date",
+            record_index=index,
+            before_value=before,
+        )
+
     payment_match = _CONTRACT_PAYMENT_TARGET.fullmatch(target_key)
     if payment_match:
         contract_id = payment_match.group(1)
@@ -379,7 +426,8 @@ def _resolve_target(
     raise ValueError(
         "Unsupported target_key. Expected order:{id}:estimated_cost or "
         "cashflow:{YYYY-MM}:direct_cost or "
-        "invoice:{id}:due_date or contract:{id}:payment_terms"
+        "invoice:{id}:due_date or contract:{id}:payment_terms or "
+        "order:{id}:due_date or contract:{id}:end_date"
     )
 
 
@@ -483,6 +531,42 @@ def _invoice_due_date_recalculation(
     )
 
 
+def _validate_delivery_date_change(
+    change: FinanceCrisisChange,
+    target: _ResolvedTarget,
+) -> str:
+    """Validate a ``deadline_change`` on an order or contract delivery date."""
+
+    if change.crisis_field is not CrisisField.DEADLINE:
+        raise ValueError(
+            f"{target.field} scenario requires crisis_field=deadline_change"
+        )
+    normalized_unit = _unit_key(change.unit)
+    if change.operation is ChangeOperation.SHIFT_DATE:
+        if normalized_unit not in (None, *_DAY_UNITS):
+            raise ValueError(
+                f"{target.field} shift unit must be DAY or DAYS"
+            )
+        return str(
+            apply_change_value(
+                target.before_value,
+                change.operation,
+                change.value,
+                change.unit,
+            )
+        )
+    if change.operation is ChangeOperation.SET:
+        if normalized_unit != "DATE":
+            raise ValueError(f"{target.field} SET unit must be DATE")
+        return _iso_date(
+            change.value,
+            label=f"{target.field} SET value",
+        ).isoformat()
+    raise ValueError(
+        f"{target.field} only supports operation=SHIFT_DATE or SET"
+    )
+
+
 def _validate_change_for_target(
     change: FinanceCrisisChange,
     target: _ResolvedTarget,
@@ -491,6 +575,8 @@ def _validate_change_for_target(
         return _validate_finance_payment_change(change)
     if target.kind == "INVOICE_DUE_DATE":
         return _validate_invoice_due_date_change(change, target)
+    if target.kind in _DELIVERY_DATE_KINDS:
+        return _validate_delivery_date_change(change, target)
     return _validate_finance_cost_change(change)
 
 
@@ -897,6 +983,18 @@ def _plan_batch_changes(
     the final outcome independent from the order of ``request.changes``.
     """
 
+    # A cost delta is spread between an order's start and due month. When the
+    # same batch also moves that due date, the allocation must follow the
+    # scenario schedule instead of the baseline one.
+    scenario_order_due_dates: dict[str, str] = {}
+    for change in request.changes:
+        if _ORDER_DUE_DATE_TARGET.fullmatch(change.target_key) is None:
+            continue
+        due_target = _resolve_target(scenario_inputs, change.target_key)
+        scenario_order_due_dates[due_target.record_id] = (
+            _validate_delivery_date_change(change, due_target)
+        )
+
     planned: list[_PlannedBatchChange] = []
     for change in request.changes:
         target = _resolve_target(scenario_inputs, change.target_key)
@@ -926,6 +1024,25 @@ def _plan_batch_changes(
                     income_by_month={},
                     allocation=None,
                     payment_terms=payment_terms,
+                    invoice_due_date=None,
+                )
+            )
+            continue
+
+        if target.kind in _DELIVERY_DATE_KINDS:
+            # A moved delivery date is Risk & Compliance evidence: it changes
+            # penalty exposure and approval conditions, not the amount or the
+            # month of any cash movement already booked in the snapshot.
+            planned.append(
+                _PlannedBatchChange(
+                    change=change,
+                    target=target,
+                    changed_value=str(validated_value),
+                    delta=None,
+                    cost_by_month={},
+                    income_by_month={},
+                    allocation=None,
+                    payment_terms=None,
                     invoice_due_date=None,
                 )
             )
@@ -976,7 +1093,10 @@ def _plan_batch_changes(
             )[target.record_index]
             active_months = _month_range(
                 order.get("order_date"),
-                order.get("due_date"),
+                scenario_order_due_dates.get(
+                    target.record_id,
+                    order.get("due_date"),
+                ),
             )
             cost_by_month = _split_evenly(delta, active_months)
             in_horizon = round(
@@ -1624,6 +1744,10 @@ def recalculate_finance_crisis_batch(
                 item.target.kind == "INVOICE_DUE_DATE"
                 for item in planned
             ),
+            "delivery_date_change_count": sum(
+                item.target.kind in _DELIVERY_DATE_KINDS
+                for item in planned
+            ),
         },
     )
 
@@ -1722,6 +1846,27 @@ def recalculate_finance_crisis_batch(
                     ),
                 },
             )
+        if item.target.kind in _DELIVERY_DATE_KINDS:
+            _append_calculation_step(
+                calculation_trace,
+                stage="MAP_DELIVERY_DEADLINE",
+                component=(
+                    "app.service.finance_crisis_service."
+                    "_validate_delivery_date_change"
+                ),
+                inputs={
+                    "application_sequence": sequence,
+                    "change_id": item.change.change_id,
+                    "record_id": item.target.record_id,
+                    "field": item.target.field,
+                    "before_date": item.target.before_value,
+                },
+                outputs={
+                    "after_date": item.changed_value,
+                    "cashflow_effect": "NONE",
+                    "downstream_owner": "RISK_AND_DECISION",
+                },
+            )
         if item.invoice_due_date is not None:
             _append_calculation_step(
                 calculation_trace,
@@ -1789,6 +1934,19 @@ def recalculate_finance_crisis_batch(
             invoices[item.target.record_index][
                 item.target.field
             ] = item.changed_value
+
+    delivery_date_plans = [
+        item
+        for item in planned
+        if item.target.kind in _DELIVERY_DATE_KINDS
+    ]
+    for item in delivery_date_plans:
+        collection = (
+            "orders" if item.target.kind == "ORDER_DUE_DATE" else "contracts"
+        )
+        _record_list(scenario_inputs, collection)[item.target.record_index][
+            item.target.field
+        ] = item.changed_value
 
     cost_plans = [
         item
@@ -2003,6 +2161,7 @@ def recalculate_finance_crisis_batch(
                     "ORDER_ESTIMATED_COST",
                     "CONTRACT_PAYMENT_TERMS",
                     "INVOICE_DUE_DATE",
+                    *_DELIVERY_DATE_KINDS,
                 }
                 else _number(
                     scenario_cashflow[item.target.record_id]["direct_cost"],

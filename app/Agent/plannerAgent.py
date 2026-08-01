@@ -147,7 +147,8 @@ def build_planner_agent():
         tools=[],
         handoffs=[],
         model_settings=ModelSettings(
-            temperature=0,
+            # The configured GPT-5 model rejects ``temperature``; determinism
+            # comes from the structured output schema and the prompt instead.
             max_tokens=get_planner_max_output_tokens(),
             extra_args={
                 "service_tier": get_planner_service_tier(),
@@ -191,7 +192,6 @@ def build_planner_execution_agent():
         tools=[create_crisis_scenario],
         handoffs=[],
         model_settings=ModelSettings(
-            temperature=0,
             parallel_tool_calls=False,
             max_tokens=300,
         ),

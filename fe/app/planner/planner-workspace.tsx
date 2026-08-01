@@ -15,12 +15,13 @@ import { API_REQUEST_HEADERS, apiUrl } from "@/lib/api";
 
 type CrisisChange = {
   change_id: string;
-  category: "deadline" | "cost" | "payment" | "funding_need";
+  category: "deadline" | "cost" | "payment" | "finance_condition";
   operation: string;
   value: string | number;
   unit: string;
   scope: string;
   target_record_ids: string[];
+  target_field: string | null;
   source_text: string;
   confidence: number;
 };
@@ -75,7 +76,7 @@ const CATEGORY_LABELS: Record<CrisisChange["category"], string> = {
   deadline: "Thời hạn",
   cost: "Chi phí",
   payment: "Thanh toán",
-  funding_need: "Nhu cầu vốn",
+  finance_condition: "Điều kiện tài trợ",
 };
 
 const OPERATION_LABELS: Record<string, string> = {
@@ -93,7 +94,8 @@ const SCOPE_LABELS: Record<string, string> = {
   SPECIFIC_ORDERS: "Đơn hàng cụ thể",
   UNPAID_INVOICES: "Hóa đơn chưa thanh toán",
   SPECIFIC_INVOICES: "Hóa đơn cụ thể",
-  FUNDING_REQUEST: "Đề nghị cấp vốn",
+  BANK_PRODUCT: "Sản phẩm ngân hàng",
+  CREDIT_PROFILE: "Hồ sơ tín dụng",
 };
 
 const UNIT_LABELS: Record<string, string> = {
@@ -101,9 +103,21 @@ const UNIT_LABELS: Record<string, string> = {
   DATE: "",
   VND: "VND",
   PERCENT: "%",
+  PERCENTAGE_POINTS: "điểm phần trăm",
   SCHEDULE: "",
   MONTHS: "tháng",
   TEXT: "",
+};
+
+const CONDITION_FIELD_LABELS: Record<string, string> = {
+  collateral_ratio: "Tỷ lệ tài sản bảo đảm",
+  annual_rate_or_fee: "Lãi suất hoặc phí năm",
+  processing_fee_rate: "Phí xử lý",
+  minimum_amount: "Hạn mức tối thiểu",
+  requested_amount: "Số tiền đề nghị cấp vốn",
+  tenor: "Kỳ hạn cấp vốn",
+  eligibility_score: "Điểm đủ điều kiện",
+  collateral_or_basis: "Cơ sở bảo đảm",
 };
 
 function getAffectedFields(change: CrisisChange): AffectedField[] {
@@ -134,20 +148,16 @@ function getAffectedFields(change: CrisisChange): AffectedField[] {
         path: "invoice.invoice_amount",
         label: "Giá trị phải thanh toán của hóa đơn",
       }];
-    case "funding_need":
-      if (change.unit === "MONTHS") {
-        return [{ path: "credit_profile.tenor", label: "Kỳ hạn cấp vốn" }];
-      }
-      if (change.unit === "TEXT") {
-        return [{
-          path: "credit_profile.request_type",
-          label: "Loại nhu cầu cấp vốn",
-        }];
-      }
+    case "finance_condition": {
+      const field = change.target_field ?? "";
+      const source = change.scope === "BANK_PRODUCT"
+        ? "bank_product"
+        : "credit_profile";
       return [{
-        path: "credit_profile.requested_amount",
-        label: "Số tiền đề nghị cấp vốn",
+        path: `${source}.${field}`,
+        label: CONDITION_FIELD_LABELS[field] ?? field,
       }];
+    }
   }
 }
 
@@ -288,9 +298,9 @@ export function PlannerWorkspace() {
           id: crypto.randomUUID(),
           role: "assistant",
           content: (
-            `Đã hoàn tất ${confirmed.scenario_id}: baseline session ` +
-            `${confirmed.baseline_session_id}, scenario session ` +
-            `${confirmed.scenario_session_id ?? "không xác định"}.`
+            `Đã hoàn tất ${confirmed.scenario_id} trên session ` +
+            `${confirmed.baseline_session_id}: FinanceChange, RiskChange và ` +
+            "DecisionChange đã được cập nhật."
           ),
         },
       ]);
@@ -583,15 +593,15 @@ export function PlannerWorkspace() {
                 </dd>
               </div>
               <div className="flex justify-between gap-4">
-                <dt className="text-[var(--fin-muted)]">Baseline session</dt>
+                <dt className="text-[var(--fin-muted)]">Session</dt>
                 <dd className="font-mono">
                   {execution.baseline_session_id}
                 </dd>
               </div>
               <div className="flex justify-between gap-4">
-                <dt className="text-[var(--fin-muted)]">Scenario session</dt>
-                <dd className="font-mono">
-                  {execution.scenario_session_id ?? "—"}
+                <dt className="text-[var(--fin-muted)]">Đã ghi</dt>
+                <dd className="text-right">
+                  FinanceChange, RiskChange, DecisionChange
                 </dd>
               </div>
               <div className="flex justify-between gap-4">

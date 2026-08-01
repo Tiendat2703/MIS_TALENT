@@ -13,10 +13,11 @@ Crisis Planner là luồng độc lập để người dùng:
 Khi người dùng xác nhận, backend khóa bản nháp rồi gọi
 `create_crisis_scenario` đúng một lần để tạo FinanceChange bất biến. Kết quả
 chứa một `FinanceBatchPack` scenario và được lưu trong
-`public.context."FinanceChange"`. Risk và Decision tiếp tục chạy trên state cục
-bộ theo `scenario_session_id`; khi cả hai gate PASS, Finance/Risk/Decision pack
-được insert vào một context row trong cùng một transaction. Không bước nào cập
-nhật master data.
+`public.context."FinanceChange"`. Risk và Decision chạy trên state cục bộ của
+chính session baseline; khi cả hai gate PASS, ba package được ghi vào
+`FinanceChange`, `RiskChange` và `DecisionChange` của đúng row đó trong một
+transaction. Scenario không tạo session mới và không bước nào cập nhật master
+data.
 
 ## Thành phần
 
@@ -59,8 +60,6 @@ Migration tạo schema riêng `planner_private`:
 
 - `planner_private.draft`: canonical state, baseline và version.
 - `planner_private.message`: các conversation item theo thứ tự.
-- `planner_private.crisis_change_audit`: một dòng cho mỗi field thực tế bị đổi,
-  gồm table/record/column, before/after, source text và pipeline session mới.
 - Foreign key từ message tới draft dùng `ON DELETE CASCADE`.
 - RLS được bật và không có policy cho client.
 - `anon`, `authenticated` và `service_role` không có quyền trên schema.
@@ -127,8 +126,11 @@ tra kết quả bằng toàn bộ catalog. Cache chỉ đọc và không thay đ
 
 `POST /planner/drafts/{id}/confirm` chỉ nhận draft
 `READY_FOR_CONFIRMATION`, chuyển thành `CONFIRMED`, chặn message tiếp theo và
-chạy FinanceChange. Trong giai đoạn tạm thời, nếu request không có body,
-backend dùng `PLANNER_BASELINE_SESSION_ID`, mặc định là session `92`.
+chạy FinanceChange. Nếu request không có body, backend dùng run pipeline hoàn
+chỉnh mới nhất trong `public.context` làm baseline; các row scenario do Crisis
+sinh ra bị loại trừ nên một crisis luôn so với run thật, không so với scenario
+khác. Đặt `PLANNER_BASELINE_SESSION_ID` khi cần ghim một session cụ thể để
+replay.
 Finance package scenario được lưu trong `public.context."FinanceChange"` của
 baseline; Finance package gốc không bị ghi đè. Risk/Decision dùng package mới
 qua state theo session id, rồi ba package được persist đồng thời. Confirm lần
@@ -267,9 +269,9 @@ hàng hoặc mô tả nghiệp vụ. Panel bên phải hiển thị:
 
 Sau lượt đầu, draft được khóa theo hợp đồng đã nhận diện. Nút **Bản nháp mới**
 reset draft hiện tại nếu người dùng muốn làm việc với hợp đồng khác. Nút
-**Xác nhận và chạy scenario** dùng Finance baseline đã cấu hình, tạo Finance
-package mới, chạy Risk/Decision và hiển thị cả `scenario_id` lẫn
-`scenario_session_id`. Context scenario chỉ được ghi khi đủ cả ba package.
+**Xác nhận và chạy scenario** dùng Finance baseline mới nhất, tạo Finance
+package mới, chạy Risk/Decision rồi hiển thị `scenario_id` cùng session đã ghi.
+Ba cột change chỉ được cập nhật khi đủ cả ba package.
 
 ## Cấu hình và migration
 
@@ -281,7 +283,7 @@ Các biến môi trường:
 | `PLANNER_TIMEOUT_SECONDS` | `12` | Timeout cứng một lượt; mục tiêu warm p95 dưới 3 giây |
 | `PLANNER_CATALOG_TTL_SECONDS` | `300` | Thời gian cache catalog hợp đồng trong process |
 | `PLANNER_CANDIDATE_TOP_K` | `3` | Số contract candidate tối đa gửi vào model |
-| `PLANNER_BASELINE_SESSION_ID` | `92` | Finance baseline tạm dùng khi Confirm không gửi body |
+| `PLANNER_BASELINE_SESSION_ID` | trống | Ghim một Finance baseline; để trống thì Confirm dùng run hoàn chỉnh mới nhất |
 | `PLANNER_MAX_OUTPUT_TOKENS` | `2000` | Output budget riêng của Planner |
 | `PLANNER_SERVICE_TIER` | `default` | `default` hoặc `priority`; cần restart backend khi đổi |
 | `SUPABASE_PASSWORD` hoặc `SUPABASE_DB_PASSWORD` | Bắt buộc | Mật khẩu Postgres |

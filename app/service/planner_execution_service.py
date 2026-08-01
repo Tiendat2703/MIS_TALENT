@@ -13,7 +13,6 @@ from app.database import planner_store
 from app.database.context_store import (
     PipelineContextRecord,
     activate_staged_pipeline_context,
-    allocate_session_id,
     discard_staged_pipeline_context,
     get_staged_pipeline_context,
     load_pipeline_context,
@@ -22,6 +21,7 @@ from app.database.context_store import (
 from app.database.crisis_scenario_store import (
     commit_crisis_pipeline_context,
     load_crisis_scenario,
+    load_crisis_scenario_packs,
     record_crisis_pipeline_failure,
 )
 from app.schema.crisis_scenario import CrisisBatchScenarioCreateRequest
@@ -34,6 +34,7 @@ from app.service import crisis_scenario_service
 from app.service.calculation_graph_service import (
     parse_calculation_graph_from_context,
 )
+from app.service.scenario_overrides import activate_scenario_overrides
 from app.service.planner.crisis_adapter import (
     build_planner_crisis_request,
 )
@@ -207,24 +208,32 @@ def _existing_result(
     downstream = entry.get("downstream")
     if not isinstance(downstream, dict) or downstream.get("status") != "COMPLETE":
         return None
-    scenario_session_id = int(downstream.get("session_id") or 0)
-    if scenario_session_id <= 0:
-        raise ValueError(
-            "existing Planner scenario has invalid downstream session_id"
+    baseline_session_id = prepared.request.baseline_session_id
+    packs = load_crisis_scenario_packs(baseline_session_id, prepared.scenario_id)
+    completed_session_id = baseline_session_id
+    if packs.get("risk_pack") is None or packs.get("decision_pack") is None:
+        # Scenarios completed before Risk/Decision moved onto the baseline row
+        # still own a separate pipeline session. Keep them replayable.
+        legacy_session_id = int(downstream.get("session_id") or 0)
+        legacy_context = (
+            load_pipeline_context(legacy_session_id)
+            if legacy_session_id > 0 and legacy_session_id != baseline_session_id
+            else None
         )
-    downstream_context = load_pipeline_context(scenario_session_id)
-    if (
-        downstream_context.risk_pack is None
-        or downstream_context.decision_pack is None
-    ):
-        raise ValueError(
-            "completed Planner scenario is missing Risk/Decision packages"
-        )
+        if (
+            legacy_context is None
+            or legacy_context.risk_pack is None
+            or legacy_context.decision_pack is None
+        ):
+            raise ValueError(
+                "completed Planner scenario is missing Risk/Decision packages"
+            )
+        completed_session_id = legacy_session_id
     return PlannerScenarioExecutionResult(
         draft_id=prepared.draft.output.draft_id,
         scenario_id=prepared.scenario_id,
-        baseline_session_id=prepared.request.baseline_session_id,
-        scenario_session_id=scenario_session_id,
+        baseline_session_id=baseline_session_id,
+        scenario_session_id=completed_session_id,
         status="COMPLETE",
         graph_id=prepared.graph_id,
         calculators_run=[str(value) for value in calculators],
@@ -233,7 +242,7 @@ def _existing_result(
 
 def _existing_finance_pack(
     prepared: _PreparedExecution,
-) -> tuple[FinanceBatchPack, list[str], int | None] | None:
+) -> tuple[FinanceBatchPack, list[str]] | None:
     """Return a previously persisted FinanceChange for downstream retry."""
 
     entry = _load_existing(prepared.scenario_id)
@@ -247,7 +256,6 @@ def _existing_finance_pack(
         return (
             FinanceBatchPack.model_validate(entry["finance_pack"]),
             list(completed.calculators_run),
-            completed.scenario_session_id,
         )
     result_payload = entry["result_payload"]
     finance_pack = FinanceBatchPack.model_validate(
@@ -256,17 +264,7 @@ def _existing_finance_pack(
     calculators = result_payload.get("calculators_run")
     if not isinstance(calculators, list) or not calculators:
         calculators = result_payload["finance_result"].get("calculators_run")
-    downstream = entry.get("downstream")
-    retry_session_id = (
-        int(downstream.get("session_id") or 0)
-        if isinstance(downstream, dict)
-        else 0
-    )
-    return (
-        finance_pack,
-        [str(value) for value in calculators],
-        retry_session_id if retry_session_id > 0 else None,
-    )
+    return finance_pack, [str(value) for value in calculators]
 
 
 async def validate_planner_draft_execution(
@@ -352,13 +350,14 @@ async def execute_confirmed_planner_draft(
             persisted_finance = (
                 envelope.finance_pack,
                 list(envelope.calculators_run),
-                None,
             )
 
-    finance_pack, calculators_run, retry_session_id = persisted_finance
-    scenario_session_id = retry_session_id or await asyncio.to_thread(
-        allocate_session_id
-    )
+    finance_pack, calculators_run = persisted_finance
+    # A scenario reuses its baseline session id: Risk and Decision run against
+    # the staged scenario packages in memory, and the results are written back
+    # as RiskChange/DecisionChange on that same row.
+    scenario_session_id = baseline_session_id
+    await asyncio.to_thread(discard_staged_pipeline_context, scenario_session_id)
     await asyncio.to_thread(
         stage_pipeline_context,
         scenario_session_id,
@@ -377,7 +376,15 @@ async def execute_confirmed_planner_draft(
             run_validated_downstream_pipeline,
         )
 
-        with activate_staged_pipeline_context(scenario_session_id):
+        scenario_inputs = finance_pack.baseline_inputs
+        with (
+            activate_staged_pipeline_context(scenario_session_id),
+            activate_scenario_overrides(
+                bank_products=scenario_inputs.get("bank_products"),
+                orders=scenario_inputs.get("orders"),
+                contracts=scenario_inputs.get("contracts"),
+            ),
+        ):
             downstream_result = await run_validated_downstream_pipeline(
                 session_id=scenario_session_id,
                 scenario_id=prepared.scenario_id,
@@ -398,7 +405,6 @@ async def execute_confirmed_planner_draft(
                 commit_crisis_pipeline_context,
                 scenario_id=prepared.scenario_id,
                 baseline_session_id=baseline_session_id,
-                scenario_session_id=scenario_session_id,
                 finance_pack=staged.finance_pack,
                 risk_pack=staged.risk_pack,
                 decision_pack=staged.decision_pack,
@@ -416,7 +422,6 @@ async def execute_confirmed_planner_draft(
                 record_crisis_pipeline_failure,
                 scenario_id=prepared.scenario_id,
                 baseline_session_id=baseline_session_id,
-                scenario_session_id=scenario_session_id,
                 error_message=f"{type(exc).__name__}: {exc}",
             )
         except Exception as persistence_exc:
@@ -426,7 +431,9 @@ async def execute_confirmed_planner_draft(
                 f"{type(persistence_exc).__name__}: {persistence_exc}"
             )
         raise
-    else:
+    finally:
+        # The buffer is keyed by the baseline session id, so it must never
+        # outlive this run even when the downstream pipeline fails.
         discard_staged_pipeline_context(scenario_session_id)
 
     return PlannerScenarioExecutionResult(

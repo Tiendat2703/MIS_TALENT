@@ -593,6 +593,14 @@ def _evaluate_finance_rule(
         else None
     )
     target = target_evidence.value if target_evidence is not None else literal_target
+    # A comparison side resolved from a finance field carries real business data and
+    # must leave through the same 20_DATA_CLASS masker as the observed side. A literal
+    # threshold parsed from 13_RISK_RULES is published policy, so it stays readable.
+    masked_target = (
+        masker.mask_field_value(literal_target, target)
+        if target_evidence is not None
+        else (str(target) if target is not None else None)
+    )
 
     missing_fields = list(observed_evidence.missing_fields)
     if observed is None and not missing_fields:
@@ -639,7 +647,7 @@ def _evaluate_finance_rule(
                 observed_evidence.observed_metrics,
             ),
             comparison_operator=comparison_operator,
-            comparison_value=str(target) if target is not None else None,
+            comparison_value=masked_target,
             message=observed_evidence.message,
         )
 
@@ -664,7 +672,7 @@ def _evaluate_finance_rule(
                 observed_evidence.observed_metrics,
             ),
             comparison_operator=comparison_operator,
-            comparison_value=str(target),
+            comparison_value=masked_target,
             message="The observed and comparison values are not comparable.",
         )
 
@@ -691,7 +699,7 @@ def _evaluate_finance_rule(
             observed_metric=metric,
             observed_value=str(masked_observed),
             comparison_operator=comparison_operator,
-            comparison_value=str(target),
+            comparison_value=str(masked_target),
             human_approval_required=_approval_action(rule.required_action),
         ))
     return RuleEvaluation(
@@ -712,7 +720,7 @@ def _evaluate_finance_rule(
             observed_evidence.observed_metrics,
         ),
         comparison_operator=comparison_operator,
-        comparison_value=str(target),
+        comparison_value=masked_target,
         message=(
             f"{observed_evidence.message} The governed evidence satisfies the rule condition."
             if triggered

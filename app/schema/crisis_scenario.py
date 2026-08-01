@@ -7,6 +7,10 @@ from typing import Any, Literal
 
 from pydantic import Field, model_validator
 
+from app.schema.crisis_condition import (
+    CrisisConditionChange,
+    CrisisConditionOutcome,
+)
 from app.schema.finance_crisis import (
     FinanceCrisisBatchResult,
     FinanceCrisisChange,
@@ -36,7 +40,10 @@ class CrisisBatchScenarioCreateRequest(StrictModel):
     scenario_id: str | None = Field(default=None, min_length=1)
     baseline_session_id: int = Field(gt=0)
     graph_id: str = Field(min_length=1)
-    changes: list[FinanceCrisisChange] = Field(min_length=1)
+    # A Crisis Card may carry only finance_condition_change lines, which move
+    # Decision terms without touching any Finance calculator input.
+    changes: list[FinanceCrisisChange] = Field(default_factory=list)
+    condition_changes: list[CrisisConditionChange] = Field(default_factory=list)
     allow_stacked_cost_effects: bool = False
     max_depth: int = Field(default=6, ge=1, le=12)
     draft_id: str | None = Field(default=None, min_length=1)
@@ -45,7 +52,13 @@ class CrisisBatchScenarioCreateRequest(StrictModel):
 
     @model_validator(mode="after")
     def validate_unique_changes(self) -> "CrisisBatchScenarioCreateRequest":
+        if not self.changes and not self.condition_changes:
+            raise ValueError("Crisis scenario requires at least one change")
+
         change_ids = [change.change_id for change in self.changes]
+        change_ids.extend(
+            change.change_id for change in self.condition_changes
+        )
         if len(change_ids) != len(set(change_ids)):
             raise ValueError("Finance crisis batch contains duplicate change_id values")
 
@@ -94,7 +107,11 @@ class CrisisBatchScenarioEnvelope(StrictModel):
     graph_id: str = Field(min_length=1)
     created_at: datetime
     baseline_metadata: dict[str, Any]
-    changes: list[FinanceCrisisChange] = Field(min_length=1)
+    changes: list[FinanceCrisisChange] = Field(default_factory=list)
+    condition_changes: list[CrisisConditionChange] = Field(default_factory=list)
+    condition_outcomes: list[CrisisConditionOutcome] = Field(
+        default_factory=list
+    )
     graph_impact: dict[str, Any]
     finance_result: FinanceCrisisBatchResult
     calculators_run: list[str] = Field(min_length=1)
@@ -106,6 +123,8 @@ class CrisisBatchScenarioEnvelope(StrictModel):
 __all__ = [
     "CrisisBatchScenarioCreateRequest",
     "CrisisBatchScenarioEnvelope",
+    "CrisisConditionChange",
+    "CrisisConditionOutcome",
     "CrisisImpactRequest",
     "CrisisExecution",
     "CrisisScenarioCreateRequest",

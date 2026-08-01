@@ -297,7 +297,9 @@ def test_load_scenario_inputs_accepts_pack_and_rejects_divergence(
         crisis_scenario_store.load_crisis_scenario_inputs("CRISIS-001")
 
 
-def test_scenario_and_field_audits_share_one_transaction(monkeypatch) -> None:
+def test_saving_a_scenario_touches_only_the_context_row(monkeypatch) -> None:
+    """The field-level audit table is not part of the Crisis write path."""
+
     cursor = _Cursor([
         {"finance_change": None},
         {"session_id": 82},
@@ -314,34 +316,16 @@ def test_scenario_and_field_audits_share_one_transaction(monkeypatch) -> None:
         graph_id="PLANNER-draft-001-v1",
         request_payload={"draft_id": "draft-001"},
         result_payload={"scenario_inputs": {"orders": []}},
-        audit_rows=[{
-            "draft_id": "draft-001",
-            "contract_id": "CON-005",
-            "change_id": "change-1",
-            "crisis_field": "deadline_change",
-            "business_field": "deadline",
-            "target_table": "orders",
-            "target_record_id": "ORD-007",
-            "target_column": "due_date",
-            "operation": "DELAY_BY",
-            "unit": "DAYS",
-            "requested_value": 10,
-            "before_value": "2026-09-15",
-            "after_value": "2026-09-25",
-            "source_text": "Delay 10 days",
-            "parse_confidence": 0.99,
-            "baseline_hash": "sha256:test",
-        }],
     )
 
-    assert len(cursor.batch_executions) == 1
-    query, rows = cursor.batch_executions[0]
-    assert "planner_private.crisis_change_audit" in query
-    assert rows[0][0] == "CRISIS-001"
-    assert rows[0][8:10] == ("ORD-007", "due_date")
+    assert cursor.batch_executions == []
+    assert all(
+        "crisis_change_audit" not in query
+        for query, _params in cursor.executions
+    )
 
 
-def test_commit_pipeline_writes_all_packs_and_scenario_link_atomically(
+def test_commit_writes_all_three_change_columns_on_the_baseline_row(
     monkeypatch,
 ) -> None:
     context = _context_record()
@@ -355,8 +339,11 @@ def test_commit_pipeline_writes_all_packs_and_scenario_link_atomically(
         }],
     }
     cursor = _Cursor([
-        {"finance_change": json.dumps(document)},
-        {"session_id": 901},
+        {
+            "finance_change": json.dumps(document),
+            "risk_change": None,
+            "decision_change": None,
+        },
         {"session_id": 82},
     ])
     monkeypatch.setattr(
@@ -368,7 +355,6 @@ def test_commit_pipeline_writes_all_packs_and_scenario_link_atomically(
     entry = crisis_scenario_store.commit_crisis_pipeline_context(
         scenario_id="CRISIS-001",
         baseline_session_id=82,
-        scenario_session_id=901,
         finance_pack=context.finance_pack,
         risk_pack=context.risk_pack,
         decision_pack=context.decision_pack,
@@ -376,15 +362,90 @@ def test_commit_pipeline_writes_all_packs_and_scenario_link_atomically(
         validation_reports=[{"stage": "risk", "verdict": "PASS"}],
     )
 
-    insert_query, insert_params = cursor.executions[1]
-    assert "INSERT INTO public.context" in insert_query
-    assert "finance_pack, risk_pack, decision_pack" in insert_query
-    assert insert_params[0] == 901
-    assert all(isinstance(value, str) for value in insert_params[1:])
-    saved_document = json.loads(cursor.executions[2][1][0])
-    downstream = saved_document["scenarios"][0]["downstream"]
-    assert downstream["session_id"] == 901
+    # No scenario session row is created; one row carries every history.
+    assert len(cursor.executions) == 2
+    assert all(
+        "INSERT INTO public.context" not in query
+        for query, _params in cursor.executions
+    )
+    update_query, update_params = cursor.executions[1]
+    assert '"FinanceChange" = %s' in update_query
+    assert '"RiskChange" = %s' in update_query
+    assert '"DecisionChange" = %s' in update_query
+    assert update_params[3] == 82
+
+    finance_document = json.loads(update_params[0])
+    downstream = finance_document["scenarios"][0]["downstream"]
+    assert downstream["session_id"] == 82
     assert downstream["status"] == "COMPLETE"
-    assert downstream["persistence"] == "ATOMIC_FINANCE_RISK_DECISION"
+    assert (
+        downstream["persistence"]
+        == "BASELINE_ROW_FINANCE_RISK_DECISION_CHANGE"
+    )
     assert entry["downstream"] == downstream
-    assert "crisis_change_audit" in cursor.executions[3][0]
+
+    risk_document = json.loads(update_params[1])
+    assert risk_document["schema_version"] == "risk-change-v1"
+    assert risk_document["latest_scenario_id"] == "CRISIS-001"
+    risk_entry = risk_document["scenarios"][0]
+    assert risk_entry["pack_schema"] == "RiskBatchPack"
+    assert risk_entry["pack"]["contract_ids"] == ["CON-005"]
+
+    decision_document = json.loads(update_params[2])
+    assert decision_document["schema_version"] == "decision-change-v1"
+    decision_entry = decision_document["scenarios"][0]
+    assert decision_entry["pack_schema"] == "DecisionBatchOutput"
+    assert decision_entry["pending_approval_count"] == 1
+    assert [
+        item["contract_id"] for item in decision_entry["pack"]["decisions"]
+    ] == ["CON-005"]
+
+
+def test_commit_replaces_the_same_scenario_instead_of_duplicating_it(
+    monkeypatch,
+) -> None:
+    context = _context_record()
+    document = {
+        "schema_version": "finance-change-v1",
+        "latest_scenario_id": "CRISIS-002",
+        "scenarios": [{
+            "scenario_id": "CRISIS-002",
+            "baseline_session_id": 82,
+            "status": "COMPLETE",
+        }],
+    }
+    previous_risk = {
+        "schema_version": "risk-change-v1",
+        "latest_scenario_id": "CRISIS-001",
+        "scenarios": [
+            {"scenario_id": "CRISIS-001", "pack": {"contract_ids": ["CON-001"]}},
+            {"scenario_id": "CRISIS-002", "pack": {"stale": True}},
+        ],
+    }
+    cursor = _Cursor([
+        {
+            "finance_change": json.dumps(document),
+            "risk_change": json.dumps(previous_risk),
+            "decision_change": None,
+        },
+        {"session_id": 82},
+    ])
+    monkeypatch.setattr(
+        crisis_scenario_store,
+        "transaction_cursor",
+        _transaction(cursor),
+    )
+
+    crisis_scenario_store.commit_crisis_pipeline_context(
+        scenario_id="CRISIS-002",
+        baseline_session_id=82,
+        finance_pack=context.finance_pack,
+        risk_pack=context.risk_pack,
+        decision_pack=context.decision_pack,
+    )
+
+    risk_document = json.loads(cursor.executions[1][1][1])
+    ids = [item["scenario_id"] for item in risk_document["scenarios"]]
+    assert ids == ["CRISIS-001", "CRISIS-002"]
+    assert risk_document["scenarios"][1]["pack"]["contract_ids"] == ["CON-005"]
+    assert risk_document["latest_scenario_id"] == "CRISIS-002"

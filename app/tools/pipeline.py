@@ -29,10 +29,31 @@ def _require_session(context: AppContext, session_id: int) -> None:
         )
 
 
+def _as_reference_date(value: str | date | None) -> date | None:
+    """Normalize the run's as-of date before Risk compares it to due dates.
+
+    ``AppContext.reference_date`` is transported as an ISO string, while the
+    risk rules subtract it from ``orders.due_date``. Passing the raw string
+    through makes ``delivery_delay_days`` raise on the first unfinished order.
+    """
+
+    if value is None or isinstance(value, date):
+        return value
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return date.fromisoformat(text)
+    except ValueError as exc:
+        raise ValueError(
+            f"reference_date must be an ISO date, received {value!r}"
+        ) from exc
+
+
 def _risk_source_from_run_data(
     data: dict,
     finance_pack,
-    reference_date: str | None,
+    reference_date: str | date | None,
 ) -> dict:
     bank_fields = set(BankTransaction.model_fields)
     order_fields = set(OrderRecord.model_fields)
@@ -65,7 +86,7 @@ def _risk_source_from_run_data(
         "bank_transactions": contract_bank_rows,
         "portfolio_bank_transactions": bank_rows,
         "orders": orders,
-        "reference_date": reference_date,
+        "reference_date": _as_reference_date(reference_date),
     }
 
 

@@ -10,12 +10,23 @@ import {
   FileText,
   RefreshCw,
   Search,
-  ShieldCheck,
   Sparkles,
   X,
 } from "lucide-react";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { API_BASE_URL, API_REQUEST_HEADERS, apiUrl } from "@/lib/api";
+import { buildScenarioDashboardModel } from "./scenario-dashboard-adapters";
+import { DashboardCompareView } from "./dashboard-compare-view";
+import { DashboardSingleView } from "./dashboard-single-view";
+import { DashboardViewSwitcher } from "./dashboard-view-switcher";
+import type {
+  CrisisScenarioSummary,
+  DashboardViewMode,
+  PackSet,
+  RunPackResponse,
+  ScenarioComparisonResponse,
+} from "./scenario-dashboard-types";
 
 type ApprovalStatus = "pending" | "approved" | "review" | "rejected";
 type RiskLevel = "low" | "medium" | "high" | "critical";
@@ -295,6 +306,20 @@ type RunDetailPayload = {
   decisions?: RunDecisionDetail[];
   risk_pack?: { packs?: RunRiskDetail[] } | null;
 };
+
+function dashboardViewMode(value: string | null): DashboardViewMode {
+  return value === "after" || value === "compare" ? value : "before";
+}
+
+async function fetchJson<T>(path: string, signal: AbortSignal): Promise<T> {
+  const response = await fetch(apiUrl(path), {
+    signal,
+    cache: "no-store",
+    headers: API_REQUEST_HEADERS,
+  });
+  if (!response.ok) throw new Error(`API returned ${response.status}`);
+  return response.json() as Promise<T>;
+}
 
 const optionLabels: Record<string, string> = {
   APPROVE: "Nên duyệt",
@@ -666,38 +691,6 @@ function RiskBadge({ level }: { level: RiskLevel }) {
   return <span className={`rounded border px-2 py-1 text-[10px] font-semibold ${styles[level]}`}>{riskLabels[level]}</span>;
 }
 
-function RuleStatusBadge({ status }: { status: string }) {
-  const normalized = status.toUpperCase();
-  const isTriggered = normalized === "TRIGGERED";
-  const needsEvidence = normalized === "INSUFFICIENT_EVIDENCE";
-  const label = isTriggered
-    ? "Có rủi ro"
-    : needsEvidence
-      ? "Cần thêm dữ liệu"
-      : "Không dính rule";
-  const styles = isTriggered
-    ? "border-red-400/30 bg-red-400/[0.12] text-red-200"
-    : needsEvidence
-      ? "border-amber-300/25 bg-amber-300/[0.09] text-amber-100"
-      : "border-emerald-400/25 bg-emerald-400/[0.09] text-emerald-200";
-
-  return (
-    <span className={`inline-flex shrink-0 items-center gap-1.5 rounded-md border px-2 py-1 text-[10px] font-semibold ${styles}`}>
-      <span
-        className={`size-1.5 rounded-full ${
-          isTriggered
-            ? "bg-red-300"
-            : needsEvidence
-              ? "bg-amber-200"
-              : "bg-emerald-300"
-        }`}
-        aria-hidden="true"
-      />
-      {label}
-    </span>
-  );
-}
-
 function Metric({
   icon: Icon,
   label,
@@ -721,173 +714,6 @@ function Metric({
   );
 }
 
-const severityOrder: Array<RiskLevel | "none"> = ["critical", "high", "medium", "low", "none"];
-const severityLabels: Record<RiskLevel | "none", string> = {
-  critical: "Critical",
-  high: "High",
-  medium: "Medium",
-  low: "Low",
-  none: "Không kích hoạt",
-};
-function EnterpriseRiskChart({ contracts }: { contracts: ContractRecord[] }) {
-  const portfolioSource = useMemo(
-    () => contracts
-      .filter((contract) => (
-        contract.agentRisk.available
-        && (
-          contract.agentRisk.portfolioRisks.length > 0
-          || contract.agentRisk.portfolioAlerts.length > 0
-        )
-      ))
-      .sort((left, right) => (right.runId ?? 0) - (left.runId ?? 0))[0] ?? null,
-    [contracts],
-  );
-  const portfolioRisk = portfolioSource?.agentRisk;
-  const portfolioEvaluations = portfolioRisk?.portfolioRisks ?? [];
-  const totalRulesEvaluated = portfolioEvaluations.length;
-  const triggeredRules = portfolioEvaluations.filter((risk) => risk.status === "TRIGGERED");
-  const totalRulesTriggered = triggeredRules.length;
-  const insufficientEvidenceRuleCount = portfolioEvaluations.filter((risk) => (
-    risk.status === "INSUFFICIENT_EVIDENCE" || risk.status === "RULE_CONFIGURATION_ERROR"
-  )).length;
-  const notTriggeredCount = portfolioEvaluations.filter((risk) => (
-    risk.status === "NOT_TRIGGERED"
-    || risk.status === "NOT_APPLICABLE"
-    || risk.status === "RULE_INACTIVE"
-  )).length;
-  const activeAlerts = (portfolioRisk?.portfolioAlerts ?? []).slice(0, 3);
-  const totalAlertsDetected = portfolioRisk?.portfolioAlerts.length ?? 0;
-  const evidenceGapCount = insufficientEvidenceRuleCount;
-  const highestSeverity = portfolioRisk?.highestPortfolioRiskLevel
-    ?? severityOrder.find((level) => level !== "none" && triggeredRules.some((risk) => risk.severity === level))
-    ?? "none";
-  const evaluationStatuses = [
-    { label: "Triggered", value: totalRulesTriggered, color: "bg-red-400" },
-    { label: "Thiếu bằng chứng", value: insufficientEvidenceRuleCount, color: "bg-amber-200" },
-    { label: "Không kích hoạt", value: notTriggeredCount, color: "bg-emerald-300" },
-  ];
-
-  return (
-    <section className="h-full overflow-hidden rounded-xl border border-[var(--fin-soft-border)] bg-[var(--fin-surface)]">
-      <header className="flex items-start justify-between gap-4 border-b border-[var(--fin-soft-border)] px-5 py-5">
-        <div>
-          <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-emerald-300">Portfolio scope</p>
-          <h3 className="mt-2 text-base font-semibold tracking-[-0.025em] text-[var(--fin-text)]">Rủi ro toàn hệ thống</h3>
-          <p className="mt-1 max-w-sm text-xs leading-5 text-[var(--fin-muted)]">Chỉ hiển thị rủi ro cấp doanh nghiệp, không quy trách nhiệm cho hợp đồng đang chọn.</p>
-        </div>
-        <div className="shrink-0 text-right">
-          <p className="text-[10px] text-[var(--fin-muted)]">Highest severity</p>
-          <span className={`mt-2 inline-flex rounded-md px-2 py-1 font-mono text-[11px] font-semibold ${
-            highestSeverity === "critical" ? "border border-red-500/40 bg-red-500/20 text-red-200"
-              : highestSeverity === "high" ? "border border-red-400/30 bg-red-400/[0.12] text-red-300"
-                : highestSeverity === "medium" ? "bg-amber-200/10 text-amber-100"
-                  : "bg-emerald-300/10 text-emerald-200"
-          }`}>{severityLabels[highestSeverity].toUpperCase()}</span>
-        </div>
-      </header>
-
-      <div className="p-5">
-        {!portfolioSource ? (
-          <div className="flex min-h-72 flex-col items-center justify-center rounded-lg border border-dashed border-[var(--fin-soft-border)] px-5 text-center">
-            <AlertTriangle className="size-5 text-[var(--fin-muted)]" strokeWidth={1.6} aria-hidden="true" />
-            <p className="mt-4 text-xs font-semibold text-[var(--fin-text)]">Chưa có rủi ro cấp doanh nghiệp</p>
-            <p className="mt-1 max-w-xs text-[11px] leading-5 text-[var(--fin-muted)]">Business health sẽ cập nhật khi Risk Agent trả rule hoặc alert có scope PORTFOLIO.</p>
-          </div>
-        ) : (
-          <>
-            {portfolioRisk?.portfolioApprovalRequired && (
-              <div className="flex items-center justify-between gap-3 rounded-lg border border-red-400/25 bg-red-400/[0.075] px-3.5 py-3 shadow-[inset_3px_0_0_rgba(248,113,113,.8)]">
-                <div className="flex items-center gap-2.5">
-                  <AlertTriangle className="size-3.5 text-red-300" strokeWidth={1.8} aria-hidden="true" />
-                  <div>
-                    <p className="text-[10px] font-semibold text-red-200">Cần phê duyệt cấp doanh nghiệp</p>
-                    <p className="mt-0.5 text-[10px] text-[var(--fin-muted)]">Có giao dịch portfolio cần người có thẩm quyền xem xét.</p>
-                  </div>
-                </div>
-                <span className="font-mono text-[10px] font-semibold text-red-200">PORTFOLIO</span>
-              </div>
-            )}
-
-            <section className="mt-5">
-              <div className="flex items-center justify-between gap-3">
-                <p className="text-[10px] font-semibold uppercase tracking-[0.1em] text-[var(--fin-muted)]">Kết quả đánh giá rule</p>
-                <span className="font-mono text-[10px] text-[var(--fin-muted)]">{totalRulesEvaluated} evaluations</span>
-              </div>
-              <div className="mt-3 flex h-3 overflow-hidden rounded-sm bg-white/[0.05]" role="img" aria-label="Kết quả đánh giá các risk rules">
-                {evaluationStatuses.map((status) => status.value > 0 && (
-                  <span
-                    key={status.label}
-                    className={status.color}
-                    style={{ width: `${(status.value / Math.max(totalRulesEvaluated, 1)) * 100}%` }}
-                    title={`${status.label}: ${status.value}`}
-                  />
-                ))}
-              </div>
-              <div className="mt-3 grid grid-cols-3 gap-2">
-                {evaluationStatuses.map((status) => (
-                  <div key={status.label}>
-                    <p className="flex items-center gap-1.5 text-[9px] leading-4 text-[var(--fin-muted)]"><span className={`size-1.5 shrink-0 rounded-full ${status.color}`} />{status.label}</p>
-                    <p className="mt-1 font-mono text-sm font-semibold text-[var(--fin-text)]">{status.value}</p>
-                  </div>
-                ))}
-              </div>
-            </section>
-
-            <section className="mt-5 border-t border-[var(--fin-soft-border)] pt-5">
-              <div className="flex items-center justify-between gap-3">
-                <p className="text-[10px] font-semibold uppercase tracking-[0.1em] text-[var(--fin-muted)]">Alerts detected</p>
-                <span className="font-mono text-[10px] text-[var(--fin-muted)]">{totalAlertsDetected}</span>
-              </div>
-              {activeAlerts.length > 0 ? (
-                <div className="mt-3 space-y-2">
-                  {activeAlerts.map((alert) => (
-                    <article key={alert.alertId} className="rounded-lg border border-red-400/20 bg-red-400/[0.045] p-3.5 shadow-[inset_3px_0_0_rgba(248,113,113,.72)]">
-                      <div className="flex items-start justify-between gap-3">
-                        <div>
-                          <p className="font-mono text-[9px] font-semibold text-red-300">{alert.alertId}</p>
-                          <h4 className="mt-1 text-xs font-semibold text-[var(--fin-text)]">{alert.alertType}</h4>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          {alert.riskScore != null && <span className="font-mono text-[10px] text-[var(--fin-muted)]">score {alert.riskScore}</span>}
-                          <RiskBadge level={alert.severity} />
-                        </div>
-                      </div>
-                      <p className="mt-2 text-[10px] leading-4 text-[var(--fin-muted)]">{alert.description}</p>
-                      {alert.recommendedAction && <p className="mt-2 border-l border-red-400/45 pl-2 text-[10px] leading-4 text-[var(--fin-text)]">{alert.recommendedAction}</p>}
-                    </article>
-                  ))}
-                </div>
-              ) : (
-                <p className="mt-3 text-[10px] text-[var(--fin-muted)]">Risk Agent không trả về alert nào.</p>
-              )}
-            </section>
-
-            <section className="mt-5 border-t border-[var(--fin-soft-border)] pt-5">
-              <div className="flex items-center justify-between gap-3">
-                <p className="text-[10px] font-semibold uppercase tracking-[0.1em] text-[var(--fin-muted)]">Triggered rules</p>
-                <span className="font-mono text-[10px] text-[var(--fin-muted)]">{totalRulesTriggered}</span>
-              </div>
-              {triggeredRules.map((rule) => (
-                <div key={rule.title} className="mt-3 grid grid-cols-[auto_1fr] gap-3">
-                  <span className="h-fit rounded-md border border-red-400/25 bg-red-400/[0.08] px-2 py-1 font-mono text-[9px] font-semibold text-red-300">{rule.title}</span>
-                  <div>
-                    <p className="text-[10px] leading-4 text-[var(--fin-muted)]">{rule.description}</p>
-                  </div>
-                </div>
-              ))}
-            </section>
-
-            <footer className="mt-5 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--fin-soft-border)] pt-4 text-[9px] text-[var(--fin-muted)]">
-              <span>{evidenceGapCount} evidence gaps</span>
-              <span>Nguồn: RiskPack portfolio{portfolioSource.runId ? `, run ${portfolioSource.runId}` : ""}</span>
-            </footer>
-          </>
-        )}
-      </div>
-    </section>
-  );
-}
-
 type PendingApprovalRequest = {
   approvalId: string;
   contractId: string;
@@ -901,18 +727,6 @@ type PendingApprovalRequest = {
   arguments: Record<string, unknown>;
 };
 
-type PrecheckRow = {
-  contractId: string;
-  runId?: number;
-  requestType: string;
-  requestedAmount: number | null;
-  eligibleScore: number | null;
-  precheckNote: string | null;
-  approvalStatus: boolean;
-  requiresFounderConfirmation: boolean;
-  request?: PendingApprovalRequest;
-};
-
 const requestTypeLabels: Record<string, string> = {
   PERFORMANCE_BOND: "Bảo lãnh thực hiện",
   TRADE_FINANCE: "Tài trợ thương mại / L/C",
@@ -920,16 +734,16 @@ const requestTypeLabels: Record<string, string> = {
   RECEIVABLE_FINANCING: "Tài trợ khoản phải thu",
 };
 
-function BankPrecheckApprovals({
-  contracts,
-  pendingRequests,
+function BankPrecheckGate({
+  contract,
+  pendingRequest,
   isLoadingRequests,
   onResult,
   onRequestResolved,
   connectionIssue,
 }: {
-  contracts: ContractRecord[];
-  pendingRequests: Record<string, PendingApprovalRequest>;
+  contract: ContractRecord;
+  pendingRequest?: PendingApprovalRequest;
   isLoadingRequests: boolean;
   onResult: (contractId: string, result: {
     eligibleScore: number | null;
@@ -939,59 +753,35 @@ function BankPrecheckApprovals({
   onRequestResolved: (contractId: string) => void;
   connectionIssue: string;
 }) {
-  const [processing, setProcessing] = useState<{ contractId: string; approved: boolean } | null>(null);
-  const [resolutions, setResolutions] = useState<Record<string, "approved" | "rejected">>({});
+  const [processing, setProcessing] = useState(false);
+  const [resolution, setResolution] = useState<"approved" | "rejected" | null>(null);
   const [notice, setNotice] = useState("");
 
-  const rows = useMemo<PrecheckRow[]>(() => {
-    return contracts
-      .filter((contract) => (
-        !isActiveContract(contract)
-        && (
-          contract.bankPrecheck.approvalStatus
-          || contract.bankPrecheck.eligibleScore != null
-          || Boolean(contract.bankPrecheck.precheckNote)
-          || Boolean(pendingRequests[contract.id])
-          || (
-            contract.bankPrecheck.requiresFounderConfirmation
-            && Boolean(contract.bankPrecheck.requestType)
-          )
-        )
-      ))
-      .map((contract) => ({
-        contractId: contract.id,
-        runId: contract.runId,
-        requestType: contract.bankPrecheck.requestType || "BANK_PRECHECK",
-        requestedAmount: contract.bankPrecheck.requestedAmount,
-        eligibleScore: contract.bankPrecheck.eligibleScore
-          ?? pendingRequests[contract.id]?.result?.eligibleScore
-          ?? null,
-        precheckNote: contract.bankPrecheck.precheckNote
-          ?? pendingRequests[contract.id]?.result?.precheckNote
-          ?? null,
-        approvalStatus: contract.bankPrecheck.approvalStatus,
-        requiresFounderConfirmation: contract.bankPrecheck.requiresFounderConfirmation,
-        request: pendingRequests[contract.id],
-      }));
-  }, [contracts, pendingRequests]);
+  const requestType = contract.bankPrecheck.requestType || "BANK_PRECHECK";
+  const requestedAmount = contract.bankPrecheck.requestedAmount;
+  const eligibleScore = contract.bankPrecheck.eligibleScore
+    ?? pendingRequest?.result?.eligibleScore
+    ?? null;
+  const precheckNote = contract.bankPrecheck.precheckNote
+    ?? pendingRequest?.result?.precheckNote
+    ?? null;
+  const approvalStatus = contract.bankPrecheck.approvalStatus;
+  const requestStatus = pendingRequest?.status || "pending";
+  const isCompleted = approvalStatus || resolution === "approved";
+  const isRejected = resolution === "rejected";
+  const isMissingRequestedAmount = requestedAmount == null && !pendingRequest && !isCompleted;
+  const scoreTone = eligibleScore == null
+    ? "bg-white/[0.06]"
+    : eligibleScore >= 0.7 ? "bg-emerald-300" : "bg-red-400";
 
-  const pendingCount = rows.filter((row) => row.request && !row.approvalStatus && !resolutions[row.contractId]).length;
-  const completedCount = rows.filter((row) => row.approvalStatus || resolutions[row.contractId] === "approved").length;
-  const eligibleCount = rows.filter((row) => row.eligibleScore != null && row.eligibleScore >= 0.7).length;
-  const missingAmountCount = rows.filter((row) => (
-    row.requestedAmount == null
-    && !row.request
-    && !row.approvalStatus
-  )).length;
-
-  const submitApproval = async (row: PrecheckRow, approved: boolean) => {
-    if (!row.runId || !row.request?.approvalId) return;
-    setProcessing({ contractId: row.contractId, approved });
+  const submitApproval = async (approved: boolean) => {
+    if (!contract.runId || !pendingRequest?.approvalId) return;
+    setProcessing(true);
     setNotice("");
 
     try {
       const response = await fetch(
-        apiUrl(`/runs/${row.runId}/approvals/${row.request.approvalId}?approved=${approved}`),
+        apiUrl(`/runs/${contract.runId}/approvals/${pendingRequest.approvalId}?approved=${approved}`),
         { method: "POST", headers: API_REQUEST_HEADERS },
       );
       if (!response.ok) {
@@ -1004,7 +794,7 @@ function BankPrecheckApprovals({
       }
       const payload = await response.json();
       const decision = (payload.decision_result?.decisions ?? []).find(
-        (item: { contract_id?: string }) => item.contract_id === row.contractId,
+        (item: { contract_id?: string }) => item.contract_id === contract.id,
       );
       if (!decision) throw new Error("Updated Decision Card is missing");
       const score = normalizeEligibilityScore(
@@ -1017,202 +807,143 @@ function BankPrecheckApprovals({
         throw new Error("Bank precheck did not return score and note");
       }
 
-      onResult(row.contractId, {
+      onResult(contract.id, {
         eligibleScore: score ?? null,
         precheckNote: decision.precheck_note ?? null,
         approvalStatus: approvalExecuted,
       });
-      setResolutions((current) => ({ ...current, [row.contractId]: approved ? "approved" : "rejected" }));
-      onRequestResolved(row.contractId);
+      setResolution(approved ? "approved" : "rejected");
+      onRequestResolved(contract.id);
       setNotice(
         approved
-          ? `Đã chạy bank pre-check cho ${row.contractId} và nhận kết quả mới.`
-          : `Đã từ chối quyền gọi bank pre-check cho ${row.contractId}.`,
+          ? `Đã chạy bank pre-check cho ${contract.id} và nhận kết quả mới.`
+          : `Đã từ chối quyền gọi bank pre-check cho ${contract.id}.`,
       );
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Không thể hoàn tất approval.");
     } finally {
-      setProcessing(null);
+      setProcessing(false);
     }
   };
 
   return (
-    <section className="mt-5 overflow-hidden rounded-xl border border-[var(--fin-soft-border)] bg-[var(--fin-surface)]">
-      <header className="flex flex-col justify-between gap-4 border-b border-[var(--fin-soft-border)] px-5 py-5 lg:flex-row lg:items-start">
-        <div>
-          <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-emerald-300">Human-gated bank API</p>
-          <h3 className="mt-2 text-base font-semibold tracking-[-0.025em] text-[var(--fin-text)]">Nhu cầu tài chính và chấp thuận kiểm tra ngân hàng</h3>
-          <p className="mt-1 max-w-2xl text-xs leading-5 text-[var(--fin-muted)]">
-            Chỉ hồ sơ đã có số tiền đề nghị mới tạo được approval request. Giá trị hợp đồng không được dùng thay cho số tiền vay hoặc bảo lãnh.
+    <div className="mt-4 border-t border-[var(--fin-soft-border)] pt-4">
+      <div className="flex items-center justify-between gap-3">
+        <p className="text-[10px] font-semibold uppercase tracking-[0.1em] text-[var(--fin-muted)]">Human-gated bank API</p>
+        <span className="text-[10px] text-[var(--fin-muted)]">{pendingRequest?.tool || "Decision Agent pre-check"}</span>
+      </div>
+      <p className="mt-1.5 text-[11px] leading-5 text-[var(--fin-muted)]">
+        Chỉ hồ sơ đã có số tiền đề nghị mới tạo được approval request. Giá trị hợp đồng không được dùng thay cho số tiền vay hoặc bảo lãnh.
+      </p>
+
+      <dl className="mt-3 space-y-2.5 text-xs">
+        <div className="flex justify-between gap-4">
+          <dt className="text-[var(--fin-muted)]">Request type</dt>
+          <dd className="text-right font-medium text-[var(--fin-text)]">{requestTypeLabels[requestType] ?? requestType.replaceAll("_", " ")}</dd>
+        </div>
+        <div className="flex justify-between gap-4">
+          <dt className="text-[var(--fin-muted)]">Giá trị đề nghị</dt>
+          <dd className="text-right font-mono text-[var(--fin-text)]">
+            {requestedAmount != null ? formatCompactCurrency(requestedAmount) : "Chưa cung cấp"}
+          </dd>
+        </div>
+      </dl>
+
+      <div className="mt-3">
+        <div className="flex items-baseline justify-between gap-2">
+          <p className="text-[10px] text-[var(--fin-muted)]">Eligibility score</p>
+          {eligibleScore != null && (
+            <span className={`font-mono text-sm font-semibold ${eligibleScore >= 0.7 ? "text-emerald-300" : "text-red-300"}`}>
+              {formatEligibilityScore(eligibleScore)} <span className="text-[9px] font-normal text-[var(--fin-muted)]">/ 1</span>
+            </span>
+          )}
+        </div>
+        {eligibleScore != null ? (
+          <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-white/[0.06]">
+            <div className={`h-full rounded-full ${scoreTone}`} style={{ width: `${eligibleScore * 100}%` }} />
+          </div>
+        ) : (
+          <p className="mt-1 text-[9px] text-[var(--fin-muted)]">
+            {isMissingRequestedAmount ? "Sau khi bổ sung số tiền và duyệt" : "Có sau approval"}
           </p>
-        </div>
-        <div className="grid grid-cols-4 gap-px overflow-hidden rounded-lg border border-[var(--fin-soft-border)] bg-[var(--fin-soft-border)]">
-          {[
-            { label: "Chờ duyệt", value: pendingCount },
-            { label: "Thiếu số tiền", value: missingAmountCount },
-            { label: "Đã kiểm tra", value: completedCount },
-            { label: "Đủ điều kiện", value: eligibleCount },
-          ].map((metric) => (
-            <div key={metric.label} className="min-w-24 bg-[var(--fin-bg)] px-3 py-2.5 text-center">
-              <p className="text-[9px] text-[var(--fin-muted)]">{metric.label}</p>
-              <p className="mt-1 font-mono text-base font-semibold text-[var(--fin-text)]">{metric.value}</p>
-            </div>
-          ))}
-        </div>
-      </header>
+        )}
+      </div>
 
-      {rows.length > 0 ? (
-        <div className="fin-scrollbar max-w-full overflow-x-auto">
-          <table className="w-full min-w-[1080px] border-collapse text-left">
-            <thead>
-              <tr className="border-b border-[var(--fin-soft-border)] bg-white/[0.018] text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--fin-muted)]">
-                <th className="px-5 py-3.5">Contract ID</th>
-                <th className="px-4 py-3.5">Request type</th>
-                <th className="px-4 py-3.5 text-right">Giá trị đề nghị</th>
-                <th className="px-4 py-3.5">Eligibility score</th>
-                <th className="w-[28%] px-4 py-3.5">Pre-check note</th>
-                <th className="px-4 py-3.5">Approval</th>
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((row) => {
-                const isProcessing = processing?.contractId === row.contractId;
-                const requestStatus = row.request?.status || "pending";
-                const resolution = resolutions[row.contractId];
-                const isCompleted = row.approvalStatus || resolution === "approved";
-                const isRejected = resolution === "rejected";
-                const isMissingRequestedAmount = row.requestedAmount == null
-                  && !row.request
-                  && !isCompleted;
-                const scoreTone = row.eligibleScore == null
-                  ? "bg-white/[0.06]"
-                  : row.eligibleScore >= 0.7 ? "bg-emerald-300" : "bg-red-400";
+      <p className={`mt-3 text-[11px] leading-5 ${precheckNote ? "text-[var(--fin-text)]" : "text-[var(--fin-muted)]"}`}>
+        {precheckNote || (
+          isMissingRequestedAmount
+            ? "Chưa thể tạo yêu cầu duyệt: cần bổ sung số tiền vay hoặc bảo lãnh đề nghị."
+            : "Chưa gọi API ngân hàng nên chưa có pre-check note."
+        )}
+      </p>
 
-                return (
-                  <tr key={row.contractId} className="border-b border-[var(--fin-soft-border)]/70 align-top last:border-b-0">
-                    <td className="px-5 py-4">
-                      <p className="font-mono text-xs font-semibold text-emerald-300">{row.contractId}</p>
-                      <p className="mt-1 text-[10px] text-[var(--fin-muted)]">{row.request?.tool || "Decision Agent pre-check"}</p>
-                    </td>
-                    <td className="px-4 py-4">
-                      <p className="text-xs font-medium text-[var(--fin-text)]">{requestTypeLabels[row.requestType] ?? row.requestType.replaceAll("_", " ")}</p>
-                      <p className="mt-1 font-mono text-[10px] text-[var(--fin-muted)]">{row.requestType}</p>
-                    </td>
-                    <td className="px-4 py-4 text-right font-mono text-xs font-semibold text-[var(--fin-text)]">
-                      {row.requestedAmount != null ? formatCompactCurrency(row.requestedAmount) : (
-                        <div>
-                          <span>—</span>
-                          <p className="mt-1 font-sans text-[9px] font-normal text-amber-200/80">Chưa cung cấp</p>
-                        </div>
-                      )}
-                    </td>
-                    <td className="px-4 py-4">
-                      {row.eligibleScore != null ? (
-                        <div className="w-32">
-                          <div className="flex items-baseline justify-between gap-2">
-                            <span className={`font-mono text-lg font-semibold ${row.eligibleScore >= 0.7 ? "text-emerald-300" : "text-red-300"}`}>{formatEligibilityScore(row.eligibleScore)}</span>
-                            <span className="text-[9px] text-[var(--fin-muted)]">/ 1</span>
-                          </div>
-                          <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-white/[0.06]">
-                            <div className={`h-full rounded-full ${scoreTone}`} style={{ width: `${row.eligibleScore * 100}%` }} />
-                          </div>
-                        </div>
-                      ) : (
-                        <div>
-                          <span className="font-mono text-sm text-[var(--fin-muted)]">—</span>
-                          <p className="mt-1 text-[9px] text-[var(--fin-muted)]">
-                            {isMissingRequestedAmount ? "Sau khi bổ sung số tiền và duyệt" : "Có sau approval"}
-                          </p>
-                        </div>
-                      )}
-                    </td>
-                    <td className="px-4 py-4">
-                      <p className={`text-[11px] leading-5 ${row.precheckNote ? "text-[var(--fin-text)]" : "text-[var(--fin-muted)]"}`}>
-                        {row.precheckNote || (
-                          isMissingRequestedAmount
-                            ? "Chưa thể tạo yêu cầu duyệt: cần bổ sung số tiền vay hoặc bảo lãnh đề nghị."
-                            : "Chưa gọi API ngân hàng nên chưa có pre-check note."
-                        )}
-                      </p>
-                    </td>
-                    <td className="px-4 py-4">
-                      {isCompleted ? (
-                        <span className="inline-flex items-center gap-1.5 rounded-md border border-emerald-400/20 bg-emerald-400/[0.08] px-2.5 py-1.5 text-[10px] font-semibold text-emerald-300">
-                          <Check className="size-3" aria-hidden="true" /> Đã kiểm tra
-                        </span>
-                      ) : isRejected ? (
-                        <span className="inline-flex items-center gap-1.5 rounded-md border border-red-400/25 bg-red-400/[0.08] px-2.5 py-1.5 text-[10px] font-semibold text-red-300">
-                          <X className="size-3" aria-hidden="true" /> Đã từ chối
-                        </span>
-                      ) : isMissingRequestedAmount ? (
-                        <span className="inline-flex items-center gap-1.5 rounded-md border border-amber-300/25 bg-amber-300/[0.08] px-2.5 py-1.5 text-[10px] font-semibold text-amber-100">
-                          <AlertTriangle className="size-3" aria-hidden="true" /> Cần nhập số tiền
-                        </span>
-                      ) : row.request && requestStatus === "executing" ? (
-                        <span className="inline-flex items-center gap-1.5 text-[10px] text-amber-200">
-                          <RefreshCw className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" /> Đang chạy pre-check…
-                        </span>
-                      ) : row.request ? (
-                        <div className="flex items-center gap-2">
-                          {requestStatus === "pending" && (
-                            <button
-                              type="button"
-                              onClick={() => void submitApproval(row, false)}
-                              disabled={isProcessing}
-                              className="min-h-9 rounded-lg border border-red-400/20 px-3 text-[10px] font-semibold text-red-300 transition hover:bg-red-400/[0.08] active:translate-y-px disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-300/60"
-                            >
-                              Từ chối
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => void submitApproval(row, requestStatus !== "rejected")}
-                            disabled={isProcessing}
-                            className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-emerald-300 px-3 text-[10px] font-bold text-[#07110c] transition hover:bg-emerald-200 active:translate-y-px disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-200"
-                          >
-                            {isProcessing ? <RefreshCw className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : <Check className="size-3" aria-hidden="true" />}
-                            {isProcessing
-                              ? "Đang xử lý…"
-                              : requestStatus === "executed"
-                                ? "Áp dụng kết quả"
-                                : requestStatus === "failed"
-                                  ? "Thử lại pre-check"
-                                  : requestStatus === "rejected"
-                                    ? "Áp dụng từ chối"
-                                    : requestStatus === "approved"
-                                      ? "Tiếp tục pre-check"
-                                      : "Duyệt & kiểm tra"}
-                          </button>
-                        </div>
-                      ) : (
-                        <span className="inline-flex items-center gap-1.5 text-[10px] text-[var(--fin-muted)]">
-                          <Clock3 className="size-3" aria-hidden="true" /> {isLoadingRequests ? "Đang tải…" : "Chưa tạo request"}
-                        </span>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      ) : (
-        <div className="flex min-h-52 flex-col items-center justify-center px-5 text-center">
-          <ShieldCheck className="size-5 text-[var(--fin-muted)]" strokeWidth={1.7} aria-hidden="true" />
-          <p className="mt-4 text-xs font-semibold text-[var(--fin-text)]">Không có bank pre-check đang chờ</p>
-          <p className="mt-1 text-[10px] text-[var(--fin-muted)]">Decision Agent chưa tạo approval request cho danh mục hiện tại.</p>
-        </div>
-      )}
+      <div className="mt-3">
+        {isCompleted ? (
+          <span className="inline-flex items-center gap-1.5 rounded-md border border-emerald-400/20 bg-emerald-400/[0.08] px-2.5 py-1.5 text-[10px] font-semibold text-emerald-300">
+            <Check className="size-3" aria-hidden="true" /> Đã kiểm tra
+          </span>
+        ) : isRejected ? (
+          <span className="inline-flex items-center gap-1.5 rounded-md border border-red-400/25 bg-red-400/[0.08] px-2.5 py-1.5 text-[10px] font-semibold text-red-300">
+            <X className="size-3" aria-hidden="true" /> Đã từ chối
+          </span>
+        ) : isMissingRequestedAmount ? (
+          <span className="inline-flex items-center gap-1.5 rounded-md border border-amber-300/25 bg-amber-300/[0.08] px-2.5 py-1.5 text-[10px] font-semibold text-amber-100">
+            <AlertTriangle className="size-3" aria-hidden="true" /> Cần nhập số tiền
+          </span>
+        ) : pendingRequest && requestStatus === "executing" ? (
+          <span className="inline-flex items-center gap-1.5 text-[10px] text-amber-200">
+            <RefreshCw className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" /> Đang chạy pre-check…
+          </span>
+        ) : pendingRequest ? (
+          <div className="flex items-center gap-2">
+            {requestStatus === "pending" && (
+              <button
+                type="button"
+                onClick={() => void submitApproval(false)}
+                disabled={processing}
+                className="min-h-9 rounded-lg border border-red-400/20 px-3 text-[10px] font-semibold text-red-300 transition hover:bg-red-400/[0.08] active:translate-y-px disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-300/60"
+              >
+                Từ chối
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void submitApproval(requestStatus !== "rejected")}
+              disabled={processing}
+              className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-emerald-300 px-3 text-[10px] font-bold text-[#07110c] transition hover:bg-emerald-200 active:translate-y-px disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-200"
+            >
+              {processing ? <RefreshCw className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : <Check className="size-3" aria-hidden="true" />}
+              {processing
+                ? "Đang xử lý…"
+                : requestStatus === "executed"
+                  ? "Áp dụng kết quả"
+                  : requestStatus === "failed"
+                    ? "Thử lại pre-check"
+                    : requestStatus === "rejected"
+                      ? "Áp dụng từ chối"
+                      : requestStatus === "approved"
+                        ? "Tiếp tục pre-check"
+                        : "Duyệt & kiểm tra"}
+            </button>
+          </div>
+        ) : (
+          <span className="inline-flex items-center gap-1.5 text-[10px] text-[var(--fin-muted)]">
+            <Clock3 className="size-3" aria-hidden="true" /> {isLoadingRequests ? "Đang tải…" : "Chưa tạo request"}
+          </span>
+        )}
+      </div>
 
-      <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--fin-soft-border)] px-5 py-3 text-[9px] text-[var(--fin-muted)]" aria-live="polite">
-        <span>{notice || connectionIssue || "Approval chỉ cấp quyền cho đúng tool và arguments đã lưu trong StateStore."}</span>
-        <span>Nguồn: /dashboard</span>
-      </footer>
-    </section>
+      <p className="mt-3 text-[10px] text-[var(--fin-muted)]" aria-live="polite">
+        {notice || connectionIssue || "Approval chỉ cấp quyền cho đúng tool và arguments đã lưu trong StateStore."}
+      </p>
+    </div>
   );
 }
 
 export function ContractApprovalWorkspace() {
+  const router = useRouter();
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
   const [contracts, setContracts] = useState<ContractRecord[]>([]);
   const [pendingRequests, setPendingRequests] = useState<Record<string, PendingApprovalRequest>>({});
   const [selectedId, setSelectedId] = useState("");
@@ -1224,8 +955,31 @@ export function ContractApprovalWorkspace() {
   const [actionState, setActionState] = useState<"idle" | "saving">("idle");
   const [notice, setNotice] = useState("");
   const [detailRefreshVersion, setDetailRefreshVersion] = useState(0);
+  const [baselinePacks, setBaselinePacks] = useState<PackSet | null>(null);
+  const [scenarios, setScenarios] = useState<CrisisScenarioSummary[]>([]);
+  const [comparison, setComparison] = useState<ScenarioComparisonResponse | null>(null);
+  const [scenarioLoading, setScenarioLoading] = useState(false);
+  const [comparisonLoading, setComparisonLoading] = useState(false);
+  const [scenarioIssue, setScenarioIssue] = useState("");
   const detailGenerationRef = useRef(0);
   const detailCacheRef = useRef<Map<number, RunDetailPayload>>(new Map());
+
+  const viewMode = dashboardViewMode(searchParams.get("view"));
+  const selectedScenarioId = searchParams.get("scenario")?.trim() ?? "";
+
+  const updateDashboardUrl = useCallback((
+    updates: Record<string, string | number | null>,
+    replace = false,
+  ) => {
+    const params = new URLSearchParams(searchParams.toString());
+    Object.entries(updates).forEach(([key, value]) => {
+      if (value === null || value === "") params.delete(key);
+      else params.set(key, String(value));
+    });
+    const target = `${pathname}${params.size ? `?${params.toString()}` : ""}`;
+    if (replace) router.replace(target, { scroll: false });
+    else router.push(target, { scroll: false });
+  }, [pathname, router, searchParams]);
 
   const selectedForDetail = contracts.find((item) => item.id === selectedId);
   const selectedRunId = selectedForDetail?.runId;
@@ -1286,6 +1040,74 @@ export function ContractApprovalWorkspace() {
     void hydrateContracts();
     return () => controller.abort();
   }, [loadContracts]);
+
+  useEffect(() => {
+    if (!contracts.length) return;
+    const requestedContract = searchParams.get("contract");
+    const requestedRun = Number(searchParams.get("run"));
+    const urlSelection = (
+      (requestedContract && contracts.find((item) => item.id === requestedContract))
+      || (Number.isInteger(requestedRun) && requestedRun > 0
+        ? contracts.find((item) => item.runId === requestedRun)
+        : undefined)
+    );
+    if (!urlSelection || urlSelection.id === selectedId) return;
+    const timeout = window.setTimeout(() => setSelectedId(urlSelection.id), 0);
+    return () => window.clearTimeout(timeout);
+  }, [contracts, searchParams, selectedId]);
+
+  useEffect(() => {
+    if (!selectedRunId) return;
+    const controller = new AbortController();
+    void Promise.resolve().then(() => {
+      setScenarioLoading(true);
+      setScenarioIssue("");
+      return Promise.all([
+        fetchJson<RunPackResponse>(`/runs/${selectedRunId}`, controller.signal),
+        fetchJson<CrisisScenarioSummary[]>(`/runs/${selectedRunId}/crisis-scenarios`, controller.signal),
+      ]);
+    }).then(([baseline, availableScenarios]) => {
+        setBaselinePacks({
+          finance_pack: baseline.finance_pack,
+          risk_pack: baseline.risk_pack,
+          decision_pack: baseline.decision_pack,
+        });
+        setScenarios(availableScenarios);
+      }).catch((error) => {
+        if ((error as Error).name === "AbortError") return;
+        setBaselinePacks(null);
+        setScenarios([]);
+        setScenarioIssue(error instanceof Error ? `Không tải được baseline/scenario: ${error.message}` : "Không tải được baseline/scenario.");
+      }).finally(() => {
+        if (!controller.signal.aborted) setScenarioLoading(false);
+      });
+    return () => controller.abort();
+  }, [detailRefreshVersion, selectedRunId]);
+
+  useEffect(() => {
+    if (!selectedScenarioId || !selectedRunId) return;
+    const controller = new AbortController();
+    void Promise.resolve().then(() => {
+      setComparisonLoading(true);
+      setScenarioIssue("");
+      return fetchJson<ScenarioComparisonResponse>(
+        `/crisis/scenarios/${encodeURIComponent(selectedScenarioId)}/comparison`,
+        controller.signal,
+      );
+    }).then((payload) => {
+        if (payload.baseline_session_id !== selectedRunId) {
+          throw new Error(`Scenario thuộc baseline session ${payload.baseline_session_id}, không phải ${selectedRunId}`);
+        }
+        setComparison(payload);
+      }).catch((error) => {
+        if ((error as Error).name === "AbortError") return;
+        setComparison(null);
+        setScenarioIssue(error instanceof Error ? `Không tải được comparison: ${error.message}` : "Không tải được comparison.");
+      }).finally(() => {
+        if (!controller.signal.aborted) setComparisonLoading(false);
+      });
+    return () => controller.abort();
+  }, [detailRefreshVersion, selectedRunId, selectedScenarioId]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -1545,6 +1367,75 @@ export function ContractApprovalWorkspace() {
     value: contracts.reduce((sum, item) => sum + (item.amount ?? 0), 0),
   }), [contracts]);
 
+  const approvalReference = useMemo(() => selected
+    ? pendingRequests[selected.id]
+      ? {
+          approvalId: pendingRequests[selected.id].approvalId,
+          status: pendingRequests[selected.id].status,
+        }
+      : null
+    : null, [pendingRequests, selected]);
+  const beforeModel = useMemo(() => buildScenarioDashboardModel({
+    packs: comparison?.before ?? baselinePacks,
+    contractId: selected?.id ?? "",
+    label: "Before",
+    approval: selectedScenarioId ? null : approvalReference,
+  }), [approvalReference, baselinePacks, comparison?.before, selected?.id, selectedScenarioId]);
+  const afterModel = useMemo(() => buildScenarioDashboardModel({
+    packs: comparison?.after ?? null,
+    contractId: selected?.id ?? "",
+    label: "After",
+    approval: approvalReference,
+  }), [approvalReference, comparison?.after, selected?.id]);
+  const selectedScenario = scenarios.find((item) => item.scenario_id === selectedScenarioId);
+  const scenarioComplete = (
+    (comparison?.status ?? selectedScenario?.status)?.toUpperCase() === "COMPLETE"
+  );
+  const afterPacksComplete = Boolean(
+    comparison?.after.finance_pack
+    && comparison.after.risk_pack
+    && comparison.after.decision_pack
+  );
+  const afterEnabled = Boolean(
+    selectedScenarioId
+    && scenarioComplete
+    && afterPacksComplete
+    && afterModel.available
+  );
+  const effectiveViewMode: DashboardViewMode = viewMode !== "before" && !afterEnabled
+    ? "before"
+    : viewMode;
+
+  const selectContract = (contract: ContractRecord) => {
+    setSelectedId(contract.id);
+    setNotice("");
+    updateDashboardUrl({
+      contract: contract.id,
+      run: contract.runId ?? null,
+      scenario: null,
+      view: "before",
+    });
+  };
+
+  const selectScenario = (scenarioId: string) => {
+    updateDashboardUrl({
+      run: selected?.runId ?? null,
+      contract: selected?.id ?? null,
+      scenario: scenarioId || null,
+      view: scenarioId ? viewMode : "before",
+    });
+  };
+
+  const selectViewMode = (mode: DashboardViewMode) => {
+    if (mode !== "before" && !afterEnabled) return;
+    updateDashboardUrl({
+      run: selected?.runId ?? null,
+      contract: selected?.id ?? null,
+      scenario: selectedScenarioId || null,
+      view: mode,
+    });
+  };
+
   const updateBankPrecheckResult = (
     contractId: string,
     result: { eligibleScore: number | null; precheckNote: string | null; approvalStatus: boolean },
@@ -1576,7 +1467,7 @@ export function ContractApprovalWorkspace() {
     setNotice("");
     setContracts((current) => current.map((item) => item.id === selected.id ? { ...item, status } : item));
     const actionLabel = status === "approved" ? "duyệt" : status === "rejected" ? "từ chối" : "chuyển sang xem xét";
-    setNotice(`Đã ${actionLabel} ${selected.id} trong hàng chờ hợp đồng. Quyền gọi API ngân hàng được quản lý riêng ở bảng Bank pre-check bên dưới.`);
+    setNotice(`Đã ${actionLabel} ${selected.id} trong hàng chờ hợp đồng. Quyền gọi API ngân hàng được quản lý riêng ở mục Human gate API.`);
     setActionState("idle");
   };
 
@@ -1608,6 +1499,116 @@ export function ContractApprovalWorkspace() {
       </div>
     );
   }
+
+  const bankGate = !selectedIsActive ? (
+    <BankPrecheckGate
+      contract={selected}
+      pendingRequest={pendingRequests[selected.id]}
+      isLoadingRequests={isRefreshing}
+      onResult={updateBankPrecheckResult}
+      onRequestResolved={resolvePendingRequest}
+      connectionIssue={apiConnectionIssue || approvalDataIssue}
+    />
+  ) : null;
+
+  const decisionIdentitySlot = (
+    <div className="mt-4 border-t border-[var(--fin-soft-border)] pt-4">
+      <div className="min-w-0">
+        <p className="font-mono text-[11px] font-semibold text-emerald-300">{selected.id}</p>
+        <h2 className="mt-2 text-pretty text-base font-semibold leading-6 tracking-[-0.03em] text-[var(--fin-text)]">{selected.title}</h2>
+        <p className="mt-1.5 text-xs text-[var(--fin-muted)]">{selected.counterparty}</p>
+      </div>
+      <div className="mt-4 grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-[var(--fin-soft-border)] bg-[var(--fin-soft-border)]">
+        <div className="bg-[var(--fin-bg)] p-3">
+          <p className="text-[10px] text-[var(--fin-muted)]">Giá trị</p>
+          <p className="mt-1 font-mono text-xs font-semibold text-[var(--fin-text)]">{formatCompactCurrency(selected.amount)}</p>
+        </div>
+        <div className="bg-[var(--fin-bg)] p-3">
+          <p className="text-[10px] text-[var(--fin-muted)]">Mức rủi ro</p>
+          <div className="mt-1">
+            {selected.agentRisk.available ? <RiskBadge level={selected.riskLevel} /> : <span className="text-[10px] font-medium text-[var(--fin-muted)]">Chờ Risk Agent</span>}
+          </div>
+        </div>
+      </div>
+      {!selectedIsActive && selected.bankPrecheck.requestType && selected.bankPrecheck.requestedAmount == null && (
+        <div className="mt-4 rounded-lg border border-amber-300/25 bg-amber-300/[0.07] p-3.5">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-amber-200" strokeWidth={1.8} aria-hidden="true" />
+            <div>
+              <p className="text-[10px] font-semibold text-amber-100">Chưa có yêu cầu duyệt ngân hàng</p>
+              <p className="mt-1 text-[10px] leading-4 text-[var(--fin-muted)]">
+                {formatCompactCurrency(selected.amount)} là giá trị hợp đồng, không phải số tiền vay hoặc bảo lãnh đề nghị. Cần bổ sung số tiền đề nghị trước khi Decision Agent có thể tạo approval request.
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+
+  const decisionInfoSlot = (
+    <section className="mt-6 border-t border-[var(--fin-soft-border)] pt-5">
+      <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-[var(--fin-muted)]">Thông tin đã nhập</p>
+      <dl className="mt-3 space-y-2.5 text-[11px]">
+        <div className="flex items-start justify-between gap-4"><dt className="text-[var(--fin-muted)]">Loại hợp đồng</dt><dd className="text-right font-medium text-[var(--fin-text)]">{selected.contractType}</dd></div>
+        <div className="flex items-start justify-between gap-4"><dt className="text-[var(--fin-muted)]">Thanh toán</dt><dd className="max-w-[13rem] text-right font-medium leading-4 text-[var(--fin-text)]">{selected.paymentTerms}</dd></div>
+        <div className="flex items-start justify-between gap-4"><dt className="text-[var(--fin-muted)]">Phụ trách</dt><dd className="text-right font-medium text-[var(--fin-text)]">{selected.owner}</dd></div>
+        <div className="flex items-start justify-between gap-4"><dt className="text-[var(--fin-muted)]">Thời hạn</dt><dd className="text-right font-mono text-[var(--fin-text)]">{formatDate(selected.startDate)} — {formatDate(selected.endDate)}</dd></div>
+      </dl>
+      <p className="mt-3 rounded-lg bg-[var(--fin-bg)] p-3 text-[11px] leading-5 text-[var(--fin-muted)]">{selected.summary}</p>
+    </section>
+  );
+
+  const decisionActionsSlot = (
+    <footer className="mt-6 border-t border-[var(--fin-soft-border)] pt-5">
+      {selectedIsActive ? (
+        <div className="flex items-start gap-3 rounded-lg border border-sky-300/20 bg-sky-300/[0.07] p-3">
+          <Eye className="mt-0.5 size-4 shrink-0 text-sky-200" aria-hidden="true" />
+          <div className="min-w-0">
+            <p className="text-[11px] font-semibold text-sky-100">Hợp đồng đang hoạt động · không cần phê duyệt lại</p>
+            <p className="mt-1 text-[10px] leading-4 text-[var(--fin-muted)]">Khu vực này chỉ cung cấp insight tài chính, vận hành, AI và rủi ro lấy từ dữ liệu hợp đồng.</p>
+          </div>
+        </div>
+      ) : (
+        <div className="grid grid-cols-3 gap-2">
+          <button
+            type="button"
+            onClick={() => void applyDecision("rejected")}
+            disabled={actionState === "saving"}
+            className="inline-flex min-h-10 items-center justify-center gap-1.5 rounded-lg border border-rose-300/15 bg-rose-300/[0.04] px-2 text-[11px] font-semibold text-rose-200 transition duration-200 hover:bg-rose-300/[0.09] active:translate-y-px disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-300/60"
+          >
+            <X className="size-3.5" aria-hidden="true" /> Từ chối
+          </button>
+          <button
+            type="button"
+            onClick={() => void applyDecision("review")}
+            disabled={actionState === "saving"}
+            className="inline-flex min-h-10 items-center justify-center gap-1.5 rounded-lg border border-amber-300/15 bg-amber-300/[0.04] px-2 text-[11px] font-semibold text-amber-100 transition duration-200 hover:bg-amber-300/[0.09] active:translate-y-px disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/60"
+          >
+            <Eye className="size-3.5" aria-hidden="true" /> Xem xét
+          </button>
+          <button
+            type="button"
+            onClick={() => void applyDecision("approved")}
+            disabled={actionState === "saving"}
+            className="inline-flex min-h-10 items-center justify-center gap-1.5 rounded-lg bg-emerald-300 px-2 text-[11px] font-bold text-[#07110c] transition duration-200 hover:bg-emerald-200 active:translate-y-px disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-200 focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--fin-bg)]"
+          >
+            <Check className="size-3.5" aria-hidden="true" /> Phê duyệt
+          </button>
+        </div>
+      )}
+      <div className={`${selectedIsActive ? "mt-2" : "mt-3"} flex items-center justify-between gap-3 text-[10px] text-[var(--fin-muted)]`} aria-live="polite">
+        <span className="line-clamp-2">
+          {selectedIsActive
+            ? "Insight only · không phát sinh quyết định phê duyệt"
+            : notice || `Trạng thái hiện tại: ${statusLabels[selected.status]}`}
+        </span>
+        <a href={`/agent?contract=${selected.id}`} className="inline-flex shrink-0 items-center gap-1 font-semibold text-emerald-300 transition hover:text-emerald-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300/60">
+          Mở pipeline <ArrowUpRight className="size-3" aria-hidden="true" />
+        </a>
+      </div>
+    </footer>
+  );
 
   return (
     <div className="mx-auto w-full max-w-[1600px]">
@@ -1646,7 +1647,7 @@ export function ContractApprovalWorkspace() {
         <Metric icon={AlertTriangle} label="Rủi ro cao" value={String(counts.highRisk).padStart(2, "0")} note="High hoặc critical" />
       </section>
 
-      <div className="mt-5 grid min-w-0 gap-5 2xl:grid-cols-[minmax(0,1fr)_29rem]">
+      <div className="mt-5">
         <section className="min-w-0 overflow-hidden rounded-xl border border-[var(--fin-soft-border)] bg-[var(--fin-surface)]">
           <header className="border-b border-[var(--fin-soft-border)] px-4 py-4 sm:px-5">
             <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
@@ -1717,12 +1718,11 @@ export function ContractApprovalWorkspace() {
                   return (
                     <tr
                       key={item.id}
-                      onClick={() => { setSelectedId(item.id); setNotice(""); }}
+                      onClick={() => selectContract(item)}
                       onKeyDown={(event) => {
                         if (event.key === "Enter" || event.key === " ") {
                           event.preventDefault();
-                          setSelectedId(item.id);
-                          setNotice("");
+                          selectContract(item);
                         }
                       }}
                       tabIndex={0}
@@ -1788,238 +1788,45 @@ export function ContractApprovalWorkspace() {
             </div>
           )}
 
-          <footer className="flex items-center justify-between border-t border-[var(--fin-soft-border)] px-5 py-3 text-[10px] text-[var(--fin-muted)]">
+          <footer className="flex items-center border-t border-[var(--fin-soft-border)] px-5 py-3 text-[10px] text-[var(--fin-muted)]">
             <span>Hiển thị {filteredContracts.length} / {contracts.length} hợp đồng</span>
-            <span className="font-mono">LATEST_ONLY · TRUE</span>
           </footer>
         </section>
 
-        <aside className="min-w-0 self-start overflow-hidden rounded-xl border border-[var(--fin-soft-border)] bg-[var(--fin-surface)] 2xl:sticky 2xl:top-5">
-          <header className="border-b border-[var(--fin-soft-border)] p-5">
-            <div className="flex items-start justify-between gap-4">
-              <div className="min-w-0">
-                <p className="font-mono text-[11px] font-semibold text-emerald-300">{selected.id}</p>
-                <h2 className="mt-2 text-pretty text-lg font-semibold leading-6 tracking-[-0.035em] text-[var(--fin-text)]">{selected.title}</h2>
-                <p className="mt-1.5 text-xs text-[var(--fin-muted)]">{selected.counterparty}</p>
-              </div>
-              <span className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-emerald-400/20 bg-emerald-400/[0.08] text-emerald-300">
-                <Sparkles className="size-4" strokeWidth={1.8} aria-hidden="true" />
-              </span>
-            </div>
-
-            <div className="mt-5 grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-[var(--fin-soft-border)] bg-[var(--fin-soft-border)]">
-              <div className="bg-[var(--fin-bg)] p-3">
-                <p className="text-[10px] text-[var(--fin-muted)]">Giá trị</p>
-                <p className="mt-1 font-mono text-xs font-semibold text-[var(--fin-text)]">{formatCompactCurrency(selected.amount)}</p>
-              </div>
-              <div className="bg-[var(--fin-bg)] p-3">
-                <p className="text-[10px] text-[var(--fin-muted)]">Mức rủi ro</p>
-                <div className="mt-1">
-                  {selected.agentRisk.available ? <RiskBadge level={selected.riskLevel} /> : <span className="text-[10px] font-medium text-[var(--fin-muted)]">Chờ Risk Agent</span>}
-                </div>
-              </div>
-            </div>
-          </header>
-
-          <div className="fin-scrollbar max-h-[calc(100dvh-15rem)] overflow-y-auto p-5">
-            <section>
-              <div className="flex items-center justify-between gap-3">
-                <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-[var(--fin-muted)]">AI đề xuất</p>
-                <span className="font-mono text-[10px] text-emerald-300">
-                  {selected.aiConfidence == null ? "NO DATA CONFIDENCE" : `${selected.aiConfidence}% DATA CONFIDENCE`}
-                </span>
-              </div>
-              <p className="mt-2 text-sm font-semibold tracking-[-0.02em] text-[var(--fin-text)]">{optionLabels[selected.aiOption] ?? selected.aiOption}</p>
-              {selected.aiConfidence != null && (
-                <div className="mt-3 h-1 overflow-hidden rounded-full bg-white/[0.06]">
-                  <div className="h-full rounded-full bg-emerald-300 transition-[width] duration-500" style={{ width: `${selected.aiConfidence}%` }} />
-                </div>
-              )}
-            </section>
-
-            {!selectedIsActive && selected.bankPrecheck.requestType && selected.bankPrecheck.requestedAmount == null && (
-              <section className="mt-5 rounded-lg border border-amber-300/25 bg-amber-300/[0.07] p-3.5">
-                <div className="flex items-start gap-2.5">
-                  <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-amber-200" strokeWidth={1.8} aria-hidden="true" />
-                  <div>
-                    <p className="text-[10px] font-semibold text-amber-100">Chưa có yêu cầu duyệt ngân hàng</p>
-                    <p className="mt-1 text-[10px] leading-4 text-[var(--fin-muted)]">
-                      {formatCompactCurrency(selected.amount)} là giá trị hợp đồng, không phải số tiền vay hoặc bảo lãnh đề nghị. Cần bổ sung số tiền đề nghị trước khi Decision Agent có thể tạo approval request.
-                    </p>
-                  </div>
-                </div>
-              </section>
-            )}
-
-            <section className="mt-6 rounded-xl border border-[var(--fin-soft-border)] bg-[var(--fin-bg)]/70 p-4 sm:p-5">
-              <p className="text-[11px] font-semibold uppercase tracking-[0.11em] text-emerald-300">Vì sao AI đưa ra phương án này</p>
-              <ol className="mt-4 space-y-3">
-                {selected.reasons.map((reason, index) => (
-                  <li key={`${selected.id}-reason-${index}`} className="grid grid-cols-[1.75rem_minmax(0,1fr)] gap-3 rounded-lg bg-white/[0.035] px-3.5 py-3.5 ring-1 ring-inset ring-white/[0.055]">
-                    <span className="flex size-7 items-center justify-center rounded-md bg-emerald-400/[0.09] font-mono text-[10px] font-semibold text-emerald-200">{String(index + 1).padStart(2, "0")}</span>
-                    <span className="text-pretty text-sm font-medium leading-6 text-[var(--fin-text)]">{reason}</span>
-                  </li>
-                ))}
-                {selected.reasons.length === 0 && (
-                  <li className="rounded-lg border border-dashed border-[var(--fin-soft-border)] px-4 py-5 text-sm leading-6 text-[var(--fin-muted)]">Decision Agent chưa trả lý do cho hợp đồng này.</li>
-                )}
-              </ol>
-            </section>
-
-            <section className="mt-6 border-t border-[var(--fin-soft-border)] pt-5">
-              <div className="flex items-center justify-between gap-3">
-                <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-[var(--fin-muted)]">Rule rủi ro của hợp đồng</p>
-                <span className="font-mono text-[10px] text-[var(--fin-muted)]">{selected.agentRisk.available ? `${selected.risks.length} items` : "NO RISK PACK"}</span>
-              </div>
-              {selected.agentRisk.available ? (
-                <div className="mt-3 space-y-2">
-                  {selected.risks.map((risk, index) => (
-                    <article
-                      key={`${selected.id}-risk-${index}`}
-                      className={`rounded-lg border p-3.5 ${
-                        risk.status === "TRIGGERED"
-                          ? "border-red-400/25 bg-red-400/[0.07]"
-                          : risk.status === "INSUFFICIENT_EVIDENCE"
-                            ? "border-amber-300/20 bg-amber-300/[0.055]"
-                            : "border-emerald-400/20 bg-emerald-400/[0.055]"
-                      }`}
-                    >
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="min-w-0">
-                          <h3 className={`text-sm font-semibold ${
-                            risk.status === "TRIGGERED"
-                              ? "text-red-100"
-                              : risk.status === "INSUFFICIENT_EVIDENCE"
-                                ? "text-amber-100"
-                                : "text-emerald-100"
-                          }`}>{risk.title}</h3>
-                          <p className="mt-1 font-mono text-[9px] uppercase tracking-[0.08em] text-[var(--fin-muted)]">{risk.status.replaceAll("_", " ")}</p>
-                        </div>
-                        <RuleStatusBadge status={risk.status} />
-                      </div>
-                      <p className="mt-3 text-xs leading-5 text-[var(--fin-muted)]">{risk.description}</p>
-                    </article>
-                  ))}
-                  {selected.risks.length === 0 && (
-                    <div className="flex items-start gap-3 rounded-lg border border-emerald-400/20 bg-emerald-400/[0.055] p-4">
-                      <Check className="mt-0.5 size-4 shrink-0 text-emerald-300" strokeWidth={2} aria-hidden="true" />
-                      <div>
-                        <p className="text-sm font-semibold text-emerald-100">Không có rủi ro gắn với hợp đồng</p>
-                        <p className="mt-1 text-xs leading-5 text-[var(--fin-muted)]">Các rule scope CONTRACT không ghi nhận rủi ro cho hợp đồng này. Rủi ro doanh nghiệp được đặt tại Business health.</p>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <div className="mt-3 rounded-lg border border-dashed border-[var(--fin-soft-border)] px-3.5 py-4">
-                  <p className="text-[11px] leading-5 text-[var(--fin-muted)]">Chưa có RiskPack thật cho hợp đồng này. Dashboard sẽ hiển thị rule evaluations sau khi Risk Agent hoàn tất.</p>
-                </div>
-              )}
-            </section>
-
-            <section className="mt-6 border-t border-[var(--fin-soft-border)] pt-5">
-              <div className="flex items-center gap-2 text-emerald-300">
-                <ShieldCheck className="size-3.5" strokeWidth={1.8} aria-hidden="true" />
-                <p className="text-[10px] font-semibold uppercase tracking-[0.12em]">Điều kiện bảo vệ</p>
-              </div>
-              <ul className="mt-3 space-y-2.5">
-                {selected.safeguards.map((safeguard, index) => (
-                  <li key={`${selected.id}-safeguard-${index}`} className="flex gap-2.5 text-[11px] leading-5 text-[var(--fin-muted)]">
-                    <Check className="mt-1 size-3 shrink-0 text-emerald-300" strokeWidth={2} aria-hidden="true" />
-                    <span>{safeguard}</span>
-                  </li>
-                ))}
-                {selected.safeguards.length === 0 && (
-                  <li className="text-[11px] leading-5 text-[var(--fin-muted)]">Decision Agent chưa trả điều kiện bảo vệ.</li>
-                )}
-              </ul>
-            </section>
-
-            <section className="mt-6 border-t border-[var(--fin-soft-border)] pt-5">
-              <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-[var(--fin-muted)]">Thông tin đã nhập</p>
-              <dl className="mt-3 space-y-2.5 text-[11px]">
-                <div className="flex items-start justify-between gap-4"><dt className="text-[var(--fin-muted)]">Loại hợp đồng</dt><dd className="text-right font-medium text-[var(--fin-text)]">{selected.contractType}</dd></div>
-                <div className="flex items-start justify-between gap-4"><dt className="text-[var(--fin-muted)]">Thanh toán</dt><dd className="max-w-[13rem] text-right font-medium leading-4 text-[var(--fin-text)]">{selected.paymentTerms}</dd></div>
-                <div className="flex items-start justify-between gap-4"><dt className="text-[var(--fin-muted)]">Phụ trách</dt><dd className="text-right font-medium text-[var(--fin-text)]">{selected.owner}</dd></div>
-                <div className="flex items-start justify-between gap-4"><dt className="text-[var(--fin-muted)]">Thời hạn</dt><dd className="text-right font-mono text-[var(--fin-text)]">{formatDate(selected.startDate)} — {formatDate(selected.endDate)}</dd></div>
-              </dl>
-              <p className="mt-3 rounded-lg bg-[var(--fin-bg)] p-3 text-[11px] leading-5 text-[var(--fin-muted)]">{selected.summary}</p>
-            </section>
-          </div>
-
-          <footer className="border-t border-[var(--fin-soft-border)] bg-[var(--fin-bg)]/70 p-4">
-            {selectedIsActive ? (
-              <div className="flex items-start gap-3 rounded-lg border border-sky-300/20 bg-sky-300/[0.07] p-3">
-                <Eye className="mt-0.5 size-4 shrink-0 text-sky-200" aria-hidden="true" />
-                <div className="min-w-0">
-                  <p className="text-[11px] font-semibold text-sky-100">Hợp đồng đang hoạt động · không cần phê duyệt lại</p>
-                  <p className="mt-1 text-[10px] leading-4 text-[var(--fin-muted)]">Khu vực này chỉ cung cấp insight tài chính, vận hành, AI và rủi ro lấy từ dữ liệu hợp đồng.</p>
-                </div>
-              </div>
-            ) : (
-              <div className="grid grid-cols-3 gap-2">
-                <button
-                  type="button"
-                  onClick={() => void applyDecision("rejected")}
-                  disabled={actionState === "saving"}
-                  className="inline-flex min-h-10 items-center justify-center gap-1.5 rounded-lg border border-rose-300/15 bg-rose-300/[0.04] px-2 text-[11px] font-semibold text-rose-200 transition duration-200 hover:bg-rose-300/[0.09] active:translate-y-px disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-300/60"
-                >
-                  <X className="size-3.5" aria-hidden="true" /> Từ chối
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void applyDecision("review")}
-                  disabled={actionState === "saving"}
-                  className="inline-flex min-h-10 items-center justify-center gap-1.5 rounded-lg border border-amber-300/15 bg-amber-300/[0.04] px-2 text-[11px] font-semibold text-amber-100 transition duration-200 hover:bg-amber-300/[0.09] active:translate-y-px disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/60"
-                >
-                  <Eye className="size-3.5" aria-hidden="true" /> Xem xét
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void applyDecision("approved")}
-                  disabled={actionState === "saving"}
-                  className="inline-flex min-h-10 items-center justify-center gap-1.5 rounded-lg bg-emerald-300 px-2 text-[11px] font-bold text-[#07110c] transition duration-200 hover:bg-emerald-200 active:translate-y-px disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-200 focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--fin-bg)]"
-                >
-                  <Check className="size-3.5" aria-hidden="true" /> Phê duyệt
-                </button>
-              </div>
-            )}
-            <div className={`${selectedIsActive ? "mt-2" : "mt-3"} flex items-center justify-between gap-3 text-[10px] text-[var(--fin-muted)]`} aria-live="polite">
-              <span className="line-clamp-2">
-                {selectedIsActive
-                  ? "Insight only · không phát sinh quyết định phê duyệt"
-                  : notice || `Trạng thái hiện tại: ${statusLabels[selected.status]}`}
-              </span>
-              <a href={`/agent?contract=${selected.id}`} className="inline-flex shrink-0 items-center gap-1 font-semibold text-emerald-300 transition hover:text-emerald-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300/60">
-                Mở pipeline <ArrowUpRight className="size-3" aria-hidden="true" />
-              </a>
-            </div>
-          </footer>
-        </aside>
       </div>
 
-      <section className="mt-12 border-t border-[var(--fin-soft-border)] pt-8">
-        <header className="mb-5 flex flex-col justify-between gap-3 sm:flex-row sm:items-end">
-          <div>
-            <p className="text-[10px] font-semibold uppercase tracking-[0.13em] text-emerald-300">Business health</p>
-            <h2 className="mt-2 text-xl font-semibold tracking-[-0.035em] text-[var(--fin-text)]">Tài chính và rủi ro doanh nghiệp</h2>
-            <p className="mt-1.5 max-w-xl text-xs leading-5 text-[var(--fin-muted)]">Bối cảnh toàn hệ thống để theo dõi sức khỏe doanh nghiệp. Các tín hiệu tại đây không được xem là rủi ro của hợp đồng đang chọn.</p>
-          </div>
-          <p className="font-mono text-[10px] text-[var(--fin-muted)]">CẬP NHẬT TỪ DANH MỤC HIỆN TẠI</p>
-        </header>
+      <DashboardViewSwitcher
+        mode={effectiveViewMode}
+        scenarios={scenarios}
+        scenarioId={selectedScenarioId}
+        afterEnabled={afterEnabled}
+        loading={scenarioLoading || comparisonLoading}
+        error={scenarioIssue}
+        onModeChange={selectViewMode}
+        onScenarioChange={selectScenario}
+      />
 
-        <div>
-          <EnterpriseRiskChart contracts={contracts} />
-        </div>
-
-        <BankPrecheckApprovals
-          contracts={contracts}
-          pendingRequests={pendingRequests}
-          isLoadingRequests={isRefreshing}
-          onResult={updateBankPrecheckResult}
-          onRequestResolved={resolvePendingRequest}
-          connectionIssue={apiConnectionIssue || approvalDataIssue}
-        />
+      <section aria-live="polite" aria-busy={scenarioLoading || comparisonLoading}>
+        {effectiveViewMode === "compare" ? (
+          <DashboardCompareView
+            before={beforeModel}
+            after={afterModel}
+            changes={comparison?.changes ?? []}
+            bankGate={bankGate}
+            decisionIdentitySlot={decisionIdentitySlot}
+            decisionInfoSlot={decisionInfoSlot}
+            decisionActionsSlot={decisionActionsSlot}
+          />
+        ) : (
+          <DashboardSingleView
+            model={effectiveViewMode === "after" ? afterModel : beforeModel}
+            baseline={effectiveViewMode === "after" ? beforeModel : null}
+            bankGate={bankGate}
+            decisionIdentitySlot={decisionIdentitySlot}
+            decisionInfoSlot={decisionInfoSlot}
+            decisionActionsSlot={decisionActionsSlot}
+          />
+        )}
       </section>
     </div>
   );

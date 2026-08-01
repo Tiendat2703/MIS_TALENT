@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  ArrowUpRight,
   Bot,
   Check,
   CircleAlert,
@@ -9,6 +10,7 @@ import {
   Send,
   UserRound,
 } from "lucide-react";
+import Link from "next/link";
 import { FormEvent, KeyboardEvent, useMemo, useState } from "react";
 
 import { GraphExplorer } from "@/app/graph/graph-explorer";
@@ -524,6 +526,21 @@ export function PlannerWorkspace() {
                   </dd>
                 </div>
               </dl>
+              <Link
+                href={{
+                  pathname: "/dashboard",
+                  query: {
+                    run: execution.baseline_session_id,
+                    scenario: execution.scenario_id,
+                    view: "compare",
+                    ...(draft?.contract_id ? { contract: draft.contract_id } : {}),
+                  },
+                }}
+                className="mt-4 inline-flex min-h-10 w-full items-center justify-center gap-2 rounded-xl border border-emerald-400/25 bg-emerald-400/10 px-4 text-xs font-semibold text-emerald-300 transition hover:bg-emerald-400/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300/60"
+              >
+                Mở dashboard so sánh
+                <ArrowUpRight className="size-3.5" aria-hidden="true" />
+              </Link>
             </div>
           ) : null}
 
@@ -541,7 +558,7 @@ export function PlannerWorkspace() {
                 : "Xác nhận và chạy scenario"}
           </button>
           <p className="mt-3 text-center text-xs leading-5 text-[var(--fin-muted)]">
-            Dùng Finance baseline session 92, chạy Risk–Decision bằng state cục bộ
+            Dùng Finance baseline đã chọn, chạy Risk–Decision bằng state cục bộ
             và chỉ ghi ba package vào context khi toàn bộ luồng hoàn tất.
           </p>
         </aside>

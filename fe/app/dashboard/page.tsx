@@ -1,6 +1,7 @@
 import Bar from "@/components/ui/about/Bar";
 import { ContractApprovalWorkspace } from "@/components/ui/dashboard/contract-approval-workspace";
 import { PageTransition } from "@/components/ui/page-transition";
+import { Suspense } from "react";
 
 export default function DashboardPage() {
   return (
@@ -15,7 +16,9 @@ export default function DashboardPage() {
             </span>
           }
         />
-        <ContractApprovalWorkspace />
+        <Suspense fallback={<div className="mx-auto min-h-[34rem] w-full max-w-[1600px] animate-pulse rounded-xl border border-[var(--fin-soft-border)] bg-[var(--fin-surface)]" />}>
+          <ContractApprovalWorkspace />
+        </Suspense>
       </main>
     </PageTransition>
   );

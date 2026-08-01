@@ -1,5 +1,7 @@
 import type {
   CalculationGraphNode,
+  GraphHighlight,
+  GraphHighlightMatcher,
   RiskRuleStatus,
 } from "@/lib/graph-types";
 
@@ -120,4 +122,58 @@ export function graphNodeCaption(node: CalculationGraphNode): string {
   const status = riskRuleStatus(node);
   if (!status) return node.displayLabel;
   return `${node.canonicalKey} · ${RISK_STATUS_META[status].label}`;
+}
+
+export const HIGHLIGHT_COLOR = "#fbbf24";
+
+function matchesMatcher(
+  node: CalculationGraphNode,
+  matcher: GraphHighlightMatcher,
+): boolean {
+  if (matcher.canonicalKeys && !matcher.canonicalKeys.includes(node.canonicalKey)) {
+    return false;
+  }
+  if (
+    matcher.canonicalKeyPrefix &&
+    !node.canonicalKey.startsWith(matcher.canonicalKeyPrefix)
+  ) {
+    return false;
+  }
+  if (
+    matcher.canonicalKeySuffix &&
+    !node.canonicalKey.endsWith(matcher.canonicalKeySuffix)
+  ) {
+    return false;
+  }
+  if (matcher.nodeTypes && !matcher.nodeTypes.includes(node.type)) {
+    return false;
+  }
+  return true;
+}
+
+export function nodeMatchesHighlight(
+  node: CalculationGraphNode,
+  highlight: GraphHighlight,
+): boolean {
+  return highlight.matchers.some((matcher) => matchesMatcher(node, matcher));
+}
+
+/**
+ * Index highlights by the nodes they land on. Highlights that resolve to no
+ * visible node stay out of the map on purpose — the caller reports those
+ * separately instead of pretending the change touches nothing.
+ */
+export function highlightsByNodeId(
+  nodes: CalculationGraphNode[],
+  highlights: GraphHighlight[],
+): Map<string, GraphHighlight[]> {
+  const index = new Map<string, GraphHighlight[]>();
+  if (highlights.length === 0) return index;
+  for (const node of nodes) {
+    const matched = highlights.filter((highlight) =>
+      nodeMatchesHighlight(node, highlight),
+    );
+    if (matched.length > 0) index.set(node.id, matched);
+  }
+  return index;
 }

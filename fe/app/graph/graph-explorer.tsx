@@ -12,6 +12,7 @@ import {
 import {
   AlertTriangle,
   ChevronDown,
+  Crosshair,
   Database,
   Focus,
   GitBranch,
@@ -19,12 +20,15 @@ import {
   Search,
   Sigma,
   X,
+  Zap,
 } from "lucide-react";
 
 import type { GraphCanvasHandle } from "./graph-canvas";
 import {
   formulaDefinition,
   graphNodeCaption,
+  HIGHLIGHT_COLOR,
+  highlightsByNodeId,
   RISK_STATUS_META,
   riskRuleStatus,
   structuredNodeValue,
@@ -35,6 +39,7 @@ import type {
   CalculationGraphResponse,
   CalculationNodeType,
   CalculationRelationType,
+  GraphHighlight,
   GraphViewPreset,
 } from "@/lib/graph-types";
 
@@ -268,9 +273,11 @@ function formatValue(value: unknown, unit?: string | null): string {
 async function fetchGraphData(
   contractId?: string | null,
   signal?: AbortSignal,
+  graphId?: string | null,
 ): Promise<CalculationGraphResponse> {
   const params = new URLSearchParams();
   if (contractId) params.set("contractId", contractId);
+  if (graphId) params.set("graphId", graphId);
   const response = await fetch(
     `/api/graph${params.size ? `?${params.toString()}` : ""}`,
     {
@@ -394,15 +401,50 @@ function PropertyRow({
   );
 }
 
+function HighlightCallout({ highlights }: { highlights: GraphHighlight[] }) {
+  return (
+    <section className="mt-5 overflow-hidden rounded-xl border border-amber-400/25 bg-amber-400/[0.07]">
+      <div className="flex items-center gap-2 border-b border-amber-400/15 px-4 py-3 text-xs font-semibold text-amber-300">
+        <Zap className="size-4" aria-hidden="true" />
+        Crisis Card sẽ chạm vào node này
+      </div>
+      <div className="space-y-3 p-4">
+        {highlights.map((highlight) => (
+          <div key={highlight.id}>
+            <div className="flex items-baseline justify-between gap-3">
+              <p className="font-mono text-[11px] font-semibold text-amber-200">
+                {highlight.title}
+              </p>
+              {highlight.precision === "scope" && (
+                <span className="shrink-0 rounded border border-amber-300/25 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200/80">
+                  suy ra từ phạm vi
+                </span>
+              )}
+            </div>
+            <p className="mt-1 text-sm font-semibold text-[var(--fin-text)]">
+              {highlight.detail}
+            </p>
+            <p className="mt-1 text-xs leading-5 text-[var(--fin-muted)]">
+              {highlight.note}
+            </p>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
 function NodeDetails({
   node,
   links,
   nodesById,
+  highlights,
   onClose,
 }: {
   node: CalculationGraphNode;
   links: CalculationGraphLink[];
   nodesById: Map<string, CalculationGraphNode>;
+  highlights: GraphHighlight[];
   onClose: () => void;
 }) {
   const meta = NODE_META[node.type];
@@ -469,6 +511,8 @@ function NodeDetails({
           <X className="size-4" aria-hidden="true" />
         </button>
       </div>
+
+      {highlights.length > 0 && <HighlightCallout highlights={highlights} />}
 
       <dl className="mt-6 divide-y divide-white/[0.07]">
         <PropertyRow label="Phạm vi" value={node.scopeId || "Không có"} />
@@ -680,7 +724,23 @@ function LinkDetails({
   );
 }
 
-export function GraphExplorer() {
+export type GraphExplorerProps = {
+  /** Pin the view to one graph; omit to read the most recent graph in Neo4j. */
+  graphId?: string | null;
+  /** Contract to open on. Ignored if the graph does not contain it. */
+  contractId?: string | null;
+  /** Hide the contract picker — for embeds that own the contract choice. */
+  lockContract?: boolean;
+  /** Outside facts to paint onto the nodes they will move. */
+  highlights?: GraphHighlight[];
+};
+
+export function GraphExplorer({
+  graphId = null,
+  contractId = null,
+  lockContract = false,
+  highlights = [],
+}: GraphExplorerProps = {}) {
   const [data, setData] = useState<CalculationGraphResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -694,6 +754,7 @@ export function GraphExplorer() {
     () => new Set(ALL_NODE_TYPES),
   );
   const [selection, setSelection] = useState<Selection>(null);
+  const [focusHighlights, setFocusHighlights] = useState(false);
   const graphHandleRef = useRef<GraphCanvasHandle | null>(null);
   const theme = useSyncExternalStore<Theme>(
     subscribeToTheme,
@@ -705,9 +766,22 @@ export function GraphExplorer() {
     graphHandleRef.current = handle;
   }, []);
 
+  // When the embedder points at a different graph or contract — e.g. the Crisis
+  // Planner swapping the baseline graph for the scenario one — drop the state
+  // tied to the old graph during render rather than in the effect below, so the
+  // stale selection never paints.
+  const requestKey = `${graphId ?? ""}|${contractId ?? ""}`;
+  const [loadedRequestKey, setLoadedRequestKey] = useState(requestKey);
+  if (loadedRequestKey !== requestKey) {
+    setLoadedRequestKey(requestKey);
+    setSelection(null);
+    setError(null);
+    setRefreshing(true);
+  }
+
   useEffect(() => {
     const controller = new AbortController();
-    void fetchGraphData(null, controller.signal)
+    void fetchGraphData(contractId, controller.signal, graphId)
       .then((payload) => {
         setData(payload);
         setSelectedContractId(payload.selectedContractId);
@@ -717,14 +791,43 @@ export function GraphExplorer() {
         setError(graphErrorMessage(caught));
       })
       .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
+        if (controller.signal.aborted) return;
+        setLoading(false);
+        setRefreshing(false);
       });
     return () => controller.abort();
-  }, []);
+  }, [contractId, graphId]);
 
   const nodesById = useMemo(
     () => new Map(data?.nodes.map((node) => [node.id, node]) || []),
     [data],
+  );
+
+  const highlightIndex = useMemo(
+    () => highlightsByNodeId(data?.nodes || [], highlights),
+    [data, highlights],
+  );
+
+  const highlightedNodeIds = useMemo(
+    () => new Set(highlightIndex.keys()),
+    [highlightIndex],
+  );
+
+  /** How many nodes each highlight lands on, so the sidebar can be specific. */
+  const highlightMatchCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const list of highlightIndex.values()) {
+      for (const highlight of list) {
+        counts.set(highlight.id, (counts.get(highlight.id) || 0) + 1);
+      }
+    }
+    return counts;
+  }, [highlightIndex]);
+
+  /** Highlights that resolved to nothing visible in the current contract view. */
+  const unmatchedHighlights = useMemo(
+    () => highlights.filter((highlight) => !highlightMatchCounts.has(highlight.id)),
+    [highlightMatchCounts, highlights],
   );
 
   const filteredData = useMemo(() => {
@@ -786,18 +889,35 @@ export function GraphExplorer() {
       linkedNodeIds.add(endpointId(link.target));
     }
 
-    const nodes = data.nodes
-      .filter(
-        (node) =>
-          allowedNodeIds.has(node.id) &&
-          (linkedNodeIds.has(node.id) || (!search && preset === "all")),
-      )
-      .map((node) => ({ ...node }));
+    let nodes = data.nodes.filter(
+      (node) =>
+        allowedNodeIds.has(node.id) &&
+        (linkedNodeIds.has(node.id) || (!search && preset === "all")),
+    );
+
+    if (focusHighlights && highlightedNodeIds.size > 0) {
+      const keep = new Set<string>();
+      for (const node of nodes) {
+        if (highlightedNodeIds.has(node.id)) keep.add(node.id);
+      }
+      for (const link of links) {
+        const source = endpointId(link.source);
+        const target = endpointId(link.target);
+        if (highlightedNodeIds.has(source)) keep.add(target);
+        if (highlightedNodeIds.has(target)) keep.add(source);
+      }
+      nodes = nodes.filter((node) => keep.has(node.id));
+      links = links.filter(
+        (link) =>
+          keep.has(endpointId(link.source)) && keep.has(endpointId(link.target)),
+      );
+    }
+
     return {
-      nodes,
+      nodes: nodes.map((node) => ({ ...node })),
       links: links.map((link) => ({ ...link })),
     };
-  }, [data, preset, search, visibleTypes]);
+  }, [data, focusHighlights, highlightedNodeIds, preset, search, visibleTypes]);
 
   const toggleType = (type: CalculationNodeType) => {
     setVisibleTypes((current) => {
@@ -814,7 +934,11 @@ export function GraphExplorer() {
     if (!data) setLoading(true);
     setRefreshing(true);
     try {
-      const payload = await fetchGraphData(selectedContractId);
+      const payload = await fetchGraphData(
+        selectedContractId,
+        undefined,
+        graphId,
+      );
       setData(payload);
       setSelectedContractId(payload.selectedContractId);
     } catch (caught) {
@@ -825,13 +949,17 @@ export function GraphExplorer() {
     }
   };
 
-  const handleContractChange = async (contractId: string) => {
-    if (contractId === selectedContractId) return;
+  const handleContractChange = async (nextContractId: string) => {
+    if (nextContractId === selectedContractId) return;
     setError(null);
     setRefreshing(true);
     setSelection(null);
     try {
-      const payload = await fetchGraphData(contractId);
+      const payload = await fetchGraphData(
+        nextContractId,
+        undefined,
+        graphId,
+      );
       setData(payload);
       setSelectedContractId(payload.selectedContractId);
     } catch (caught) {
@@ -861,27 +989,33 @@ export function GraphExplorer() {
     <section className="overflow-hidden rounded-2xl border border-[var(--fin-soft-border)] bg-[var(--fin-surface)] shadow-[0_24px_80px_rgba(0,0,0,.22)]">
       <div className="flex flex-col gap-3 border-b border-[var(--fin-soft-border)] px-4 py-3.5 xl:flex-row xl:items-center xl:justify-between">
         <div className="flex min-w-0 flex-1 flex-col gap-3 sm:flex-row sm:items-center">
-          <label className="relative block min-w-0 sm:w-52">
-            <span className="sr-only">Chọn hợp đồng</span>
-            <select
-              value={selectedContractId || ""}
-              onChange={(event) => {
-                void handleContractChange(event.target.value);
-              }}
-              disabled={refreshing}
-              className="h-10 w-full appearance-none rounded-lg border border-amber-400/25 bg-amber-400/[0.07] pl-3 pr-9 font-mono text-xs font-semibold text-amber-300 outline-none transition focus:border-amber-300/60 focus:ring-2 focus:ring-amber-300/15 disabled:cursor-wait disabled:opacity-60"
-            >
-              {data.contracts.map((contract) => (
-                <option key={contract.id} value={contract.id}>
-                  Hợp đồng {contract.id}
-                </option>
-              ))}
-            </select>
-            <ChevronDown
-              className="pointer-events-none absolute right-3 top-1/2 size-4 -translate-y-1/2 text-amber-300"
-              aria-hidden="true"
-            />
-          </label>
+          {lockContract ? (
+            <p className="flex h-10 shrink-0 items-center rounded-lg border border-amber-400/25 bg-amber-400/[0.07] px-3 font-mono text-xs font-semibold text-amber-300">
+              Hợp đồng {selectedContractId || "—"}
+            </p>
+          ) : (
+            <label className="relative block min-w-0 sm:w-52">
+              <span className="sr-only">Chọn hợp đồng</span>
+              <select
+                value={selectedContractId || ""}
+                onChange={(event) => {
+                  void handleContractChange(event.target.value);
+                }}
+                disabled={refreshing}
+                className="h-10 w-full appearance-none rounded-lg border border-amber-400/25 bg-amber-400/[0.07] pl-3 pr-9 font-mono text-xs font-semibold text-amber-300 outline-none transition focus:border-amber-300/60 focus:ring-2 focus:ring-amber-300/15 disabled:cursor-wait disabled:opacity-60"
+              >
+                {data.contracts.map((contract) => (
+                  <option key={contract.id} value={contract.id}>
+                    Hợp đồng {contract.id}
+                  </option>
+                ))}
+              </select>
+              <ChevronDown
+                className="pointer-events-none absolute right-3 top-1/2 size-4 -translate-y-1/2 text-amber-300"
+                aria-hidden="true"
+              />
+            </label>
+          )}
 
           <label className="relative block min-w-0 sm:w-72">
             <span className="sr-only">Tìm node</span>
@@ -930,6 +1064,25 @@ export function GraphExplorer() {
               </button>
             ))}
           </div>
+
+          {highlightedNodeIds.size > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setFocusHighlights((current) => !current);
+                setSelection(null);
+              }}
+              aria-pressed={focusHighlights}
+              className={`inline-flex h-10 shrink-0 items-center gap-2 whitespace-nowrap rounded-lg border px-3 text-xs font-semibold transition ${
+                focusHighlights
+                  ? "border-amber-300/60 bg-amber-400/15 text-amber-200"
+                  : "border-[var(--fin-soft-border)] text-[var(--fin-muted)] hover:text-[var(--fin-text)]"
+              }`}
+            >
+              <Crosshair className="size-4" aria-hidden="true" />
+              Vùng bị tác động ({highlightedNodeIds.size})
+            </button>
+          )}
         </div>
 
         <div className="flex items-center justify-between gap-3 xl:justify-end">
@@ -965,6 +1118,36 @@ export function GraphExplorer() {
         </div>
       </div>
 
+      {contractId && selectedContractId !== contractId && (
+        <div className="flex items-start gap-2 border-b border-rose-400/20 bg-rose-400/[0.07] px-4 py-3 text-xs leading-5 text-rose-200">
+          <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+          <span>
+            Graph <span className="font-mono">{data.graph.id}</span> không chứa
+            hợp đồng <span className="font-mono">{contractId}</span>. Đang hiển
+            thị <span className="font-mono">{selectedContractId || "—"}</span>,
+            nên phần tô sáng bên dưới không phản ánh Crisis Card.
+          </span>
+        </div>
+      )}
+
+      {unmatchedHighlights.length > 0 && (
+        <div className="flex items-start gap-2 border-b border-amber-400/20 bg-amber-400/[0.06] px-4 py-3 text-xs leading-5 text-amber-200">
+          <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+          <span>
+            Graph <span className="font-mono">{data.graph.id}</span> không có
+            node cho{" "}
+            {unmatchedHighlights.map((highlight, index) => (
+              <span key={highlight.id}>
+                {index > 0 && ", "}
+                <span className="font-mono">{highlight.id}</span>
+              </span>
+            ))}
+            , nên các change này không được tô sáng. Baseline chỉ sinh node cho
+            trường mà Finance pack có lưu dữ liệu gốc.
+          </span>
+        </div>
+      )}
+
       <div className="grid lg:grid-cols-[minmax(0,1fr)_340px]">
         <div
           ref={containerRef}
@@ -983,6 +1166,7 @@ export function GraphExplorer() {
             selectedLinkId={
               selection?.kind === "link" ? selection.item.id : null
             }
+            highlightedNodeIds={highlightedNodeIds}
             onNodeSelect={(node) => setSelection({ kind: "node", item: node })}
             onLinkSelect={(link) => setSelection({ kind: "link", item: link })}
             onClearSelection={() => setSelection(null)}
@@ -1028,6 +1212,16 @@ export function GraphExplorer() {
                   </button>
                 );
               })}
+              {highlightedNodeIds.size > 0 && (
+                <span className="flex items-center gap-2 px-1.5 py-1 text-[11px] font-semibold text-zinc-700 dark:text-zinc-200">
+                  <span
+                    className="size-2.5 shrink-0 rounded-full border-2 border-dashed"
+                    style={{ borderColor: HIGHLIGHT_COLOR }}
+                    aria-hidden="true"
+                  />
+                  Bị Crisis Card tác động
+                </span>
+              )}
               {preset === "all" && (
                 <span className="flex items-center gap-2 px-1.5 py-1 text-[11px] font-semibold text-zinc-700 dark:text-zinc-200">
                   <span className="flex size-3 items-center justify-center rounded-full border border-pink-100 bg-pink-400 font-mono text-[8px] font-bold text-pink-950">
@@ -1085,6 +1279,7 @@ export function GraphExplorer() {
               node={selection.item}
               links={data.links}
               nodesById={nodesById}
+              highlights={highlightIndex.get(selection.item.id) || []}
               onClose={() => setSelection(null)}
             />
           ) : selection?.kind === "link" ? (
@@ -1128,6 +1323,35 @@ export function GraphExplorer() {
                   value={String(data.links.length)}
                 />
               </dl>
+
+              {highlights.length > 0 && (
+                <div className="mt-7 overflow-hidden rounded-xl border border-amber-400/25 bg-amber-400/[0.07]">
+                  <div className="flex items-center gap-2 border-b border-amber-400/15 px-4 py-3 text-xs font-semibold text-amber-300">
+                    <Zap className="size-4" aria-hidden="true" />
+                    Crisis Card chạm vào graph
+                  </div>
+                  <ul className="divide-y divide-amber-400/10">
+                    {highlights.map((highlight) => {
+                      const matches = highlightMatchCounts.get(highlight.id) || 0;
+                      return (
+                        <li key={highlight.id} className="px-4 py-3">
+                          <div className="flex items-baseline justify-between gap-3">
+                            <p className="font-mono text-[11px] font-semibold text-amber-200">
+                              {highlight.title}
+                            </p>
+                            <span className="shrink-0 text-[11px] font-semibold tabular-nums text-[var(--fin-muted)]">
+                              {matches > 0 ? `${matches} node` : "không có node"}
+                            </span>
+                          </div>
+                          <p className="mt-1 text-sm font-semibold text-[var(--fin-text)]">
+                            {highlight.detail}
+                          </p>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              )}
 
               <div className="mt-7 rounded-xl border border-emerald-400/15 bg-emerald-400/[0.055] p-4">
                 <div className="flex items-start gap-3">

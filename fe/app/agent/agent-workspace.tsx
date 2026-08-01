@@ -29,7 +29,6 @@ import {
 type AgentId = "Finance" | "Risk" | "Decision" | "Validator";
 type AgentStatus = "Idle" | "Working" | "Waiting" | "Done" | "Review" | "Error";
 type ConnectionStatus = "idle" | "starting" | "connected" | "reconnecting" | "review" | "completed" | "error";
-type LogFilter = "All" | AgentId;
 type LogStatus = "Started" | "Working" | "Completed" | "Review" | "Error" | "Cancelled" | "Handoff" | "Update";
 type DataSourceKind = "supabase_table" | "runtime_log" | "runtime_store";
 type DataAccess = "read" | "write" | "read_write";
@@ -77,6 +76,19 @@ type ActivityItem = {
 };
 
 const AGENT_IDS: AgentId[] = ["Finance", "Risk", "Decision", "Validator"];
+
+/** Tool calls the stream reports without an owning agent still need a home. */
+const PIPELINE_SCOPE = "Pipeline" as const;
+type ToolScope = AgentId | typeof PIPELINE_SCOPE;
+
+type ToolUsage = {
+  name: string;
+  label: string;
+  calls: number;
+  running: number;
+  lastAt?: string;
+  dataSources: ToolDataSource[];
+};
 
 const agents = {
   Finance: {
@@ -349,6 +361,50 @@ function buildActivityItems(events: PipelineEvent[]): ActivityItem[] {
   return items.reverse();
 }
 
+function emptyToolUsage(): Record<ToolScope, ToolUsage[]> {
+  return { Finance: [], Risk: [], Decision: [], Validator: [], Pipeline: [] };
+}
+
+/**
+ * Collapse the activity log into "which tool did this agent call, how often".
+ * One ActivityItem is already one tool call (start and finish are merged), so
+ * counting items is counting calls.
+ */
+function buildToolUsage(items: ActivityItem[]): Record<ToolScope, ToolUsage[]> {
+  const byScope = emptyToolUsage();
+  const index = new Map<string, ToolUsage>();
+
+  for (const item of items) {
+    if (!item.toolName) continue;
+    const scope: ToolScope = item.agentId ?? PIPELINE_SCOPE;
+    const key = `${scope}:${item.toolName}`;
+    let usage = index.get(key);
+    if (!usage) {
+      usage = {
+        name: item.toolName,
+        label: TOOL_LABELS[item.toolName] || item.toolName.replaceAll("_", " "),
+        calls: 0,
+        running: 0,
+        dataSources: [],
+      };
+      index.set(key, usage);
+      byScope[scope].push(usage);
+    }
+    usage.calls += 1;
+    if (item.status === "Working") usage.running += 1;
+    usage.dataSources = mergeDataSources(usage.dataSources, item.dataSources);
+    const at = item.finishedAt || item.startedAt;
+    if (at && (!usage.lastAt || at > usage.lastAt)) usage.lastAt = at;
+  }
+
+  for (const scope of Object.keys(byScope) as ToolScope[]) {
+    byScope[scope].sort(
+      (left, right) => right.calls - left.calls || left.name.localeCompare(right.name),
+    );
+  }
+  return byScope;
+}
+
 function formatEventTime(timestamp?: string): string {
   if (!timestamp) return "Bây giờ";
   const date = new Date(timestamp);
@@ -425,6 +481,8 @@ function AgentStage({
   active,
   state,
   eventCount,
+  toolCount,
+  toolCalls,
   onSelect,
 }: {
   id: AgentId;
@@ -433,6 +491,8 @@ function AgentStage({
   active: boolean;
   state: AgentRuntimeState;
   eventCount: number;
+  toolCount: number;
+  toolCalls: number;
   onSelect: () => void;
 }) {
   const agent = agents[id];
@@ -468,11 +528,24 @@ function AgentStage({
         </div>
         <p className="mt-1 text-xs leading-5 text-zinc-500">{agent.role}</p>
 
-        <div className="mt-auto flex items-end justify-between gap-3 pt-4">
-          <span className="text-xs font-medium" style={{ color: state.status === "Idle" ? "#71717a" : agent.accent }}>
-            {agentStatusLabel(state.status)}
-          </span>
-          <span className="font-mono text-[10px] tabular-nums text-zinc-600">{eventCount} sự kiện</span>
+        <div className="mt-auto pt-4">
+          <div className="flex items-center gap-1.5">
+            <Wrench className="size-3 shrink-0 text-zinc-600" strokeWidth={1.8} />
+            <span className="font-mono text-[10px] tabular-nums text-zinc-400">
+              {toolCount} tool
+            </span>
+            {toolCalls > toolCount && (
+              <span className="font-mono text-[10px] tabular-nums text-zinc-600">
+                · {toolCalls} lượt gọi
+              </span>
+            )}
+          </div>
+          <div className="mt-2 flex items-end justify-between gap-3">
+            <span className="text-xs font-medium" style={{ color: state.status === "Idle" ? "#71717a" : agent.accent }}>
+              {agentStatusLabel(state.status)}
+            </span>
+            <span className="font-mono text-[10px] tabular-nums text-zinc-600">{eventCount} sự kiện</span>
+          </div>
         </div>
       </button>
     </li>
@@ -572,10 +645,144 @@ function ActivityRow({ item }: { item: ActivityItem }) {
   );
 }
 
+function ToolUsagePanel({
+  agentId,
+  usage,
+  pipelineUsage,
+}: {
+  agentId: AgentId;
+  usage: ToolUsage[];
+  pipelineUsage: ToolUsage[];
+}) {
+  const agent = agents[agentId];
+  const totalCalls = usage.reduce((sum, tool) => sum + tool.calls, 0);
+  const maxCalls = usage.reduce((peak, tool) => Math.max(peak, tool.calls), 0);
+
+  return (
+    <section className="rounded-2xl border border-white/10 bg-zinc-950/60 p-5 sm:p-6">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div className="min-w-0">
+          <h2 className="flex items-center gap-2 text-base font-semibold text-white">
+            <Wrench className="size-4 shrink-0" style={{ color: agent.accent }} strokeWidth={1.8} />
+            Tool {agent.name} đã gọi
+          </h2>
+          <p className="mt-1 text-xs leading-5 text-zinc-600">
+            Tên tool, số lượt gọi và bảng dữ liệu mà tool chạm vào trong lần chạy này.
+          </p>
+        </div>
+        <div className="flex shrink-0 gap-2">
+          <span className="rounded-lg border border-white/10 bg-white/[0.04] px-3 py-1.5 font-mono text-[11px] tabular-nums text-zinc-300">
+            {usage.length} tool
+          </span>
+          <span className="rounded-lg border border-white/10 bg-white/[0.04] px-3 py-1.5 font-mono text-[11px] tabular-nums text-zinc-300">
+            {totalCalls} lượt gọi
+          </span>
+        </div>
+      </div>
+
+      {usage.length === 0 ? (
+        <p className="mt-5 rounded-xl border border-dashed border-white/10 bg-white/[0.015] px-4 py-8 text-center text-xs text-zinc-600">
+          {agent.name} chưa gọi tool nào trong lần chạy này.
+        </p>
+      ) : (
+        <ul className="mt-5 grid gap-2.5 sm:grid-cols-2 xl:grid-cols-3">
+          {usage.map((tool) => (
+            <li
+              key={tool.name}
+              className={`rounded-xl border p-3 ${
+                tool.running > 0
+                  ? "border-sky-400/30 bg-sky-400/[0.05]"
+                  : "border-white/[0.08] bg-black/25"
+              }`}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <code className="min-w-0 break-all font-mono text-[11px] leading-4 text-sky-200">
+                  {tool.name}
+                </code>
+                <span className="shrink-0 rounded-md border border-white/10 bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-zinc-300">
+                  ×{tool.calls}
+                </span>
+              </div>
+
+              <p className="mt-1.5 text-xs leading-5 text-zinc-400">{tool.label}</p>
+
+              {maxCalls > 1 && (
+                <div className="mt-2 h-1 overflow-hidden rounded-full bg-white/[0.06]" aria-hidden="true">
+                  <div
+                    className="h-full rounded-full"
+                    style={{
+                      width: `${Math.max(8, (tool.calls / maxCalls) * 100)}%`,
+                      backgroundColor: agent.accent,
+                    }}
+                  />
+                </div>
+              )}
+
+              <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                {tool.running > 0 && (
+                  <span className="flex items-center gap-1 rounded-md border border-sky-400/30 bg-sky-400/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+                    <LoaderCircle className="size-2.5 animate-spin" strokeWidth={2} />
+                    đang chạy
+                  </span>
+                )}
+                {tool.dataSources.length > 0 ? (
+                  tool.dataSources.map((source) => (
+                    <span
+                      key={`${source.kind}:${source.name}:${source.access}`}
+                      className={`rounded-md border px-1.5 py-0.5 font-mono text-[10px] ${
+                        source.kind === "supabase_table"
+                          ? "border-emerald-400/20 bg-emerald-400/[0.07] text-emerald-200"
+                          : "border-violet-400/20 bg-violet-400/[0.07] text-violet-200"
+                      }`}
+                      title={`${source.kind === "supabase_table" ? "Bảng Supabase" : "Nguồn nội bộ"}: ${source.name}`}
+                    >
+                      {source.name}
+                    </span>
+                  ))
+                ) : (
+                  <span className="text-[10px] text-zinc-700">không khai báo nguồn</span>
+                )}
+              </div>
+
+              {tool.lastAt && (
+                <p className="mt-2 flex items-center gap-1 font-mono text-[10px] tabular-nums text-zinc-700">
+                  <Clock3 className="size-2.5" strokeWidth={1.8} />
+                  {formatEventTime(tool.lastAt)}
+                </p>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {pipelineUsage.length > 0 && (
+        <div className="mt-4 border-t border-white/[0.07] pt-4">
+          <p className="text-[11px] font-medium uppercase tracking-[0.12em] text-zinc-600">
+            Tool chạy ở mức pipeline
+          </p>
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {pipelineUsage.map((tool) => (
+              <span
+                key={tool.name}
+                className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 font-mono text-[10px] text-zinc-400"
+                title={tool.label}
+              >
+                {tool.name}
+                <span className="ml-1 text-zinc-600">×{tool.calls}</span>
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
+
 export function AgentWorkspace() {
   const router = useRouter();
+  // `selected` is the only tab state: clicking a card and an agent starting work
+  // both move the log and tool panel to that agent.
   const [selected, setSelected] = useState<AgentId>("Finance");
-  const [logFilter, setLogFilter] = useState<LogFilter>("All");
   const [activeAgent, setActiveAgent] = useState<AgentId | null>(null);
   const [agentStates, setAgentStates] = useState<Record<AgentId, AgentRuntimeState>>(createInitialAgentStates);
   const [activity, setActivity] = useState<PipelineEvent[]>([]);
@@ -602,12 +809,23 @@ export function AgentWorkspace() {
   }, []);
 
   const activityItems = useMemo(() => buildActivityItems(activity), [activity]);
+  const toolUsage = useMemo(() => buildToolUsage(activityItems), [activityItems]);
+  // Run-level events (start, error, cancel) carry no agent. They stay visible in
+  // every tab instead of vanishing along with the removed "Tất cả" tab.
   const filteredItems = useMemo(
-    () => activityItems.filter((item) => logFilter === "All" || item.agentId === logFilter),
-    [activityItems, logFilter],
+    () => activityItems.filter((item) => item.agentId === selected || item.agentId === null),
+    [activityItems, selected],
   );
   const completedTaskCount = activityItems.filter((item) => item.status === "Completed").length;
   const completedAgentCount = AGENT_IDS.filter((id) => agentStates[id].status === "Done").length;
+  const totalToolCount = useMemo(
+    () =>
+      (Object.keys(toolUsage) as ToolScope[]).reduce(
+        (sum, scope) => sum + toolUsage[scope].length,
+        0,
+      ),
+    [toolUsage],
+  );
 
   const agentEventCounts = useMemo(() => {
     return AGENT_IDS.reduce<Record<AgentId, number>>((counts, id) => {
@@ -738,7 +956,6 @@ export function AgentWorkspace() {
     setAgentStates(createInitialAgentStates());
     setActiveAgent(null);
     setSelected("Finance");
-    setLogFilter("All");
     setSessionId(null);
     dashboardRedirectedRef.current = false;
     shouldRedirectToDashboardRef.current = false;
@@ -954,10 +1171,14 @@ export function AgentWorkspace() {
             </div>
           </div>
 
-          <div className="grid grid-cols-3 divide-x divide-white/10 rounded-2xl border border-white/10 bg-white/[0.025]">
+          <div className="grid grid-cols-2 divide-x divide-y divide-white/10 rounded-2xl border border-white/10 bg-white/[0.025]">
             <div className="p-4 sm:p-5">
               <p className="font-mono text-xl font-semibold tabular-nums text-white">{completedAgentCount}/{AGENT_IDS.length}</p>
               <p className="mt-1 text-[11px] leading-4 text-zinc-600">Agent hoàn tất</p>
+            </div>
+            <div className="p-4 sm:p-5">
+              <p className="font-mono text-xl font-semibold tabular-nums text-white">{totalToolCount}</p>
+              <p className="mt-1 text-[11px] leading-4 text-zinc-600">Tool đã gọi</p>
             </div>
             <div className="p-4 sm:p-5">
               <p className="font-mono text-xl font-semibold tabular-nums text-white">{completedTaskCount}</p>
@@ -985,34 +1206,50 @@ export function AgentWorkspace() {
                 active={activeAgent === id}
                 state={agentStates[id]}
                 eventCount={agentEventCounts[id]}
-                onSelect={() => {
-                  setSelected(id);
-                  setLogFilter(id);
-                }}
+                toolCount={toolUsage[id].length}
+                toolCalls={toolUsage[id].reduce((sum, tool) => sum + tool.calls, 0)}
+                onSelect={() => setSelected(id)}
               />
             ))}
           </ol>
+        </section>
+
+        <section className="mt-6">
+          <ToolUsagePanel
+            agentId={selected}
+            usage={toolUsage[selected]}
+            pipelineUsage={toolUsage[PIPELINE_SCOPE]}
+          />
         </section>
 
         <section className="mt-8 border-t border-white/10 pt-7">
           <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
             <div>
               <h2 className="text-xl font-semibold tracking-[-0.02em] text-white">Nhật ký hoạt động</h2>
-              <p className="mt-1 max-w-2xl text-sm leading-6 text-zinc-500">Các event bắt đầu và kết thúc của cùng một tool được gộp thành một task. Dữ liệu kỹ thuật được ẩn mặc định.</p>
+              <p className="mt-1 max-w-2xl text-sm leading-6 text-zinc-500">Log của {agents[selected].name}. Các event bắt đầu và kết thúc của cùng một tool được gộp thành một task; event ở mức pipeline luôn hiển thị.</p>
             </div>
             <div className="flex max-w-full gap-1 overflow-x-auto rounded-lg border border-white/10 bg-zinc-950/60 p-1">
-              {(["All", ...AGENT_IDS] as LogFilter[]).map((filter) => (
-                <button
-                  key={filter}
-                  type="button"
-                  onClick={() => setLogFilter(filter)}
-                  className={`shrink-0 rounded-md px-3 py-2 text-xs font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 ${
-                    logFilter === filter ? "bg-white/10 text-white" : "text-zinc-500 hover:bg-white/[0.05] hover:text-zinc-300"
-                  }`}
-                >
-                  {filter === "All" ? "Tất cả" : agents[filter].name.replace(" Agent", "")}
-                </button>
-              ))}
+              {AGENT_IDS.map((id) => {
+                const count = toolUsage[id].length;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setSelected(id)}
+                    aria-pressed={selected === id}
+                    className={`flex shrink-0 items-center gap-1.5 rounded-md px-3 py-2 text-xs font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 ${
+                      selected === id ? "bg-white/10 text-white" : "text-zinc-500 hover:bg-white/[0.05] hover:text-zinc-300"
+                    }`}
+                  >
+                    {agents[id].name.replace(" Agent", "")}
+                    {count > 0 && (
+                      <span className="rounded border border-white/10 bg-white/[0.06] px-1 font-mono text-[10px] tabular-nums text-zinc-400">
+                        {count}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
             </div>
           </div>
 
@@ -1020,8 +1257,8 @@ export function AgentWorkspace() {
             {filteredItems.length === 0 ? (
               <div className="rounded-2xl border border-dashed border-white/10 bg-white/[0.015] px-5 py-14 text-center">
                 <Activity className="mx-auto size-6 text-zinc-700" strokeWidth={1.6} />
-                <p className="mt-4 text-sm font-medium text-zinc-300">Chưa có hoạt động để hiển thị</p>
-                <p className="mt-1 text-xs text-zinc-600">Bắt đầu pipeline hoặc chọn bộ lọc khác.</p>
+                <p className="mt-4 text-sm font-medium text-zinc-300">{agents[selected].name} chưa có hoạt động</p>
+                <p className="mt-1 text-xs text-zinc-600">Bắt đầu pipeline hoặc chọn agent khác.</p>
               </div>
             ) : (
               <div className="grid gap-3">

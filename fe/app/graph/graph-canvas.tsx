@@ -17,6 +17,7 @@ import ForceGraph2D, {
 import {
   formulaDefinition,
   graphNodeCaption,
+  HIGHLIGHT_COLOR,
   RISK_STATUS_META,
   riskRuleStatus,
   structuredNodeValue,
@@ -45,6 +46,7 @@ type GraphCanvasProps = {
   viewPreset: GraphViewPreset;
   selectedNodeId: string | null;
   selectedLinkId: string | null;
+  highlightedNodeIds?: Set<string>;
   onNodeSelect: (node: CalculationGraphNode) => void;
   onLinkSelect: (link: CalculationGraphLink) => void;
   onClearSelection: () => void;
@@ -288,6 +290,7 @@ export default function GraphCanvas({
   viewPreset,
   selectedNodeId,
   selectedLinkId,
+  highlightedNodeIds,
   onNodeSelect,
   onLinkSelect,
   onClearSelection,
@@ -376,6 +379,20 @@ export default function GraphCanvas({
 
       context.save();
       context.globalAlpha = dimmed ? 0.2 : 1;
+
+      if (highlightedNodeIds?.has(node.id)) {
+        context.beginPath();
+        context.arc(node.x, node.y, style.radius + 7, 0, Math.PI * 2);
+        context.fillStyle = "rgba(251,191,36,.18)";
+        context.fill();
+        context.beginPath();
+        context.arc(node.x, node.y, style.radius + 5, 0, Math.PI * 2);
+        context.strokeStyle = HIGHLIGHT_COLOR;
+        context.lineWidth = 2 / globalScale;
+        context.setLineDash([4 / globalScale, 3 / globalScale]);
+        context.stroke();
+        context.setLineDash([]);
+      }
 
       if (selected) {
         context.beginPath();
@@ -498,6 +515,7 @@ export default function GraphCanvas({
     },
     [
       connectedNodeIds,
+      highlightedNodeIds,
       selectedLinkId,
       selectedLinkNodeIds,
       selectedNodeId,

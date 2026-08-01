@@ -9,22 +9,18 @@ import {
   Send,
   UserRound,
 } from "lucide-react";
-import { FormEvent, KeyboardEvent, useState } from "react";
+import { FormEvent, KeyboardEvent, useMemo, useState } from "react";
 
+import { GraphExplorer } from "@/app/graph/graph-explorer";
 import { API_REQUEST_HEADERS, apiUrl } from "@/lib/api";
-
-type CrisisChange = {
-  change_id: string;
-  category: "deadline" | "cost" | "payment" | "finance_condition";
-  operation: string;
-  value: string | number;
-  unit: string;
-  scope: string;
-  target_record_ids: string[];
-  target_field: string | null;
-  source_text: string;
-  confidence: number;
-};
+import {
+  CATEGORY_LABELS,
+  crisisGraphHighlights,
+  formatChangeValue,
+  getAffectedFields,
+  SCOPE_LABELS,
+  type CrisisChange,
+} from "@/lib/crisis-changes";
 
 type PlannerOutput = {
   draft_id: string;
@@ -67,108 +63,6 @@ type ApiError = {
   detail?: string;
 };
 
-type AffectedField = {
-  path: string;
-  label: string;
-};
-
-const CATEGORY_LABELS: Record<CrisisChange["category"], string> = {
-  deadline: "Thời hạn",
-  cost: "Chi phí",
-  payment: "Thanh toán",
-  finance_condition: "Điều kiện tài trợ",
-};
-
-const OPERATION_LABELS: Record<string, string> = {
-  SET: "Đặt thành",
-  INCREASE_BY: "Tăng thêm",
-  DECREASE_BY: "Giảm đi",
-  DELAY_BY: "Lùi",
-  ADVANCE_BY: "Đẩy sớm",
-  REPLACE_SCHEDULE: "Thay lịch",
-};
-
-const SCOPE_LABELS: Record<string, string> = {
-  CONTRACT: "Toàn hợp đồng",
-  REMAINING_ORDERS: "Các đơn hàng còn lại",
-  SPECIFIC_ORDERS: "Đơn hàng cụ thể",
-  UNPAID_INVOICES: "Hóa đơn chưa thanh toán",
-  SPECIFIC_INVOICES: "Hóa đơn cụ thể",
-  BANK_PRODUCT: "Sản phẩm ngân hàng",
-  CREDIT_PROFILE: "Hồ sơ tín dụng",
-};
-
-const UNIT_LABELS: Record<string, string> = {
-  DAYS: "ngày",
-  DATE: "",
-  VND: "VND",
-  PERCENT: "%",
-  PERCENTAGE_POINTS: "điểm phần trăm",
-  SCHEDULE: "",
-  MONTHS: "tháng",
-  TEXT: "",
-};
-
-const CONDITION_FIELD_LABELS: Record<string, string> = {
-  collateral_ratio: "Tỷ lệ tài sản bảo đảm",
-  annual_rate_or_fee: "Lãi suất hoặc phí năm",
-  processing_fee_rate: "Phí xử lý",
-  minimum_amount: "Hạn mức tối thiểu",
-  requested_amount: "Số tiền đề nghị cấp vốn",
-  tenor: "Kỳ hạn cấp vốn",
-  eligibility_score: "Điểm đủ điều kiện",
-  collateral_or_basis: "Cơ sở bảo đảm",
-};
-
-function getAffectedFields(change: CrisisChange): AffectedField[] {
-  switch (change.category) {
-    case "deadline":
-      return change.scope === "CONTRACT"
-        ? [{ path: "contract.end_date", label: "Ngày kết thúc hợp đồng" }]
-        : [{ path: "orders.due_date", label: "Ngày đến hạn của đơn hàng" }];
-    case "cost":
-      return [{
-        path: "orders.estimated_cost",
-        label: "Chi phí ước tính của đơn hàng",
-      }];
-    case "payment":
-      if (change.operation === "REPLACE_SCHEDULE" || change.unit === "SCHEDULE") {
-        return [{
-          path: "contract.payment_terms",
-          label: "Điều khoản và lịch thanh toán",
-        }];
-      }
-      if (change.unit === "DATE" || change.unit === "DAYS") {
-        return [{
-          path: "invoice.due_date",
-          label: "Ngày đến hạn thanh toán hóa đơn",
-        }];
-      }
-      return [{
-        path: "invoice.invoice_amount",
-        label: "Giá trị phải thanh toán của hóa đơn",
-      }];
-    case "finance_condition": {
-      const field = change.target_field ?? "";
-      const source = change.scope === "BANK_PRODUCT"
-        ? "bank_product"
-        : "credit_profile";
-      return [{
-        path: `${source}.${field}`,
-        label: CONDITION_FIELD_LABELS[field] ?? field,
-      }];
-    }
-  }
-}
-
-function formatChangeValue(change: CrisisChange): string {
-  const value = typeof change.value === "number"
-    ? new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 2 }).format(change.value)
-    : change.value;
-  const unit = UNIT_LABELS[change.unit] ?? change.unit;
-  return `${OPERATION_LABELS[change.operation] ?? change.operation} ${value}${unit === "%" ? unit : ` ${unit}`}`.trim();
-}
-
 async function readJson<T>(response: Response): Promise<T> {
   const payload = await response.json().catch(() => ({})) as T & ApiError;
   if (!response.ok) {
@@ -193,6 +87,18 @@ export function PlannerWorkspace() {
   const isConfirmed = draft?.status === "CONFIRMED";
   const canConfirm = Boolean(
     draft?.status === "READY_FOR_CONFIRMATION" && draft.requires_confirmation,
+  );
+
+  const graphContractId = draft?.contract_id || null;
+  // Before confirmation there is no scenario graph yet, so the panel reads the
+  // most recent graph in Neo4j; after it, the run pins its own graph_id.
+  const graphId = execution?.graph_id || null;
+  const graphHighlights = useMemo(
+    () =>
+      graphContractId
+        ? crisisGraphHighlights(draft?.changes || [], graphContractId)
+        : [],
+    [draft?.changes, graphContractId],
   );
 
   const sendMessage = async (event?: FormEvent) => {
@@ -353,291 +259,323 @@ export function PlannerWorkspace() {
   };
 
   return (
-    <section className="mx-auto grid w-full max-w-7xl gap-5 lg:grid-cols-[minmax(0,1.35fr)_minmax(340px,.65fr)]">
-      <div className="overflow-hidden rounded-3xl border border-[var(--fin-border)] bg-[var(--fin-surface)] shadow-2xl shadow-black/20">
-        <div className="border-b border-[var(--fin-soft-border)] px-5 py-5 sm:px-7">
-          <div className="flex flex-wrap items-start justify-between gap-4">
-            <div>
-              <p className="text-xs font-semibold uppercase tracking-[0.2em] text-emerald-500">
-                Crisis Planner
+    <div className="mx-auto flex w-full max-w-7xl flex-col gap-5">
+      <section className="grid gap-5 lg:grid-cols-[minmax(0,1.35fr)_minmax(340px,.65fr)]">
+        <div className="overflow-hidden rounded-3xl border border-[var(--fin-border)] bg-[var(--fin-surface)] shadow-2xl shadow-black/20">
+          <div className="border-b border-[var(--fin-soft-border)] px-5 py-5 sm:px-7">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div>
+                <p className="text-xs font-semibold uppercase tracking-[0.2em] text-emerald-500">
+                  Crisis Planner
+                </p>
+                <h1 className="mt-2 text-2xl font-semibold tracking-tight sm:text-3xl">
+                  Mô tả khủng hoảng, kiểm tra rồi xác nhận
+                </h1>
+                <p className="mt-2 max-w-2xl text-sm leading-6 text-[var(--fin-muted)]">
+                  Mô tả hợp đồng bằng mã, tên khách hàng hoặc nội dung nghiệp vụ. Planner sẽ
+                  tự nhận diện và lập mapping; chưa cập nhật dữ liệu hoặc chạy pipeline.
+                </p>
+              </div>
+              {draft && (
+                <button
+                  type="button"
+                  onClick={() => void resetDraft()}
+                  disabled={submitting}
+                  className="inline-flex items-center gap-2 rounded-xl border border-[var(--fin-soft-border)] px-3 py-2 text-sm font-medium text-[var(--fin-muted)] transition hover:border-emerald-500/40 hover:text-emerald-500 disabled:opacity-50"
+                >
+                  <RotateCcw className="size-4" />
+                  Bản nháp mới
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="flex min-h-[420px] flex-col">
+            <div className="flex-1 space-y-4 overflow-y-auto px-5 py-6 sm:px-7">
+              {messages.length === 0 ? (
+                <div className="flex min-h-64 flex-col items-center justify-center text-center">
+                  <div className="grid size-12 place-items-center rounded-2xl bg-emerald-500/10 text-emerald-500">
+                    <Bot className="size-6" />
+                  </div>
+                  <p className="mt-4 font-medium">Planner đang chờ Crisis Card</p>
+                  <p className="mt-2 max-w-md text-sm leading-6 text-[var(--fin-muted)]">
+                    Ví dụ: “Hợp đồng CON-004 trễ 10 ngày và chi phí các đơn hàng còn
+                    lại tăng 15%.”
+                  </p>
+                </div>
+              ) : (
+                messages.map((message) => (
+                  <div
+                    key={message.id}
+                    className={`flex gap-3 ${message.role === "user" ? "justify-end" : "justify-start"}`}
+                  >
+                    {message.role === "assistant" && (
+                      <span className="mt-1 grid size-8 shrink-0 place-items-center rounded-xl bg-emerald-500/10 text-emerald-500">
+                        <Bot className="size-4" />
+                      </span>
+                    )}
+                    <div
+                      className={`max-w-[82%] rounded-2xl px-4 py-3 text-sm leading-6 ${
+                        message.role === "user"
+                          ? "bg-emerald-500 text-emerald-950"
+                          : "border border-[var(--fin-soft-border)] bg-[var(--fin-surface-raised)]"
+                      }`}
+                    >
+                      {message.content}
+                    </div>
+                    {message.role === "user" && (
+                      <span className="mt-1 grid size-8 shrink-0 place-items-center rounded-xl bg-white/5 text-[var(--fin-muted)]">
+                        <UserRound className="size-4" />
+                      </span>
+                    )}
+                  </div>
+                ))
+              )}
+              {submitting && (
+                <div className="flex items-center gap-3 text-sm text-[var(--fin-muted)]">
+                  <LoaderCircle className="size-4 animate-spin text-emerald-500" />
+                  Planner đang phân tích...
+                </div>
+              )}
+            </div>
+
+            <form
+              onSubmit={(event) => void sendMessage(event)}
+              className="border-t border-[var(--fin-soft-border)] p-4 sm:p-5"
+            >
+              {error && (
+                <div className="mb-3 flex items-start gap-2 rounded-xl border border-red-500/20 bg-red-500/10 px-3 py-2 text-sm text-red-400">
+                  <CircleAlert className="mt-0.5 size-4 shrink-0" />
+                  {error}
+                </div>
+              )}
+              <div className="flex items-end gap-3">
+                <textarea
+                  value={input}
+                  onChange={(event) => setInput(event.target.value)}
+                  onKeyDown={handleComposerKeyDown}
+                  disabled={submitting || isConfirmed}
+                  rows={2}
+                  maxLength={4000}
+                  placeholder={
+                    isConfirmed
+                      ? "Mapping đã được xác nhận."
+                      : draft
+                        ? "Bổ sung hoặc sửa dữ kiện cho bản nháp..."
+                        : "Nhập Crisis Card; có thể nêu mã, khách hàng hoặc mô tả hợp đồng..."
+                  }
+                  className="min-h-12 flex-1 resize-none rounded-2xl border border-[var(--fin-soft-border)] bg-[var(--fin-surface-raised)] px-4 py-3 text-sm leading-6 outline-none transition placeholder:text-[var(--fin-muted)] focus:border-emerald-500/60 disabled:cursor-not-allowed disabled:opacity-60"
+                />
+                <button
+                  type="submit"
+                  disabled={!input.trim() || submitting || isConfirmed}
+                  aria-label="Gửi cho Planner"
+                  className="grid size-12 shrink-0 place-items-center rounded-2xl bg-emerald-500 text-emerald-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <Send className="size-5" />
+                </button>
+              </div>
+              <p className="mt-2 text-xs text-[var(--fin-muted)]">
+                Enter để gửi · Shift + Enter để xuống dòng
               </p>
-              <h1 className="mt-2 text-2xl font-semibold tracking-tight sm:text-3xl">
-                Mô tả khủng hoảng, kiểm tra rồi xác nhận
-              </h1>
-              <p className="mt-2 max-w-2xl text-sm leading-6 text-[var(--fin-muted)]">
-                Mô tả hợp đồng bằng mã, tên khách hàng hoặc nội dung nghiệp vụ. Planner sẽ
-                tự nhận diện và lập mapping; chưa cập nhật dữ liệu hoặc chạy pipeline.
+            </form>
+          </div>
+        </div>
+
+        <aside className="self-start rounded-3xl border border-[var(--fin-border)] bg-[var(--fin-surface)] p-5 shadow-2xl shadow-black/20 sm:p-6 lg:sticky lg:top-28">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <p className="text-xs font-semibold uppercase tracking-[0.18em] text-emerald-500">
+                Mapping đề xuất
+              </p>
+              <p className="mt-2 font-mono text-sm text-[var(--fin-muted)]">
+                {draft?.contract_id ?? "Hợp đồng sẽ được nhận diện từ nội dung chat"}
               </p>
             </div>
             {draft && (
-              <button
-                type="button"
-                onClick={() => void resetDraft()}
-                disabled={submitting}
-                className="inline-flex items-center gap-2 rounded-xl border border-[var(--fin-soft-border)] px-3 py-2 text-sm font-medium text-[var(--fin-muted)] transition hover:border-emerald-500/40 hover:text-emerald-500 disabled:opacity-50"
-              >
-                <RotateCcw className="size-4" />
-                Bản nháp mới
-              </button>
-            )}
-          </div>
-        </div>
-
-        <div className="flex min-h-[420px] flex-col">
-          <div className="flex-1 space-y-4 overflow-y-auto px-5 py-6 sm:px-7">
-            {messages.length === 0 ? (
-              <div className="flex min-h-64 flex-col items-center justify-center text-center">
-                <div className="grid size-12 place-items-center rounded-2xl bg-emerald-500/10 text-emerald-500">
-                  <Bot className="size-6" />
-                </div>
-                <p className="mt-4 font-medium">Planner đang chờ Crisis Card</p>
-                <p className="mt-2 max-w-md text-sm leading-6 text-[var(--fin-muted)]">
-                  Ví dụ: “Hợp đồng CON-004 trễ 10 ngày và chi phí các đơn hàng còn
-                  lại tăng 15%.”
-                </p>
-              </div>
-            ) : (
-              messages.map((message) => (
-                <div
-                  key={message.id}
-                  className={`flex gap-3 ${message.role === "user" ? "justify-end" : "justify-start"}`}
-                >
-                  {message.role === "assistant" && (
-                    <span className="mt-1 grid size-8 shrink-0 place-items-center rounded-xl bg-emerald-500/10 text-emerald-500">
-                      <Bot className="size-4" />
-                    </span>
-                  )}
-                  <div
-                    className={`max-w-[82%] rounded-2xl px-4 py-3 text-sm leading-6 ${
-                      message.role === "user"
-                        ? "bg-emerald-500 text-emerald-950"
-                        : "border border-[var(--fin-soft-border)] bg-[var(--fin-surface-raised)]"
-                    }`}
-                  >
-                    {message.content}
-                  </div>
-                  {message.role === "user" && (
-                    <span className="mt-1 grid size-8 shrink-0 place-items-center rounded-xl bg-white/5 text-[var(--fin-muted)]">
-                      <UserRound className="size-4" />
-                    </span>
-                  )}
-                </div>
-              ))
-            )}
-            {submitting && (
-              <div className="flex items-center gap-3 text-sm text-[var(--fin-muted)]">
-                <LoaderCircle className="size-4 animate-spin text-emerald-500" />
-                Planner đang phân tích...
-              </div>
-            )}
-          </div>
-
-          <form
-            onSubmit={(event) => void sendMessage(event)}
-            className="border-t border-[var(--fin-soft-border)] p-4 sm:p-5"
-          >
-            {error && (
-              <div className="mb-3 flex items-start gap-2 rounded-xl border border-red-500/20 bg-red-500/10 px-3 py-2 text-sm text-red-400">
-                <CircleAlert className="mt-0.5 size-4 shrink-0" />
-                {error}
-              </div>
-            )}
-            <div className="flex items-end gap-3">
-              <textarea
-                value={input}
-                onChange={(event) => setInput(event.target.value)}
-                onKeyDown={handleComposerKeyDown}
-                disabled={submitting || isConfirmed}
-                rows={2}
-                maxLength={4000}
-                placeholder={
+              <span
+                className={`rounded-full px-3 py-1 text-xs font-semibold ${
                   isConfirmed
-                    ? "Mapping đã được xác nhận."
-                    : draft
-                      ? "Bổ sung hoặc sửa dữ kiện cho bản nháp..."
-                      : "Nhập Crisis Card; có thể nêu mã, khách hàng hoặc mô tả hợp đồng..."
-                }
-                className="min-h-12 flex-1 resize-none rounded-2xl border border-[var(--fin-soft-border)] bg-[var(--fin-surface-raised)] px-4 py-3 text-sm leading-6 outline-none transition placeholder:text-[var(--fin-muted)] focus:border-emerald-500/60 disabled:cursor-not-allowed disabled:opacity-60"
-              />
-              <button
-                type="submit"
-                disabled={!input.trim() || submitting || isConfirmed}
-                aria-label="Gửi cho Planner"
-                className="grid size-12 shrink-0 place-items-center rounded-2xl bg-emerald-500 text-emerald-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-40"
+                    ? "bg-emerald-500/15 text-emerald-500"
+                    : canConfirm
+                      ? "bg-amber-500/15 text-amber-400"
+                      : "bg-white/5 text-[var(--fin-muted)]"
+                }`}
               >
-                <Send className="size-5" />
-              </button>
-            </div>
-            <p className="mt-2 text-xs text-[var(--fin-muted)]">
-              Enter để gửi · Shift + Enter để xuống dòng
-            </p>
-          </form>
-        </div>
-      </div>
-
-      <aside className="self-start rounded-3xl border border-[var(--fin-border)] bg-[var(--fin-surface)] p-5 shadow-2xl shadow-black/20 sm:p-6 lg:sticky lg:top-28">
-        <div className="flex items-center justify-between gap-3">
-          <div>
-            <p className="text-xs font-semibold uppercase tracking-[0.18em] text-emerald-500">
-              Mapping đề xuất
-            </p>
-            <p className="mt-2 font-mono text-sm text-[var(--fin-muted)]">
-              {draft?.contract_id ?? "Hợp đồng sẽ được nhận diện từ nội dung chat"}
-            </p>
+                {isConfirmed ? "Đã xác nhận" : canConfirm ? "Chờ xác nhận" : "Đang thu thập"}
+              </span>
+            )}
           </div>
-          {draft && (
-            <span
-              className={`rounded-full px-3 py-1 text-xs font-semibold ${
-                isConfirmed
-                  ? "bg-emerald-500/15 text-emerald-500"
-                  : canConfirm
-                    ? "bg-amber-500/15 text-amber-400"
-                    : "bg-white/5 text-[var(--fin-muted)]"
-              }`}
-            >
-              {isConfirmed ? "Đã xác nhận" : canConfirm ? "Chờ xác nhận" : "Đang thu thập"}
-            </span>
-          )}
-        </div>
 
-        <div className="mt-5 space-y-3">
-          {draft?.changes.length ? (
-            draft.changes.map((change) => {
-              const affectedFields = getAffectedFields(change);
-              return (
-                <article
-                  key={change.change_id}
-                  className="rounded-2xl border border-[var(--fin-soft-border)] bg-[var(--fin-surface-raised)] p-4"
-                >
-                  <div className="flex items-center justify-between gap-3">
-                    <div>
-                      <p className="text-xs font-mono text-[var(--fin-muted)]">
-                        {change.change_id}
-                      </p>
-                      <h2 className="mt-1 font-semibold">
-                        {CATEGORY_LABELS[change.category]}
-                      </h2>
+          <div className="mt-5 space-y-3">
+            {draft?.changes.length ? (
+              draft.changes.map((change) => {
+                const affectedFields = getAffectedFields(change);
+                return (
+                  <article
+                    key={change.change_id}
+                    className="rounded-2xl border border-[var(--fin-soft-border)] bg-[var(--fin-surface-raised)] p-4"
+                  >
+                    <div className="flex items-center justify-between gap-3">
+                      <div>
+                        <p className="text-xs font-mono text-[var(--fin-muted)]">
+                          {change.change_id}
+                        </p>
+                        <h2 className="mt-1 font-semibold">
+                          {CATEGORY_LABELS[change.category]}
+                        </h2>
+                      </div>
+                      <span className="text-xs font-medium text-emerald-500">
+                        {Math.round(change.confidence * 100)}%
+                      </span>
                     </div>
-                    <span className="text-xs font-medium text-emerald-500">
-                      {Math.round(change.confidence * 100)}%
-                    </span>
-                  </div>
-                  <p className="mt-4 text-lg font-semibold text-emerald-500">
-                    {formatChangeValue(change)}
-                  </p>
-                  <dl className="mt-4 space-y-2 text-sm">
-                    <div className="flex justify-between gap-4">
-                      <dt className="text-[var(--fin-muted)]">Phạm vi</dt>
-                      <dd className="text-right">
-                        {SCOPE_LABELS[change.scope] ?? change.scope}
-                      </dd>
-                    </div>
-                    {change.target_record_ids.length > 0 && (
+                    <p className="mt-4 text-lg font-semibold text-emerald-500">
+                      {formatChangeValue(change)}
+                    </p>
+                    <dl className="mt-4 space-y-2 text-sm">
                       <div className="flex justify-between gap-4">
-                        <dt className="text-[var(--fin-muted)]">
-                          Bản ghi mục tiêu
-                        </dt>
-                        <dd className="text-right font-mono text-xs">
-                          {change.target_record_ids.join(", ")}
+                        <dt className="text-[var(--fin-muted)]">Phạm vi</dt>
+                        <dd className="text-right">
+                          {SCOPE_LABELS[change.scope] ?? change.scope}
                         </dd>
                       </div>
-                    )}
-                    <div className="border-t border-[var(--fin-soft-border)] pt-2">
-                      <dt className="text-[var(--fin-muted)]">
-                        Trường sẽ thay đổi
-                      </dt>
-                      <dd className="mt-2 space-y-2">
-                        {affectedFields.map((field) => (
-                          <div key={field.path}>
-                            <code className="inline-flex rounded-md bg-emerald-500/10 px-2 py-1 font-mono text-xs text-emerald-400">
-                              {field.path}
-                            </code>
-                            <p className="mt-1 text-xs leading-5 text-[var(--fin-muted)]">
-                              {field.label}
-                            </p>
-                          </div>
-                        ))}
-                      </dd>
-                    </div>
-                    <div className="border-t border-[var(--fin-soft-border)] pt-2">
-                      <dt className="text-[var(--fin-muted)]">Nguồn trích xuất</dt>
-                      <dd className="mt-1 leading-5">“{change.source_text}”</dd>
-                    </div>
-                  </dl>
-                </article>
-              );
-            })
-          ) : (
-            <div className="rounded-2xl border border-dashed border-[var(--fin-soft-border)] px-4 py-10 text-center text-sm leading-6 text-[var(--fin-muted)]">
-              Mapping sẽ xuất hiện sau khi Planner phân tích tin nhắn đầu tiên.
+                      {change.target_record_ids.length > 0 && (
+                        <div className="flex justify-between gap-4">
+                          <dt className="text-[var(--fin-muted)]">
+                            Bản ghi mục tiêu
+                          </dt>
+                          <dd className="text-right font-mono text-xs">
+                            {change.target_record_ids.join(", ")}
+                          </dd>
+                        </div>
+                      )}
+                      <div className="border-t border-[var(--fin-soft-border)] pt-2">
+                        <dt className="text-[var(--fin-muted)]">
+                          Trường sẽ thay đổi
+                        </dt>
+                        <dd className="mt-2 space-y-2">
+                          {affectedFields.map((field) => (
+                            <div key={field.path}>
+                              <code className="inline-flex rounded-md bg-emerald-500/10 px-2 py-1 font-mono text-xs text-emerald-400">
+                                {field.path}
+                              </code>
+                              <p className="mt-1 text-xs leading-5 text-[var(--fin-muted)]">
+                                {field.label}
+                              </p>
+                            </div>
+                          ))}
+                        </dd>
+                      </div>
+                      <div className="border-t border-[var(--fin-soft-border)] pt-2">
+                        <dt className="text-[var(--fin-muted)]">Nguồn trích xuất</dt>
+                        <dd className="mt-1 leading-5">“{change.source_text}”</dd>
+                      </div>
+                    </dl>
+                  </article>
+                );
+              })
+            ) : (
+              <div className="rounded-2xl border border-dashed border-[var(--fin-soft-border)] px-4 py-10 text-center text-sm leading-6 text-[var(--fin-muted)]">
+                Mapping sẽ xuất hiện sau khi Planner phân tích tin nhắn đầu tiên.
+              </div>
+            )}
+          </div>
+
+          {draft?.missing_fields.length ? (
+            <div className="mt-4 rounded-2xl border border-amber-500/20 bg-amber-500/10 p-4 text-sm text-amber-300">
+              Cần làm rõ: {draft.missing_fields.join(", ")}
             </div>
-          )}
+          ) : null}
+
+          {execution ? (
+            <div className="mt-4 rounded-2xl border border-emerald-500/20 bg-emerald-500/10 p-4 text-sm">
+              <p className="font-semibold text-emerald-400">
+                Finance–Risk–Decision đã hoàn tất
+              </p>
+              <dl className="mt-3 space-y-2 text-xs">
+                <div className="flex justify-between gap-4">
+                  <dt className="text-[var(--fin-muted)]">Scenario</dt>
+                  <dd className="text-right font-mono">
+                    {execution.scenario_id}
+                  </dd>
+                </div>
+                <div className="flex justify-between gap-4">
+                  <dt className="text-[var(--fin-muted)]">Session</dt>
+                  <dd className="font-mono">
+                    {execution.baseline_session_id}
+                  </dd>
+                </div>
+                <div className="flex justify-between gap-4">
+                  <dt className="text-[var(--fin-muted)]">Đã ghi</dt>
+                  <dd className="text-right">
+                    FinanceChange, RiskChange, DecisionChange
+                  </dd>
+                </div>
+                <div className="flex justify-between gap-4">
+                  <dt className="text-[var(--fin-muted)]">Graph</dt>
+                  <dd className="text-right font-mono">
+                    {execution.graph_id}
+                  </dd>
+                </div>
+                <div className="flex justify-between gap-4">
+                  <dt className="text-[var(--fin-muted)]">Calculators</dt>
+                  <dd className="text-right">
+                    {execution.calculators_run.join(", ")}
+                  </dd>
+                </div>
+              </dl>
+            </div>
+          ) : null}
+
+          <button
+            type="button"
+            onClick={() => void confirmDraft()}
+            disabled={!canConfirm || submitting}
+            className="mt-5 inline-flex h-12 w-full items-center justify-center gap-2 rounded-2xl bg-emerald-500 font-semibold text-emerald-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:bg-white/5 disabled:text-[var(--fin-muted)]"
+          >
+            <Check className="size-5" />
+            {submitting
+              ? "Đang chạy Finance–Risk–Decision..."
+              : isConfirmed
+                ? "Scenario pipeline đã hoàn tất"
+                : "Xác nhận và chạy scenario"}
+          </button>
+          <p className="mt-3 text-center text-xs leading-5 text-[var(--fin-muted)]">
+            Dùng Finance baseline session 92, chạy Risk–Decision bằng state cục bộ
+            và chỉ ghi ba package vào context khi toàn bộ luồng hoàn tất.
+          </p>
+        </aside>
+      </section>
+
+      <section className="space-y-3">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <p className="text-xs font-semibold uppercase tracking-[0.18em] text-emerald-500">
+              Bản đồ tính toán
+            </p>
+            <h2 className="mt-2 text-xl font-semibold tracking-tight sm:text-2xl">
+              Crisis Card chạm vào đâu trong graph
+            </h2>
+            <p className="mt-2 max-w-2xl text-sm leading-6 text-[var(--fin-muted)]">
+              {graphContractId
+                ? "Scenario chạy trên state cục bộ nên graph vẫn giữ giá trị baseline; phần tô sáng cho biết change sẽ làm lệch node nào."
+                : "Đang xem graph baseline. Khi Planner khóa được mã hợp đồng, graph sẽ chuyển sang hợp đồng đó và tô sáng node bị Crisis Card tác động."}
+            </p>
+          </div>
+          <span className="shrink-0 rounded-full bg-white/5 px-3 py-1 font-mono text-xs font-semibold text-[var(--fin-muted)]">
+            {execution ? execution.graph_id : "Graph baseline gần nhất"}
+          </span>
         </div>
 
-        {draft?.missing_fields.length ? (
-          <div className="mt-4 rounded-2xl border border-amber-500/20 bg-amber-500/10 p-4 text-sm text-amber-300">
-            Cần làm rõ: {draft.missing_fields.join(", ")}
-          </div>
-        ) : null}
-
-        {execution ? (
-          <div className="mt-4 rounded-2xl border border-emerald-500/20 bg-emerald-500/10 p-4 text-sm">
-            <p className="font-semibold text-emerald-400">
-              Finance–Risk–Decision đã hoàn tất
-            </p>
-            <dl className="mt-3 space-y-2 text-xs">
-              <div className="flex justify-between gap-4">
-                <dt className="text-[var(--fin-muted)]">Scenario</dt>
-                <dd className="text-right font-mono">
-                  {execution.scenario_id}
-                </dd>
-              </div>
-              <div className="flex justify-between gap-4">
-                <dt className="text-[var(--fin-muted)]">Session</dt>
-                <dd className="font-mono">
-                  {execution.baseline_session_id}
-                </dd>
-              </div>
-              <div className="flex justify-between gap-4">
-                <dt className="text-[var(--fin-muted)]">Đã ghi</dt>
-                <dd className="text-right">
-                  FinanceChange, RiskChange, DecisionChange
-                </dd>
-              </div>
-              <div className="flex justify-between gap-4">
-                <dt className="text-[var(--fin-muted)]">Graph</dt>
-                <dd className="text-right font-mono">
-                  {execution.graph_id}
-                </dd>
-              </div>
-              <div className="flex justify-between gap-4">
-                <dt className="text-[var(--fin-muted)]">Calculators</dt>
-                <dd className="text-right">
-                  {execution.calculators_run.join(", ")}
-                </dd>
-              </div>
-            </dl>
-          </div>
-        ) : null}
-
-        <button
-          type="button"
-          onClick={() => void confirmDraft()}
-          disabled={!canConfirm || submitting}
-          className="mt-5 inline-flex h-12 w-full items-center justify-center gap-2 rounded-2xl bg-emerald-500 font-semibold text-emerald-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:bg-white/5 disabled:text-[var(--fin-muted)]"
-        >
-          <Check className="size-5" />
-          {submitting
-            ? "Đang chạy Finance–Risk–Decision..."
-            : isConfirmed
-              ? "Scenario pipeline đã hoàn tất"
-              : "Xác nhận và chạy scenario"}
-        </button>
-        <p className="mt-3 text-center text-xs leading-5 text-[var(--fin-muted)]">
-          Dùng Finance baseline session 92, chạy Risk–Decision bằng state cục bộ
-          và chỉ ghi ba package vào context khi toàn bộ luồng hoàn tất.
-        </p>
-      </aside>
-    </section>
+        {/* Rendered even without a draft: the baseline graph is worth reading on
+            its own, and the contract picker stays live until Planner pins one. */}
+        <GraphExplorer
+          graphId={graphId}
+          contractId={graphContractId}
+          lockContract={Boolean(graphContractId)}
+          highlights={graphHighlights}
+        />
+      </section>
+    </div>
   );
 }

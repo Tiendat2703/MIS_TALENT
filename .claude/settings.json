@@ -3,7 +3,24 @@
     "allow": [
       "Bash(python3 -c ' *)",
       "Bash(curl -s -o /dev/null -w \"agent %{http_code}\\\\n\" http://localhost:3000/agent)",
-      "Bash(git fetch *)"
+      "Bash(git fetch *)",
+      "Bash(git checkout *)",
+      "Bash(.venv/bin/python -c ' *)",
+      "Bash(.venv/bin/python -m pytest tests/ -q)",
+      "Bash(.venv/bin/python -m pytest tests/test_planner_trace_service.py -q)",
+      "Bash(curl -s -m 5 http://127.0.0.1:8080/planner/drafts/crisis-d3daa6a1b81040fe951679fcd54ac90d -w \"\\\\nHTTP %{http_code}\\\\n\")",
+      "Bash(curl -s -m 20 -X POST http://127.0.0.1:8080/planner/drafts/crisis-d3daa6a1b81040fe951679fcd54ac90d/confirm -H \"Accept: application/json\" -w \"\\\\nHTTP %{http_code}\\\\n\")",
+      "Bash(.venv/bin/python -m pytest tests/test_planner_execution_api.py -q)",
+      "Bash(.venv/bin/python -m pytest tests/test_planner_agent.py::test_planner_api_lifecycle -q)",
+      "Bash(curl -s -m 10 \"http://127.0.0.1:8080/planner/scenarios/CRISIS-PLN-49745A0B7436EF1DDE06/trace\" -o /dev/null -w \"backend trace endpoint: HTTP %{http_code}\\\\n\")",
+      "Bash(.venv/bin/python -c \"from app import api; print\\('import OK'\\)\")",
+      "Bash(curl -s -m 10 -X POST http://127.0.0.1:8080/planner/drafts/khong-co-that/confirm/start -w \"\\\\nHTTP %{http_code}\\\\n\")",
+      "Bash(curl -s -N -m 25 \"http://127.0.0.1:8080/planner/drafts/khong-co-that/events\")",
+      "Bash(curl -s -m 10 -X POST http://127.0.0.1:8080/planner/drafts/khong-co-that/confirm/start -o /dev/null -w \"start HTTP %{http_code}\\\\n\")",
+      "Bash(curl -s -N -m 20 \"http://127.0.0.1:8080/planner/drafts/khong-co-that/events\")",
+      "Bash(curl -s -m 10 -X POST \"http://127.0.0.1:8080/planner/drafts/probe-relay-$$/confirm/start\" -o /dev/null -w \"start HTTP %{http_code}\\\\n\")",
+      "Bash(curl -s -N -m 20 \"http://127.0.0.1:8080/planner/drafts/probe-relay-$$/events\")",
+      "Bash(git add *)"
     ]
   }
 }

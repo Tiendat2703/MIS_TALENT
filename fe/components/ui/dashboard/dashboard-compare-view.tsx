@@ -7,36 +7,52 @@ import {
   metricDelta,
 } from "./scenario-dashboard-adapters";
 import {
+  ApprovalMethodMismatch,
   BankGateScenarioNote,
   CashflowChart,
-  DecisionActionsScenarioNote,
+  ScenarioSymbolicApproval,
   DecisionCard,
   DecisionTransition,
   EmptyScenarioPanel,
   HumanGateCard,
   RiskChangePanel,
 } from "./scenario-dashboard-components";
-import type { CrisisChangeAudit, ScenarioDashboardModel } from "./scenario-dashboard-types";
+import type {
+  ApprovalChange,
+  CrisisChangeAudit,
+  ScenarioDashboardModel,
+} from "./scenario-dashboard-types";
 
 export function DashboardCompareView({
   before,
   after,
   changes,
   bankGate,
+  scenarioBankGate,
+  approvalChange,
   decisionIdentitySlot,
   decisionInfoSlot,
   decisionActionsSlot,
+  unavailableMessage,
 }: {
   before: ScenarioDashboardModel;
   after: ScenarioDashboardModel;
   changes: CrisisChangeAudit[];
   bankGate?: ReactNode;
+  scenarioBankGate?: ReactNode;
+  approvalChange?: ApprovalChange | null;
   decisionIdentitySlot?: ReactNode;
   decisionInfoSlot?: ReactNode;
   decisionActionsSlot?: ReactNode;
+  unavailableMessage?: string | null;
 }) {
   if (!before.available || !after.available) {
-    return <EmptyScenarioPanel message="Compare cần đồng thời baseline pack và scenario pack hoàn chỉnh." />;
+    return (
+      <EmptyScenarioPanel
+        message={unavailableMessage
+          ?? "Compare cần đồng thời baseline pack và scenario pack hoàn chỉnh."}
+      />
+    );
   }
   return (
     <div className="space-y-4">
@@ -60,7 +76,16 @@ export function DashboardCompareView({
         <CashflowChart points={before.cashflow} secondaryPoints={after.cashflow} title="Cashflow comparison chart" />
         <RiskChangePanel before={before.risk} after={after.risk} />
       </section>
-      <section className="grid gap-4 xl:grid-cols-2"><HumanGateCard gate={before.humanGate} tone="before" precheckSlot={bankGate} /><HumanGateCard gate={after.humanGate} tone="after" precheckSlot={<BankGateScenarioNote />} /></section>
+      <section className="grid gap-4 xl:grid-cols-2"><HumanGateCard
+          gate={before.humanGate}
+          tone="before"
+          precheckSlot={<>{bankGate}<ApprovalMethodMismatch approval={approvalChange} tone="before" /></>}
+        />
+        <HumanGateCard
+          gate={after.humanGate}
+          tone="after"
+          precheckSlot={scenarioBankGate ?? <BankGateScenarioNote approval={approvalChange} />}
+        /></section>
       <section className="grid gap-4 xl:grid-cols-2">
         <DecisionCard
           decision={before.decision}
@@ -72,11 +97,13 @@ export function DashboardCompareView({
         />
         <DecisionCard
           decision={after.decision}
+          baselineReasons={before.decision.reasons}
+          baselineRisk={before.risk}
           risk={after.risk}
           tone="after"
           identitySlot={decisionIdentitySlot}
           infoSlot={decisionInfoSlot}
-          actionsSlot={<DecisionActionsScenarioNote />}
+          actionsSlot={<ScenarioSymbolicApproval key={after.contractId} />}
         />
       </section>
       <section className="rounded-xl border border-[var(--fin-soft-border)] bg-[var(--fin-surface)] p-4 sm:p-5">

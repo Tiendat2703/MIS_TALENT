@@ -1,18 +1,30 @@
+"use client";
+
 import {
   AlertTriangle,
+  ChevronDown,
   ArrowRight,
   Check,
   CheckCircle2,
   CircleDollarSign,
+  Clock3,
   GitCompareArrows,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 
 import { formatMetricValue } from "./scenario-dashboard-adapters";
+import {
+  NUMBER_TOKEN,
+  normalizeNumericToken,
+  numericTokens,
+  presentDecisionReason,
+  splitReasonConclusion,
+} from "./decision-reason-presentation";
 import type {
+  ApprovalChange,
   CashflowPoint,
   DashboardMetric,
   DecisionViewModel,
@@ -63,21 +75,6 @@ function monthX(index: number, length: number): number {
   return length <= 1 ? 50 : 8 + (index / (length - 1)) * 84;
 }
 
-function chartPath(
-  points: CashflowPoint[],
-  accessor: (point: CashflowPoint) => number | null,
-  min: number,
-  range: number,
-): string {
-  const available = points
-    .map((point, index) => ({ value: accessor(point), index }))
-    .filter((item): item is { value: number; index: number } => item.value !== null);
-  return available.map((item, pointIndex) => {
-    const x = monthX(item.index, points.length);
-    const y = 88 - ((item.value - min) / range) * 72;
-    return `${pointIndex === 0 ? "M" : "L"} ${x.toFixed(2)} ${y.toFixed(2)}`;
-  }).join(" ");
-}
 
 function negativeMonthsBand(points: CashflowPoint[]): { x: number; width: number } | null {
   const negativeIndexes = points
@@ -149,15 +146,60 @@ export function CashflowChart({
   const min = Math.min(...allValues);
   const max = Math.max(...allValues);
   const range = max - min || 1;
-  const mainPath = chartPath(points, (point) => point.projectedClosingCash, min, range);
-  const reservePath = chartPath(points, (point) => point.cashReserveMinimum, min, range);
-  const secondaryPath = secondaryPoints
-    ? chartPath(secondaryPoints, (point) => point.projectedClosingCash, min, range)
-    : "";
   const negativeBand = negativeMonthsBand(secondaryPoints ?? points);
+  // Percent-of-plot-height, measured from the bottom. Bars, gridlines and month
+  // labels all derive from this one scale, so nothing can drift apart.
+  const pctOf = (value: number) => ((value - min) / range) * 100;
+  const gridValues = [100, 66.6, 33.3, 0].map((pct) => ({
+    pct,
+    value: min + (pct / 100) * range,
+  }));
+  const zeroPct = min < 0 && max > 0 ? pctOf(0) : null;
+  // Columns grow from the zero line when the series crosses it, otherwise from
+  // the axis floor, so a negative month reads as a bar hanging below zero.
+  const basePct = zeroPct ?? 0;
+  const reserveValue = points.find((point) => point.cashReserveMinimum !== null)?.cashReserveMinimum ?? null;
+  const reservePct = reserveValue === null ? null : pctOf(reserveValue);
   const mainColor = tone === "after" ? "#fb923c" : "#38bdf8";
   const secondaryColor = "#fb923c";
-  const reserveColor = "#a1a1aa";
+
+  const groups = points.map((point, index) => {
+    const after = secondaryPoints?.[index]?.projectedClosingCash ?? null;
+    const series: Array<{ value: number | null; color: string; key: string }> = secondaryPoints
+      ? [
+          { value: point.projectedClosingCash, color: "#38bdf8", key: "before" },
+          { value: after, color: secondaryColor, key: "after" },
+        ]
+      : [{ value: point.projectedClosingCash, color: mainColor, key: "main" }];
+
+    return {
+      month: point.month,
+      bars: series.flatMap((entry) => {
+        if (entry.value === null) return [];
+        const valuePct = pctOf(entry.value);
+        const belowReserve =
+          point.cashReserveMinimum !== null && entry.value < point.cashReserveMinimum;
+        // Compare mode must keep the series colours: a month where both sides
+        // are negative would otherwise render as two identical red bars and
+        // lose the baseline-versus-crisis reading. The sign is already legible
+        // from the bar hanging below the zero line and the negative band.
+        const fill = secondaryPoints
+          ? entry.color
+          : entry.value < 0
+            ? "#f43f5e"
+            : belowReserve
+              ? "#fbbf24"
+              : entry.color;
+        return [{
+          key: `${point.month}-${entry.key}`,
+          bottom: Math.min(valuePct, basePct),
+          height: Math.max(Math.abs(valuePct - basePct), 0.8),
+          negative: entry.value < 0,
+          fill,
+        }];
+      }),
+    };
+  });
 
   return (
     <section className="overflow-hidden rounded-xl border border-[var(--fin-soft-border)] bg-[var(--fin-surface)] p-4 sm:p-5">
@@ -168,30 +210,105 @@ export function CashflowChart({
         </div>
         {!secondaryPoints && (
           <div className="flex flex-wrap gap-3 text-[10px] text-[var(--fin-muted)]">
-            <span className="inline-flex items-center gap-1.5"><span className={`size-2 rounded-full ${tone === "after" ? "bg-orange-400" : "bg-sky-400"}`} />Tiền cuối kỳ</span>
-            <span className="inline-flex items-center gap-1.5"><span className="size-2 rounded-full bg-zinc-400" />Dự trữ tối thiểu</span>
+            <span className="inline-flex items-center gap-1.5"><span className={`size-2 rounded-sm ${tone === "after" ? "bg-orange-400" : "bg-sky-400"}`} />Đạt dự trữ</span>
+            <span className="inline-flex items-center gap-1.5"><span className="size-2 rounded-sm bg-amber-400" />Dưới dự trữ</span>
+            <span className="inline-flex items-center gap-1.5"><span className="size-2 rounded-sm bg-rose-500" />Âm tiền mặt</span>
+            <span className="inline-flex items-center gap-1.5"><span className="h-0.5 w-3 bg-zinc-400" />Dự trữ tối thiểu</span>
           </div>
         )}
       </div>
       <div className={secondaryPoints ? "mt-4 grid gap-4 lg:grid-cols-[minmax(0,1fr)_11rem]" : undefined}>
         <div>
-          <svg viewBox="0 0 100 100" role="img" aria-label={title} className={`${secondaryPoints ? "" : "mt-4"} h-52 w-full overflow-visible`}>
-            {[16, 40, 64, 88].map((y) => <line key={y} x1="8" x2="92" y1={y} y2={y} stroke="currentColor" className="text-white/10" strokeWidth="0.4" />)}
-            {negativeBand ? <rect x={negativeBand.x} y="8" width={negativeBand.width} height="84" fill="#f43f5e" opacity="0.14" /> : null}
-            {reservePath ? <path d={reservePath} fill="none" stroke={reserveColor} strokeWidth="1.2" strokeDasharray="3 2" /> : null}
-            {mainPath ? <path d={mainPath} fill="none" stroke={mainColor} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /> : null}
-            {secondaryPath ? <path d={secondaryPath} fill="none" stroke={secondaryColor} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /> : null}
-          </svg>
-          <div className="mt-1 flex justify-between font-mono text-[9px] text-[var(--fin-muted)]">
-            <span>{points[0]?.month}</span>
-            <span>{points.at(-1)?.month}</span>
+          <div className={`${secondaryPoints ? "" : "mt-4"} flex gap-2`}>
+            <div className="relative h-56 w-16 shrink-0">
+              {gridValues.map((entry) => (
+                <span
+                  key={entry.pct}
+                  className="absolute right-0 translate-y-1/2 font-mono text-[9px] tabular-nums text-[var(--fin-muted)]"
+                  style={{ bottom: `${entry.pct}%` }}
+                >
+                  {formatCashCompact(entry.value)}
+                </span>
+              ))}
+            </div>
+
+            <div className="relative h-56 min-w-0 flex-1" role="img" aria-label={title}>
+              {gridValues.map((entry) => (
+                <span
+                  key={entry.pct}
+                  aria-hidden="true"
+                  className="absolute inset-x-0 border-t border-white/10"
+                  style={{ bottom: `${entry.pct}%` }}
+                />
+              ))}
+              {negativeBand ? (
+                <span
+                  aria-hidden="true"
+                  className="absolute inset-y-0 bg-rose-500/10"
+                  style={{
+                    left: `${((negativeBand.x - 8) / 84) * 100}%`,
+                    width: `${(negativeBand.width / 84) * 100}%`,
+                  }}
+                />
+              ) : null}
+              {reservePct !== null ? (
+                <span
+                  aria-hidden="true"
+                  className="absolute inset-x-0 border-t border-dashed border-zinc-400/70"
+                  style={{ bottom: `${reservePct}%` }}
+                />
+              ) : null}
+              {zeroPct !== null ? (
+                <span
+                  aria-hidden="true"
+                  className="absolute inset-x-0 border-t border-dashed border-rose-400/70"
+                  style={{ bottom: `${zeroPct}%` }}
+                />
+              ) : null}
+
+              <div
+                className="absolute inset-0 grid"
+                style={{ gridTemplateColumns: `repeat(${groups.length}, minmax(0, 1fr))` }}
+              >
+                {groups.map((group) => (
+                  <div key={group.month} className="relative flex justify-center gap-0.5 px-1">
+                    {group.bars.map((bar) => (
+                      <span
+                        key={bar.key}
+                        className={`absolute w-[38%] max-w-9 ${bar.negative ? "rounded-b-[3px]" : "rounded-t-[3px]"}`}
+                        style={{
+                          bottom: `${bar.bottom}%`,
+                          height: `${bar.height}%`,
+                          backgroundColor: bar.fill,
+                          left: group.bars.length > 1
+                            ? `${bar.key.endsWith("before") ? 8 : 54}%`
+                            : "31%",
+                        }}
+                      />
+                    ))}
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div className="mt-1 flex gap-2">
+            <span className="w-16 shrink-0" aria-hidden="true" />
+            <div
+              className="grid min-w-0 flex-1 font-mono text-[9px] text-[var(--fin-muted)]"
+              style={{ gridTemplateColumns: `repeat(${groups.length}, minmax(0, 1fr))` }}
+            >
+              {groups.map((group) => (
+                <span key={group.month} className="truncate text-center">{group.month.slice(2)}</span>
+              ))}
+            </div>
           </div>
         </div>
         {secondaryPoints ? (
           <ul className="space-y-2.5 text-[11px] leading-5 text-[var(--fin-muted)]">
-            <li className="flex items-start gap-2"><span className="mt-1 size-2 shrink-0 rounded-full bg-sky-400" />đường Baseline cashflow</li>
-            <li className="flex items-start gap-2"><span className="mt-1 size-2 shrink-0 rounded-full bg-orange-400" />đường Crisis cashflow</li>
-            <li className="flex items-start gap-2"><span className="mt-1 size-2 shrink-0 rounded-full bg-zinc-400" />đường Minimum reserve</li>
+            <li className="flex items-start gap-2"><span className="mt-1 size-2 shrink-0 rounded-sm bg-sky-400" />cột Baseline cashflow</li>
+            <li className="flex items-start gap-2"><span className="mt-1 size-2 shrink-0 rounded-sm bg-orange-400" />cột Crisis cashflow</li>
+            <li className="flex items-start gap-2"><span className="mt-1 size-2 shrink-0 rounded-full bg-zinc-400" />đường Minimum reserve (nét đứt)</li>
             {negativeBand ? <li className="flex items-start gap-2"><span className="mt-1 size-2 shrink-0 rounded-sm bg-rose-400/40" />highlight các tháng âm</li> : null}
           </ul>
         ) : null}
@@ -226,12 +343,21 @@ const GAUGE_SEGMENTS: Array<{ from: number; to: number; color: string }> = [
   { from: 45, to: 0, color: "#ef4444" },
 ];
 
-const GAUGE_NEEDLE_ANGLE: Record<string, number> = {
-  LOW: 157.5,
-  MEDIUM: 112.5,
-  HIGH: 67.5,
-  CRITICAL: 22.5,
-};
+/** Severity order the gauge reads left (safe) to right (severe). */
+const GAUGE_SCALE = ["LOW", "MEDIUM", "HIGH", "CRITICAL"] as const;
+
+/**
+ * Angle for one severity, centred in its own arc segment. Returns null for a
+ * value outside the scale: parking an unknown level at 90 degrees would read
+ * as "medium" and quietly misstate the risk.
+ */
+function gaugeNeedleAngle(level: string | null): number | null {
+  if (!level) return null;
+  const index = GAUGE_SCALE.indexOf(level as (typeof GAUGE_SCALE)[number]);
+  if (index < 0) return null;
+  const span = 180 / GAUGE_SCALE.length;
+  return 180 - span * (index + 0.5);
+}
 
 function polarPoint(cx: number, cy: number, r: number, angleDeg: number): { x: number; y: number } {
   const angleRad = (angleDeg * Math.PI) / 180;
@@ -244,10 +370,64 @@ function gaugeArcPath(cx: number, cy: number, r: number, startAngle: number, end
   return `M ${start.x.toFixed(2)} ${start.y.toFixed(2)} A ${r} ${r} 0 0 1 ${end.x.toFixed(2)} ${end.y.toFixed(2)}`;
 }
 
-export function RiskGauge({ level }: { level: string | null }) {
+/** Rule evaluation statuses as the Risk engine emits them. */
+const riskStatusLabels: Record<string, string> = {
+  TRIGGERED: "Đã kích hoạt",
+  NOT_TRIGGERED: "Không kích hoạt",
+  NOT_APPLICABLE: "Không áp dụng",
+  INSUFFICIENT_EVIDENCE: "Thiếu bằng chứng",
+  RULE_CONFIGURATION_ERROR: "Lỗi cấu hình rule",
+  RULE_INACTIVE: "Rule ngừng áp dụng",
+};
+
+function riskStatusLabel(status: string): string {
+  return riskStatusLabels[status.toUpperCase()] ?? status.replaceAll("_", " ");
+}
+
+/**
+ * Rule messages the Risk engine emits in English, composed from a fixed set of
+ * evidence sentences plus a verdict. Translated by exact phrase so an unmapped
+ * sentence falls through unchanged rather than being dropped.
+ */
+const RISK_MESSAGE_PHRASES: Array<[string, string]> = [
+  ["The governed evidence satisfies the rule condition.", "Bằng chứng đã kiểm chứng thoả điều kiện của rule."],
+  ["The governed evidence does not satisfy the rule condition.", "Bằng chứng đã kiểm chứng không thoả điều kiện của rule."],
+  ["Resolved directly from the highest-scoring linked bank transaction.", "Lấy trực tiếp từ giao dịch ngân hàng liên kết có điểm rủi ro cao nhất."],
+  ["Resolved from the scoped Finance portfolio context derived from 09_CASHFLOW.", "Lấy từ bối cảnh danh mục Finance dựng từ 09_CASHFLOW."],
+  ["Resolved as the estimate for allocated orders only.", "Chỉ tính trên ước lượng của các đơn hàng đã phân bổ."],
+  ["Resolved as the expected margin rate for the complete contract.", "Lấy theo biên lợi nhuận kỳ vọng của toàn hợp đồng."],
+  ["Resolved from the contract-scoped Finance funding need.", "Lấy từ nhu cầu vốn Finance ở phạm vi hợp đồng."],
+  ["Resolved from the explicitly scoped execution-finance branch.", "Lấy từ nhánh execution-finance được chỉ định rõ."],
+  ["No contract-linked transaction exists.", "Không có giao dịch nào gắn với hợp đồng này."],
+  ["No order/progress row exists for this contract in 06_ORDERS.", "Không có dòng đơn hàng hoặc tiến độ nào của hợp đồng này trong 06_ORDERS."],
+  ["The observed and comparison values are not comparable.", "Giá trị quan sát và giá trị so sánh không cùng loại."],
+  ["The rule condition cannot be parsed safely.", "Không phân tích an toàn được điều kiện của rule."],
+  ["The rule metric has no governed evidence-source mapping.", "Metric của rule chưa có nguồn bằng chứng được kiểm soát."],
+];
+
+function localizeRiskMessage(message: string): string {
+  let output = message;
+  for (const [english, vietnamese] of RISK_MESSAGE_PHRASES) {
+    output = output.split(english).join(vietnamese);
+  }
+  return output;
+}
+
+export function RiskGauge({
+  level,
+  triggeredCount,
+  noRiskDetected = false,
+}: {
+  level: string | null;
+  triggeredCount?: number | null;
+  /** True when the pack was read and nothing fired, as opposed to unknown. */
+  noRiskDetected?: boolean;
+}) {
   const normalized = level?.toUpperCase() ?? null;
-  const needleAngle = normalized ? GAUGE_NEEDLE_ANGLE[normalized] ?? 90 : 90;
-  const tip = polarPoint(50, 52, 32, needleAngle);
+  // Nothing triggered parks the needle at the safe end of the arc. A level the
+  // scale does not know still hides it: that is missing information, not safety.
+  const needleAngle = gaugeNeedleAngle(normalized) ?? (noRiskDetected ? 180 : null);
+  const tip = needleAngle === null ? null : polarPoint(50, 52, 32, needleAngle);
 
   return (
     <div className="flex flex-col items-center gap-3">
@@ -262,51 +442,100 @@ export function RiskGauge({ level }: { level: string | null }) {
             strokeLinecap="round"
           />
         ))}
-        <line
-          x1="50"
-          y1="52"
-          x2={tip.x.toFixed(2)}
-          y2={tip.y.toFixed(2)}
-          className="text-[var(--fin-text)]"
-          stroke="currentColor"
-          strokeWidth="2.5"
-          strokeLinecap="round"
-        />
+        {tip ? (
+          <line
+            x1="50"
+            y1="52"
+            x2={tip.x.toFixed(2)}
+            y2={tip.y.toFixed(2)}
+            className="text-[var(--fin-text)]"
+            stroke="currentColor"
+            strokeWidth="2.5"
+            strokeLinecap="round"
+          />
+        ) : null}
         <circle cx="50" cy="52" r="3.5" className="text-[var(--fin-text)]" fill="currentColor" />
       </svg>
-      <span className={`-mt-1 rounded-md border px-3 py-1 text-[10px] font-bold uppercase tracking-[0.08em] ${riskTone(level)}`}>
-        {normalized ? riskLevelLabels[normalized] ?? normalized : "Risk"}
+      <span className={`-mt-1 rounded-md border px-3 py-1 text-[10px] font-bold uppercase tracking-[0.08em] ${level ? riskTone(level) : noRiskDetected ? "border-emerald-400/25 bg-emerald-400/[0.07] text-emerald-200" : riskTone(null)}`}>
+        {normalized
+          ? riskLevelLabels[normalized] ?? normalized
+          : noRiskDetected
+            ? "Không có rủi ro"
+            : "Chưa xác định"}
       </span>
+      {typeof triggeredCount === "number" ? (
+        <span className="-mt-1.5 font-mono text-[10px] tabular-nums text-[var(--fin-muted)]">
+          {triggeredCount} rule kích hoạt
+        </span>
+      ) : null}
     </div>
   );
 }
 
 export function RiskAnalysisCard({ risk }: { risk: RiskViewModel }) {
+  const contractRuleReasons = risk.triggeredRules.filter((rule) => rule.scope === "CONTRACT");
+  const portfolioRuleReasons = risk.triggeredRules.filter((rule) => rule.scope === "PORTFOLIO");
   if (!risk.available) return <EmptyScenarioPanel message="Risk Agent chưa trả RiskPack cho contract này." />;
   return (
     <section className="rounded-xl border border-[var(--fin-soft-border)] bg-[var(--fin-surface)] p-4 sm:p-5">
-      <p className="text-center text-[10px] font-semibold uppercase tracking-[0.14em] text-[var(--fin-muted)]">Risk analyst</p>
+      <p className="text-center text-[10px] font-semibold uppercase tracking-[0.14em] text-[var(--fin-muted)]">Phân tích rủi ro</p>
 
       <div className="mt-4 grid gap-5 sm:grid-cols-[10rem_minmax(0,1fr)] sm:items-start">
-        <RiskGauge level={risk.level} />
+        <div className="flex flex-col items-center gap-2">
+          <RiskGauge
+            level={risk.contractLevel}
+            noRiskDetected={risk.contractTriggeredCount === 0}
+          />
+          {risk.portfolioLevel ? (
+            <p className="text-center text-[10px] leading-4 text-[var(--fin-muted)]">
+              Danh mục: {riskLevelLabels[risk.portfolioLevel.toUpperCase()] ?? risk.portfolioLevel}
+              {risk.portfolioTriggeredCount ? ` · ${risk.portfolioTriggeredCount} rule` : ""}
+            </p>
+          ) : null}
+        </div>
         <div className="min-w-0">
-          {risk.reasons.length ? (
+          {contractRuleReasons.length ? (
             <ol className="space-y-3">
-              {risk.reasons.slice(0, 6).map((reason, index) => (
-                <li key={`${index}-${reason.slice(0, 24)}`}>
-                  <p className="text-xs font-semibold text-[var(--fin-text)]">Reason #{index + 1}</p>
-                  <p className="mt-0.5 text-xs leading-5 text-[var(--fin-muted)]">{reason}</p>
+              {contractRuleReasons.slice(0, 6).map((rule, index) => (
+                <li key={`${rule.ruleId}-${index}`}>
+                  <p className="text-xs font-semibold text-[var(--fin-text)]">Lý do {index + 1} · {rule.ruleId}</p>
+                  <p className="mt-0.5 text-xs leading-5 text-[var(--fin-muted)]">{localizeRiskMessage(rule.description)}</p>
                 </li>
               ))}
             </ol>
           ) : (
-            <p className="text-xs leading-5 text-[var(--fin-muted)]">Không có rule nào bị vi phạm cho contract này.</p>
+            <p className="text-xs leading-5 text-[var(--fin-muted)]">
+              Không rule nào kích hoạt trên chính hợp đồng này.
+              {portfolioRuleReasons.length
+                ? ` ${portfolioRuleReasons.length} rule dưới đây đến từ phạm vi danh mục.`
+                : ""}
+            </p>
           )}
+
+          {portfolioRuleReasons.length ? (
+            <details className="group mt-3 rounded-lg border border-[var(--fin-soft-border)] bg-white/[0.02]">
+              <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2">
+                <span className="text-[10px] text-[var(--fin-muted)]">
+                  {portfolioRuleReasons.length} rule phạm vi danh mục
+                </span>
+                <ChevronDown className="size-3.5 shrink-0 text-[var(--fin-muted)] transition-transform group-open:rotate-180" aria-hidden="true" />
+              </summary>
+              <ol className="space-y-2 px-3 pb-3">
+                {portfolioRuleReasons.map((rule, index) => (
+                  <li key={`${rule.ruleId}-portfolio-${index}`}>
+                    <p className="text-[11px] font-semibold text-[var(--fin-text)]">{rule.ruleId}</p>
+                    <p className="mt-0.5 text-[11px] leading-5 text-[var(--fin-muted)]">{localizeRiskMessage(rule.description)}</p>
+                  </li>
+                ))}
+              </ol>
+            </details>
+          ) : null}
         </div>
       </div>
 
-      <dl className="mt-5 grid grid-cols-2 gap-3 border-t border-[var(--fin-soft-border)] pt-4">
-        <div className="rounded-lg bg-white/[0.035] p-3"><dt className="text-[10px] text-[var(--fin-muted)]">Rule kích hoạt</dt><dd className="mt-1 font-mono text-lg font-semibold">{risk.triggeredCount ?? "—"}</dd></div>
+      <dl className="mt-5 grid grid-cols-3 gap-3 border-t border-[var(--fin-soft-border)] pt-4">
+        <div className="rounded-lg bg-white/[0.035] p-3"><dt className="text-[10px] text-[var(--fin-muted)]">Rule của hợp đồng</dt><dd className="mt-1 font-mono text-lg font-semibold">{risk.contractTriggeredCount}</dd></div>
+        <div className="rounded-lg bg-white/[0.035] p-3"><dt className="text-[10px] text-[var(--fin-muted)]">Rule danh mục</dt><dd className="mt-1 font-mono text-lg font-semibold">{risk.portfolioTriggeredCount}</dd></div>
         <div className="rounded-lg bg-white/[0.035] p-3"><dt className="text-[10px] text-[var(--fin-muted)]">Rule đã đánh giá</dt><dd className="mt-1 font-mono text-lg font-semibold">{risk.evaluatedCount ?? "—"}</dd></div>
       </dl>
       <div className="mt-4 flex items-start gap-2.5 rounded-lg border border-[var(--fin-soft-border)] p-3 text-xs leading-5 text-[var(--fin-muted)]">
@@ -322,12 +551,20 @@ const riskLevelRank: Record<string, number> = { LOW: 0, MEDIUM: 1, HIGH: 2, CRIT
 
 function riskChangeAnalysis(before: RiskViewModel, after: RiskViewModel): string[] {
   const lines: string[] = [];
-  const beforeLevel = before.level?.toUpperCase() ?? null;
-  const afterLevel = after.level?.toUpperCase() ?? null;
+  // The gauge reads contract scope, so the summary must describe the same thing.
+  const beforeLevel = before.contractLevel?.toUpperCase() ?? null;
+  const afterLevel = after.contractLevel?.toUpperCase() ?? null;
+
+  if (!beforeLevel && !afterLevel) {
+    lines.push("Không rule nào kích hoạt trên chính hợp đồng này ở cả hai kịch bản.");
+  }
 
   if (beforeLevel || afterLevel) {
-    const beforeLabel = beforeLevel ? riskLevelLabels[beforeLevel] ?? beforeLevel : "chưa xác định";
-    const afterLabel = afterLevel ? riskLevelLabels[afterLevel] ?? afterLevel : "chưa xác định";
+    // No rule fired is "clean", which is different from a severity we cannot read.
+    const describe = (level: string | null, count: number) =>
+      level ? riskLevelLabels[level] ?? level : count === 0 ? "không có rủi ro" : "chưa xác định";
+    const beforeLabel = describe(beforeLevel, before.contractTriggeredCount);
+    const afterLabel = describe(afterLevel, after.contractTriggeredCount);
     const beforeRank = beforeLevel ? riskLevelRank[beforeLevel] ?? null : null;
     const afterRank = afterLevel ? riskLevelRank[afterLevel] ?? null : null;
     let trend = "không đổi so với baseline";
@@ -335,12 +572,32 @@ function riskChangeAnalysis(before: RiskViewModel, after: RiskViewModel): string
       if (afterRank > beforeRank) trend = "tăng so với baseline";
       else if (afterRank < beforeRank) trend = "giảm so với baseline";
     }
-    lines.push(`Mức rủi ro: ${beforeLabel} → ${afterLabel} (${trend}).`);
+    lines.push(`Mức rủi ro của hợp đồng: ${beforeLabel} → ${afterLabel} (${trend}).`);
   }
 
-  if (before.triggeredCount !== null || after.triggeredCount !== null) {
-    const delta = (after.triggeredCount ?? 0) - (before.triggeredCount ?? 0);
-    lines.push(`Rule kích hoạt: ${before.triggeredCount ?? "—"} → ${after.triggeredCount ?? "—"}${delta !== 0 ? ` (${delta > 0 ? "+" : ""}${delta})` : ""}.`);
+  const beforePortfolio = before.portfolioLevel?.toUpperCase() ?? null;
+  const afterPortfolio = after.portfolioLevel?.toUpperCase() ?? null;
+  if (beforePortfolio || afterPortfolio) {
+    const label = (value: string | null) => (value ? riskLevelLabels[value] ?? value : "không có");
+    lines.push(
+      `Rủi ro thừa hưởng từ danh mục: ${label(beforePortfolio)} → ${label(afterPortfolio)}`
+      + ` (${before.portfolioTriggeredCount} → ${after.portfolioTriggeredCount} rule), không phát sinh từ hợp đồng này.`,
+    );
+  }
+
+  // An unchanged total can hide the composition flipping: a portfolio-wide hit
+  // dropping while the contract itself gains one is a worse outcome, not a
+  // neutral one, and "giảm so với baseline" alone would say the opposite.
+  const ownBefore = before.contractTriggeredCount;
+  const ownAfter = after.contractTriggeredCount;
+  if (ownBefore !== ownAfter) {
+    lines.push(
+      ownAfter > ownBefore
+        ? `Rủi ro của riêng hợp đồng: ${ownBefore} → ${ownAfter} (kịch bản làm phát sinh rủi ro mới trên chính hợp đồng này).`
+        : `Rủi ro của riêng hợp đồng: ${ownBefore} → ${ownAfter} (giảm).`,
+    );
+  } else if (ownAfter > 0) {
+    lines.push(`Rủi ro của riêng hợp đồng: ${ownAfter}, không đổi.`);
   }
 
   if (before.humanReviewRequired !== null || after.humanReviewRequired !== null) {
@@ -360,16 +617,26 @@ function riskChangeAnalysis(before: RiskViewModel, after: RiskViewModel): string
 
 export function RiskChangePanel({ before, after }: { before: RiskViewModel; after: RiskViewModel }) {
   const cards = [
-    { label: "Before", risk: before, border: "border-sky-400/25", text: "text-sky-300" },
-    { label: "After", risk: after, border: "border-orange-400/25", text: "text-orange-300" },
+    { label: "Trước", risk: before, border: "border-sky-400/25", text: "text-sky-300" },
+    { label: "Sau kịch bản", risk: after, border: "border-orange-400/25", text: "text-orange-300" },
   ];
   return (
     <section className="rounded-xl border border-[var(--fin-soft-border)] bg-[var(--fin-surface)] p-4 sm:p-5">
-      <p className="text-center text-[10px] font-semibold uppercase tracking-[0.14em] text-[var(--fin-muted)]">Risk change</p>
+      <p className="text-center text-[10px] font-semibold uppercase tracking-[0.14em] text-[var(--fin-muted)]">Thay đổi rủi ro · cấp hợp đồng</p>
       <div className="mt-4 grid grid-cols-2 gap-3">
         {cards.map((item) => (
           <div key={item.label} className={`flex flex-col items-center gap-2 rounded-lg border p-3 ${item.border}`}>
-            <RiskGauge level={item.risk.available ? item.risk.level : null} />
+            <RiskGauge
+              level={item.risk.available ? item.risk.contractLevel : null}
+              triggeredCount={item.risk.available ? item.risk.contractTriggeredCount : null}
+              noRiskDetected={item.risk.available && item.risk.contractTriggeredCount === 0}
+            />
+            {item.risk.available && item.risk.portfolioLevel ? (
+              <p className="text-center text-[10px] leading-4 text-[var(--fin-muted)]">
+                Danh mục: {riskLevelLabels[item.risk.portfolioLevel.toUpperCase()] ?? item.risk.portfolioLevel}
+                {item.risk.portfolioTriggeredCount ? ` · ${item.risk.portfolioTriggeredCount} rule` : ""}
+              </p>
+            ) : null}
             <p className={`text-[10px] font-semibold ${item.text}`}>{item.label}</p>
           </div>
         ))}
@@ -416,50 +683,207 @@ export function HumanGateCard({
   precheckSlot?: ReactNode;
 }) {
   const style = tone ? compareToneStyles[tone] : null;
+  // `tone` is only set by the compare view, where two of these sit side by side
+  // and the default spacing makes the pair taller than the charts above them.
+  const compact = Boolean(tone);
+  const approvalExecuted = gate.status?.toUpperCase() === "EXECUTED"
+    || gate.bankPrecheckStatus?.toUpperCase() === "COMPLETED";
+  const approvalRejected = gate.status?.toUpperCase() === "REJECTED";
+  // The panel has no controls of its own, so it never needed a line explaining
+  // that it is read-only. Only say something when there is something to say.
+  const gateNote = (approvalExecuted ? gate.note : null)
+    || (gate.approvalId ? "Approval thật được xử lý ở bảng duyệt phía dưới dashboard." : null);
   return (
-    <section className={`rounded-xl border bg-[var(--fin-surface)] p-4 sm:p-5 ${style?.border ?? "border-[var(--fin-soft-border)]"}`}>
-      <div className="flex items-start justify-between gap-4">
-        <div>
+    <section className={`rounded-xl border bg-[var(--fin-surface)] ${compact ? "p-3.5" : "p-4 sm:p-5"} ${style?.border ?? "border-[var(--fin-soft-border)]"}`}>
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
-            <p className="text-[10px] font-semibold uppercase tracking-[0.11em] text-emerald-300">Human gate API</p>
+            <p className="text-[10px] font-semibold uppercase tracking-[0.11em] text-emerald-300">Human-gated bank API</p>
             {tone ? <CompareToneBadge tone={tone} /> : null}
           </div>
-          <h3 className="mt-1 text-sm font-semibold text-[var(--fin-text)]">Approval authority</h3>
+          <h3 className={`${compact ? "mt-0.5 text-[13px]" : "mt-1 text-sm"} font-semibold text-[var(--fin-text)]`}>Approval authority</h3>
         </div>
-        {gate.approvalId ? <CheckCircle2 className="size-5 text-emerald-300" aria-hidden="true" /> : <ShieldAlert className="size-5 text-[var(--fin-muted)]" aria-hidden="true" />}
+        {approvalExecuted ? (
+          <CheckCircle2 className={`${compact ? "size-4" : "size-5"} shrink-0 text-emerald-300`} aria-hidden="true" />
+        ) : gate.approvalId && !approvalRejected ? (
+          <Clock3 className={`${compact ? "size-4" : "size-5"} shrink-0 text-amber-300`} aria-hidden="true" />
+        ) : (
+          <ShieldAlert className={`${compact ? "size-4" : "size-5"} shrink-0 ${approvalRejected ? "text-red-300" : "text-[var(--fin-muted)]"}`} aria-hidden="true" />
+        )}
       </div>
-      <dl className="mt-4 space-y-2.5 text-xs">
+      <dl className={`${compact ? "mt-3 space-y-1.5 text-[11px]" : "mt-4 space-y-2.5 text-xs"}`}>
         <div className="flex justify-between gap-4"><dt className="text-[var(--fin-muted)]">Approval ID</dt><dd className="max-w-[65%] break-all text-right font-mono">{gate.approvalId ?? "—"}</dd></div>
         <div className="flex justify-between gap-4"><dt className="text-[var(--fin-muted)]">Trạng thái</dt><dd className="text-right font-semibold">{gate.status ?? "—"}</dd></div>
         <div className="flex justify-between gap-4"><dt className="text-[var(--fin-muted)]">Bank pre-check</dt><dd className="text-right">{gate.bankPrecheckStatus ?? "—"}</dd></div>
-        <div className="flex justify-between gap-4"><dt className="text-[var(--fin-muted)]">Eligibility</dt><dd className="text-right font-mono">{gate.eligibleScore ?? "—"}</dd></div>
+        <div className="flex justify-between gap-4"><dt className="text-[var(--fin-muted)]">Eligibility</dt><dd className="text-right font-mono">{approvalExecuted ? gate.eligibleScore ?? "—" : "—"}</dd></div>
         <div className="flex justify-between gap-4"><dt className="text-[var(--fin-muted)]">Request type</dt><dd className="text-right font-medium">{gate.requestType ? gate.requestType.replaceAll("_", " ") : "—"}</dd></div>
         <div className="flex justify-between gap-4"><dt className="text-[var(--fin-muted)]">Giá trị đề nghị</dt><dd className="text-right font-mono">{gate.requestedAmount != null ? formatMetricValue({ key: "requested-amount", label: "", value: gate.requestedAmount, format: "currency" }) : "Chưa cung cấp"}</dd></div>
       </dl>
-      <p className="mt-4 rounded-lg bg-white/[0.035] p-3 text-[11px] leading-5 text-[var(--fin-muted)]">
-        {gate.approvalId ? gate.note || "Approval thật đang được quản lý ở mục Human-gated bank API bên dưới." : "Không có approval_id thật nên khu vực này chỉ đọc và không tạo hành động giả."}
-      </p>
+      {gateNote ? (
+        <p className={`rounded-lg bg-white/[0.035] leading-5 text-[var(--fin-muted)] ${compact ? "mt-3 p-2.5 text-[10px]" : "mt-4 p-3 text-[11px]"}`}>
+          {gateNote}
+        </p>
+      ) : null}
       {precheckSlot}
     </section>
   );
 }
 
-export function BankGateScenarioNote() {
+const fundingTypeLabels: Record<string, string> = {
+  PERFORMANCE_BOND: "Bảo lãnh thực hiện",
+  TRADE_FINANCE: "Tài trợ thương mại / L/C",
+  WORKING_CAPITAL: "Vốn lưu động",
+  RECEIVABLE_FINANCING: "Tài trợ khoản phải thu",
+};
+
+function fundingLabel(type: string | null | undefined) {
+  if (!type) return "—";
+  return fundingTypeLabels[type] ?? type;
+}
+
+/** Fallback shown while the scenario-scoped approval request is unavailable. */
+export function BankGateScenarioNote({ approval }: { approval?: ApprovalChange | null }) {
+  const spec = approval?.after;
+  const changed = Boolean(approval?.method_changed);
   return (
-    <div className="mt-4 border-t border-[var(--fin-soft-border)] pt-4">
-      <p className="text-[10px] font-semibold uppercase tracking-[0.1em] text-[var(--fin-muted)]">Human-gated bank API</p>
-      <p className="mt-1.5 text-[11px] leading-5 text-[var(--fin-muted)]">
-        Số liệu ở trên là theo kịch bản (chưa qua duyệt thực tế). Phê duyệt và gọi bank API thực hiện ở tab Before, áp dụng cho hợp đồng thật.
+    <div className="mt-3 border-t border-[var(--fin-soft-border)] pt-3">
+      <p className="text-[10px] font-semibold uppercase tracking-[0.1em] text-[var(--fin-muted)]">
+        Approval kịch bản sẽ cần
+      </p>
+      {spec ? (
+        <dl className="mt-2 space-y-1 text-[10px]">
+          <div className="flex justify-between gap-3">
+            <dt className="text-[var(--fin-muted)]">Phương thức</dt>
+            <dd className="text-right font-medium text-[var(--fin-text)]">{fundingLabel(spec.funding_need_type)}</dd>
+          </div>
+          <div className="flex justify-between gap-3">
+            <dt className="text-[var(--fin-muted)]">Tool precheck</dt>
+            <dd className="text-right font-mono text-[var(--fin-text)]">{spec.tool ?? "không sinh request"}</dd>
+          </div>
+          <div className="flex justify-between gap-3">
+            <dt className="text-[var(--fin-muted)]">Sản phẩm</dt>
+            <dd className="text-right text-[var(--fin-text)]">{spec.bank_product_name ?? "—"}</dd>
+          </div>
+          <div className="flex justify-between gap-3">
+            <dt className="text-[var(--fin-muted)]">Số tiền</dt>
+            <dd className="text-right font-mono text-[var(--fin-text)]">
+              {spec.capital_need != null
+                ? formatMetricValue({ key: "capital-need", label: "", value: spec.capital_need, format: "currency" })
+                : "—"}
+            </dd>
+          </div>
+        </dl>
+      ) : (
+        <p className="mt-1 text-[10px] leading-4 text-[var(--fin-muted)]">
+          Kịch bản này không sinh yêu cầu duyệt ngân hàng.
+        </p>
+      )}
+      {changed ? (
+        <ApprovalMethodMismatch approval={approval} tone="after" />
+      ) : (
+        <p className="mt-2 text-[10px] leading-4 text-[var(--fin-muted)]">
+          Đang tải approval request riêng của After. Chỉ request có Approval ID mới gọi được bank API.
+        </p>
+      )}
+    </div>
+  );
+}
+
+/** Shown on both tabs: the pending approval no longer matches the scenario. */
+export function ApprovalMethodMismatch({
+  approval,
+  tone,
+}: {
+  approval?: ApprovalChange | null;
+  tone: "before" | "after";
+}) {
+  if (!approval?.method_changed) return null;
+  const before = approval.before;
+  const after = approval.after;
+  return (
+    <div className="mt-3 rounded-lg border border-rose-400/30 bg-rose-400/[0.08] p-2.5">
+      <div className="flex items-center gap-1.5 text-rose-200">
+        <AlertTriangle className="size-3.5 shrink-0" aria-hidden="true" />
+        <p className="text-[10px] font-bold uppercase tracking-[0.08em]">Kịch bản đổi phương thức duyệt</p>
+      </div>
+      <p className="mt-1.5 text-[10px] leading-4 text-rose-100/90">
+        {fundingLabel(before?.funding_need_type)} → {fundingLabel(after?.funding_need_type)}
+      </p>
+      <p className="mt-1 font-mono text-[10px] leading-4 text-rose-100/70">
+        {before?.tool ?? "—"} → {after?.tool ?? "—"}
+      </p>
+      <p className="mt-1.5 text-[10px] leading-4 text-rose-100/90">
+        {tone === "before"
+          ? "Request Before giữ nguyên phương thức baseline; không áp dụng cho kịch bản."
+          : "After có request riêng theo FinanceChange; không dùng Approval ID của Before."}
       </p>
     </div>
   );
 }
 
-export function DecisionActionsScenarioNote() {
+/** Symbolic final-contract decision. Bank precheck approval is real and lives
+ *  separately in the scenario-scoped Human-gated bank API panel above. */
+export function ScenarioSymbolicApproval() {
+  const [decided, setDecided] = useState<{ choice: "approved" | "rejected"; at: string } | null>(null);
+
+  const decide = (choice: "approved" | "rejected") =>
+    setDecided({ choice, at: new Date().toLocaleString("vi-VN") });
+
   return (
     <div className="mt-6 border-t border-[var(--fin-soft-border)] pt-5">
-      <p className="text-[11px] leading-5 text-[var(--fin-muted)]">
-        Phê duyệt/từ chối hợp đồng thực hiện ở tab Before, áp dụng cho hợp đồng thật (không theo kịch bản).
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="text-[11px] font-semibold uppercase tracking-[0.11em] text-orange-300">
+          Phê duyệt theo kịch bản
+        </p>
+        <span className="inline-flex items-center gap-1 rounded-md border border-orange-400/30 bg-orange-400/[0.08] px-2 py-0.5 text-[9px] font-bold uppercase tracking-[0.08em] text-orange-200">
+          Tượng trưng
+        </span>
+      </div>
+
+      {decided ? (
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-[11px] font-semibold ${
+              decided.choice === "approved"
+                ? "border-emerald-400/30 bg-emerald-400/[0.09] text-emerald-200"
+                : "border-rose-400/30 bg-rose-400/[0.09] text-rose-200"
+            }`}
+          >
+            {decided.choice === "approved" ? <CheckCircle2 className="size-3.5" /> : <ShieldAlert className="size-3.5" />}
+            {decided.choice === "approved" ? "Đã phê duyệt kịch bản" : "Đã từ chối kịch bản"}
+          </span>
+          <span className="text-[10px] text-[var(--fin-muted)]">{decided.at}</span>
+          <button
+            type="button"
+            onClick={() => setDecided(null)}
+            className="rounded-md border border-[var(--fin-soft-border)] px-2 py-1 text-[10px] text-[var(--fin-muted)] transition hover:text-[var(--fin-text)]"
+          >
+            Hoàn tác
+          </button>
+        </div>
+      ) : (
+        <div className="mt-3 flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={() => decide("approved")}
+            className="inline-flex items-center gap-1.5 rounded-md border border-emerald-400/30 bg-emerald-400/[0.09] px-3 py-1.5 text-[11px] font-semibold text-emerald-200 transition hover:bg-emerald-400/[0.16]"
+          >
+            <Check className="size-3.5" />
+            Phê duyệt
+          </button>
+          <button
+            type="button"
+            onClick={() => decide("rejected")}
+            className="inline-flex items-center gap-1.5 rounded-md border border-rose-400/30 bg-rose-400/[0.09] px-3 py-1.5 text-[11px] font-semibold text-rose-200 transition hover:bg-rose-400/[0.16]"
+          >
+            Từ chối
+          </button>
+        </div>
+      )}
+
+      <p className="mt-3 text-[10px] leading-4 text-[var(--fin-muted)]">
+        Đây chỉ là quyết định hợp đồng giả lập nên không lưu vào database. Approval bank pre-check
+        phía trên là request thật, tách riêng cho After và có thể phê duyệt ngay tại đây.
       </p>
     </div>
   );
@@ -498,8 +922,92 @@ function DecisionRuleStatusBadge({ status }: { status: string }) {
   );
 }
 
+/**
+ * Render a scenario reason with the figures the baseline never mentions marked
+ * up. Both sides quote the same unchanged contract facts, so without this the
+ * two columns read as identical prose.
+ */
+function highlightNewFigures(text: string, baseline: Set<string>): ReactNode {
+  if (baseline.size === 0) return text;
+  const parts: ReactNode[] = [];
+  let cursor = 0;
+  for (const match of text.matchAll(NUMBER_TOKEN)) {
+    const raw = match[0];
+    const token = normalizeNumericToken(raw);
+    if (baseline.has(token)) continue;
+    const start = match.index ?? 0;
+    if (start > cursor) parts.push(text.slice(cursor, start));
+    parts.push(
+      <mark
+        key={`${start}-${token}`}
+        className="rounded bg-orange-400/20 px-1 font-semibold text-orange-200"
+      >
+        {raw}
+      </mark>,
+    );
+    cursor = start + raw.length;
+  }
+  if (cursor === 0) return text;
+  if (cursor < text.length) parts.push(text.slice(cursor));
+  return parts;
+}
+
+function riskComparisonNote(before: RiskViewModel | undefined, after: RiskViewModel | undefined): string | null {
+  if (!before || !after) return null;
+  const beforeIds = new Set(
+    before.triggeredRules
+      .filter((rule) => rule.scope === "CONTRACT")
+      .map((rule) => rule.ruleId),
+  );
+  const afterIds = new Set(
+    after.triggeredRules
+      .filter((rule) => rule.scope === "CONTRACT")
+      .map((rule) => rule.ruleId),
+  );
+  const added = [...afterIds].filter((ruleId) => !beforeIds.has(ruleId));
+  const removed = [...beforeIds].filter((ruleId) => !afterIds.has(ruleId));
+  const changes: string[] = [];
+  if (added.length) changes.push(`${added.join(", ")} mới kích hoạt`);
+  if (removed.length) changes.push(`${removed.join(", ")} không còn kích hoạt`);
+  return changes.length ? `So với Before: ${changes.join("; ")}.` : null;
+}
+
+function DecisionReasonBody({
+  reason,
+  index,
+  baselineFigures,
+  comparisonNote,
+}: {
+  reason: string;
+  index: number;
+  baselineFigures: Set<string>;
+  comparisonNote?: string | null;
+}) {
+  const { conclusion, evidence } = index === 0
+    ? splitReasonConclusion(reason)
+    : { conclusion: reason, evidence: null };
+  return (
+    <div className="min-w-0">
+      {comparisonNote ? (
+        <p className="mb-2 text-xs font-semibold leading-5 text-orange-200">{comparisonNote}</p>
+      ) : null}
+      <p className="text-pretty text-sm font-medium leading-6 text-[var(--fin-text)]">
+        {highlightNewFigures(conclusion, baselineFigures)}
+      </p>
+      {evidence ? (
+        <p className="mt-2 border-l border-white/10 pl-3 text-pretty text-xs font-normal leading-5 text-[var(--fin-muted)]">
+          <span className="font-semibold text-[var(--fin-muted)]">Căn cứ: </span>
+          {highlightNewFigures(evidence, baselineFigures)}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
 export function DecisionCard({
   decision,
+  baselineReasons,
+  baselineRisk,
   risk,
   tone,
   identitySlot,
@@ -512,7 +1020,17 @@ export function DecisionCard({
   identitySlot?: ReactNode;
   infoSlot?: ReactNode;
   actionsSlot?: ReactNode;
+  baselineReasons?: string[];
+  baselineRisk?: RiskViewModel;
 }) {
+  // The Decision card answers "what is wrong with this contract"; a portfolio
+  // hit is company-wide evidence it merely inherits.
+  const contractRules = (risk?.triggeredRules ?? []).filter((rule) => rule.scope === "CONTRACT");
+  const portfolioRules = (risk?.triggeredRules ?? []).filter((rule) => rule.scope === "PORTFOLIO");
+  const presentedReasons = decision.reasons.map(presentDecisionReason);
+  const presentedBaselineReasons = (baselineReasons ?? []).map(presentDecisionReason);
+  const baselineFigures = numericTokens(presentedBaselineReasons);
+  const compareRiskNote = riskComparisonNote(baselineRisk, risk);
   if (!decision.available) return <EmptyScenarioPanel message="Decision Agent chưa trả Decision Card cho contract này." />;
   const style = tone ? compareToneStyles[tone] : null;
   return (
@@ -529,6 +1047,28 @@ export function DecisionCard({
       </div>
 
       {identitySlot}
+
+      {risk ? (
+        <div className="mt-3 overflow-hidden rounded-lg border border-[var(--fin-soft-border)] bg-[var(--fin-bg)] p-3">
+          <p className="text-[10px] text-[var(--fin-muted)]">Mức rủi ro của hợp đồng</p>
+          <div className="mt-1 flex flex-wrap items-center gap-2">
+            {risk.contractLevel ? (
+              <span className={`inline-flex rounded-md border px-2 py-1 text-[10px] font-bold uppercase tracking-[0.08em] ${riskTone(risk.contractLevel)}`}>
+                {riskLevelLabels[risk.contractLevel.toUpperCase()] ?? risk.contractLevel}
+              </span>
+            ) : (
+              <span className="inline-flex rounded-md border border-emerald-400/25 bg-emerald-400/[0.07] px-2 py-1 text-[10px] font-bold uppercase tracking-[0.08em] text-emerald-200">
+                Không có rủi ro
+              </span>
+            )}
+            {risk.portfolioLevel ? (
+              <span className="text-[10px] text-[var(--fin-muted)]">
+                Danh mục: {riskLevelLabels[risk.portfolioLevel.toUpperCase()] ?? risk.portfolioLevel}
+              </span>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
 
       <section className="mt-4">
         <div className="flex items-center justify-between gap-3">
@@ -550,12 +1090,24 @@ export function DecisionCard({
       </section>
 
       <section className="mt-6 rounded-xl border border-[var(--fin-soft-border)] bg-[var(--fin-bg)]/70 p-4 sm:p-5">
-        <p className="text-[11px] font-semibold uppercase tracking-[0.11em] text-emerald-300">Vì sao AI đưa ra phương án này</p>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-[11px] font-semibold uppercase tracking-[0.11em] text-emerald-300">Vì sao AI đưa ra phương án này</p>
+          {baselineFigures.size > 0 ? (
+            <span className="text-[10px] text-[var(--fin-muted)]">
+              <mark className="rounded bg-orange-400/20 px-1 font-semibold text-orange-200">số tô đậm</mark> là dữ kiện định lượng mới so với Before
+            </span>
+          ) : null}
+        </div>
         <ol className="mt-4 space-y-3">
-          {decision.reasons.map((reason, index) => (
+          {presentedReasons.map((reason, index) => (
             <li key={`reason-${index}`} className="grid grid-cols-[1.75rem_minmax(0,1fr)] gap-3 rounded-lg bg-white/[0.035] px-3.5 py-3.5 ring-1 ring-inset ring-white/[0.055]">
               <span className="flex size-7 items-center justify-center rounded-md bg-emerald-400/[0.09] font-mono text-[10px] font-semibold text-emerald-200">{String(index + 1).padStart(2, "0")}</span>
-              <span className="text-pretty text-sm font-medium leading-6 text-[var(--fin-text)]">{reason}</span>
+              <DecisionReasonBody
+                reason={reason}
+                index={index}
+                baselineFigures={baselineFigures}
+                comparisonNote={index === 1 ? compareRiskNote : null}
+              />
             </li>
           ))}
           {decision.reasons.length === 0 && (
@@ -568,23 +1120,23 @@ export function DecisionCard({
         <section className="mt-6 border-t border-[var(--fin-soft-border)] pt-5">
           <div className="flex items-center justify-between gap-3">
             <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-[var(--fin-muted)]">Rule rủi ro của hợp đồng</p>
-            <span className="font-mono text-[10px] text-[var(--fin-muted)]">{risk.available ? `${risk.triggeredRules.length} items` : "NO RISK PACK"}</span>
+            <span className="font-mono text-[10px] text-[var(--fin-muted)]">{risk.available ? `${contractRules.length} items` : "NO RISK PACK"}</span>
           </div>
           {risk.available ? (
             <div className="mt-3 space-y-2">
-              {risk.triggeredRules.map((rule, index) => (
+              {contractRules.map((rule, index) => (
                 <article key={`${rule.ruleId}-${index}`} className="rounded-lg border border-red-400/25 bg-red-400/[0.07] p-3.5">
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0">
                       <h4 className="text-sm font-semibold text-red-100">{rule.ruleId}</h4>
-                      <p className="mt-1 font-mono text-[9px] uppercase tracking-[0.08em] text-[var(--fin-muted)]">{rule.status.replaceAll("_", " ")}</p>
+                      <p className="mt-1 font-mono text-[9px] uppercase tracking-[0.08em] text-[var(--fin-muted)]">{riskStatusLabel(rule.status)}</p>
                     </div>
                     <DecisionRuleStatusBadge status={rule.status} />
                   </div>
-                  <p className="mt-3 text-xs leading-5 text-[var(--fin-muted)]">{rule.description}</p>
+                  <p className="mt-3 text-xs leading-5 text-[var(--fin-muted)]">{localizeRiskMessage(rule.description)}</p>
                 </article>
               ))}
-              {risk.triggeredRules.length === 0 && (
+              {contractRules.length === 0 && (
                 <div className="flex items-start gap-3 rounded-lg border border-emerald-400/20 bg-emerald-400/[0.055] p-4">
                   <Check className="mt-0.5 size-4 shrink-0 text-emerald-300" strokeWidth={2} aria-hidden="true" />
                   <div>
@@ -593,6 +1145,28 @@ export function DecisionCard({
                   </div>
                 </div>
               )}
+
+              {portfolioRules.length > 0 ? (
+                <details className="group rounded-lg border border-[var(--fin-soft-border)] bg-white/[0.02]">
+                  <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-3.5 py-3">
+                    <span className="text-[11px] text-[var(--fin-muted)]">
+                      {portfolioRules.length} rule ở phạm vi danh mục, không phát sinh từ hợp đồng này
+                    </span>
+                    <ChevronDown className="size-3.5 shrink-0 text-[var(--fin-muted)] transition-transform group-open:rotate-180" aria-hidden="true" />
+                  </summary>
+                  <div className="space-y-2 px-3.5 pb-3.5">
+                    {portfolioRules.map((rule, index) => (
+                      <article key={`${rule.ruleId}-portfolio-${index}`} className="rounded-lg border border-[var(--fin-soft-border)] bg-[var(--fin-bg)] p-3">
+                        <div className="flex items-start justify-between gap-3">
+                          <h4 className="text-xs font-semibold text-[var(--fin-text)]">{rule.ruleId}</h4>
+                          <span className="shrink-0 rounded border border-[var(--fin-soft-border)] px-1.5 py-0.5 text-[9px] font-semibold text-[var(--fin-muted)]">Danh mục</span>
+                        </div>
+                        <p className="mt-2 text-[11px] leading-5 text-[var(--fin-muted)]">{localizeRiskMessage(rule.description)}</p>
+                      </article>
+                    ))}
+                  </div>
+                </details>
+              ) : null}
             </div>
           ) : (
             <div className="mt-3 rounded-lg border border-dashed border-[var(--fin-soft-border)] px-3.5 py-4">

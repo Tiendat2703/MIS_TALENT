@@ -411,6 +411,24 @@ def _resolve_metric(
             ),
         )
     if metric == "delivery_delay_days":
+        # A Crisis Card announces a slip against the committed date. The
+        # derivation below only measures how far an order is past due *today*,
+        # so a future push-back reads 0 and a 10-day delay produces no delivery
+        # risk. When the scenario recorded the slip, that is the governed value
+        # the rule is about; baseline runs leave it null and fall through.
+        announced = getattr(finance_pack, "delivery_delay_days", None)
+        if announced is not None:
+            return _MetricEvidence(
+                value=announced,
+                sources=["06_ORDERS"],
+                paths=["06_ORDERS.due_date"],
+                scope="ANNOUNCED_DELIVERY_SLIP",
+                record_ids=[finance_pack.contract_id],
+                message=(
+                    "Derived as the scenario's delivery date minus the baseline "
+                    "commitment."
+                ),
+            )
         return _delivery_delay_metric(
             source_evidence.get("orders", []),
             source_evidence.get("reference_date"),

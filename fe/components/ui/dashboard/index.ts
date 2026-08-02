@@ -11,3 +11,4 @@ export { ProjectOverview } from "./project-overview";
 export { ScheduleRiskChart } from "./schedule-risk-chart";
 export { SelectedCategoryDetails } from "./selected-category-details";
 export { CreditCasesTable } from "./credit-cases-table";
+export { DashboardInsightsSection } from "./dashboard-insights-section";

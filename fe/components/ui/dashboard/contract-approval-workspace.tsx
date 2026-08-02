@@ -10,6 +10,7 @@ import {
   FileText,
   RefreshCw,
   Search,
+  ShieldCheck,
   Sparkles,
   X,
 } from "lucide-react";
@@ -17,12 +18,16 @@ import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { API_BASE_URL, API_REQUEST_HEADERS, apiUrl } from "@/lib/api";
 import { buildScenarioDashboardModel } from "./scenario-dashboard-adapters";
+import { buildDashboardInsights } from "./dashboard-insight-adapters";
+import { DashboardInsightsSection } from "./dashboard-insights-section";
 import { DashboardCompareView } from "./dashboard-compare-view";
 import { DashboardSingleView } from "./dashboard-single-view";
 import { DashboardViewSwitcher } from "./dashboard-view-switcher";
 import type {
   CrisisScenarioSummary,
   DashboardViewMode,
+  HumanGateViewModel,
+  JsonRecord,
   PackSet,
   RunPackResponse,
   ScenarioComparisonResponse,
@@ -111,7 +116,7 @@ type ContractRecord = {
   reasons: string[];
   risks: ContractRisk[];
   safeguards: string[];
-  riskLevel: RiskLevel;
+  riskLevel: RiskLevel | null;
   contractLifecycle: ContractLifecycle;
   status: ApprovalStatus;
   agentRisk: AgentRiskSnapshot;
@@ -234,6 +239,30 @@ type DashboardBootstrap = {
   pendingRequests: Record<string, PendingApprovalRequest>;
   approvalIssue: string;
 };
+
+function pendingApprovalMap(
+  requests: ApiPendingApproval[],
+  defaultRunId?: number,
+): Record<string, PendingApprovalRequest> {
+  const mapped: Record<string, PendingApprovalRequest> = {};
+  requests.forEach((request) => {
+    const runId = request.session_id ?? defaultRunId;
+    if (!request.approval_id || !request.contract_id || runId == null) return;
+    mapped[request.contract_id] = {
+      approvalId: request.approval_id,
+      contractId: request.contract_id,
+      runId,
+      status: request.status || "pending",
+      result: request.result ? {
+        eligibleScore: normalizeEligibilityScore(request.result.eligible_score),
+        precheckNote: request.result.precheck_note ?? null,
+      } : null,
+      tool: request.tool || "bank_precheck",
+      arguments: request.arguments ?? {},
+    };
+  });
+  return mapped;
+}
 
 type RunDecisionDetail = {
   contract_id?: string;
@@ -359,10 +388,32 @@ const filters: { value: FilterStatus; label: string }[] = [
   { value: "rejected", label: "Từ chối" },
 ];
 
-function normalizeRiskLevel(value?: string | null): RiskLevel {
+/**
+ * Returns null for anything off the scale. Defaulting to "low" turned a missing
+ * severity into a reassuring badge, which is the worst direction to guess in:
+ * the real packs leave the contract-level fields null and carry the value in
+ * summary.highest_severity.
+ */
+function normalizeRiskLevel(value?: string | null): RiskLevel | null {
   const normalized = value?.toLowerCase();
-  if (normalized === "critical" || normalized === "high" || normalized === "medium") return normalized;
-  return "low";
+  if (normalized === "critical" || normalized === "high" || normalized === "medium" || normalized === "low") {
+    return normalized;
+  }
+  return null;
+}
+
+function resolveRiskLevel(
+  decisionLevel?: string | null,
+  risk?: { highest_contract_triggered_severity?: string | null; highest_severity?: string | null; review_priority?: string | null; highest_portfolio_triggered_severity?: string | null; overall_risk_level?: string | null } | null,
+): RiskLevel | null {
+  return (
+    normalizeRiskLevel(decisionLevel)
+    ?? normalizeRiskLevel(risk?.highest_contract_triggered_severity)
+    ?? normalizeRiskLevel(risk?.overall_risk_level)
+    ?? normalizeRiskLevel(risk?.highest_severity)
+    ?? normalizeRiskLevel(risk?.highest_portfolio_triggered_severity)
+    ?? normalizeRiskLevel(risk?.review_priority)
+  );
 }
 
 function normalizeRiskScope(value?: string | null): RiskScope {
@@ -377,7 +428,7 @@ function mapRiskEvaluation(entry: RunRiskEvaluation): ContractRisk {
       entry.missing_fields?.length ? `Thiếu: ${entry.missing_fields.join(", ")}.` : "",
       entry.required_action ? `Hành động: ${entry.required_action}.` : "",
     ].filter(Boolean).join(" "),
-    severity: normalizeRiskLevel(entry.severity),
+    severity: normalizeRiskLevel(entry.severity) ?? "low",
     status: entry.status || "INSUFFICIENT_EVIDENCE",
     scope: normalizeRiskScope(entry.scope),
   };
@@ -477,7 +528,7 @@ function mapApiContract(item: ApiContract): ContractRecord {
   const mappedAlerts: AgentAlert[] = (item.risk?.alerts ?? []).flatMap((match) => match.alert ? [{
     alertId: match.alert.alert_id || "UNKNOWN_ALERT",
     alertType: match.alert.alert_type || "Risk alert",
-    severity: normalizeRiskLevel(match.alert.severity),
+    severity: normalizeRiskLevel(match.alert.severity) ?? "low",
     riskScore: match.alert.risk_score ?? null,
     description: match.alert.description || "",
     recommendedAction: match.alert.recommended_action || "",
@@ -489,9 +540,7 @@ function mapApiContract(item: ApiContract): ContractRecord {
   const contractAlerts = mappedAlerts.filter((alert) => (
     !alert.matchedRuleIds.some((ruleId) => portfolioRuleIdSet.has(ruleId))
   ));
-  const riskLevel = normalizeRiskLevel(
-    decision.risk_level ?? item.risk?.highest_contract_triggered_severity,
-  );
+  const riskLevel = resolveRiskLevel(decision.risk_level, item.risk);
   const contractValue = finance.contract_value ?? null;
 
   return {
@@ -532,7 +581,7 @@ function mapApiContract(item: ApiContract): ContractRecord {
       available: Boolean(item.risk),
       contractId: item.contract_id,
       overallRiskLevel: item.risk?.highest_contract_triggered_severity
-        ? normalizeRiskLevel(item.risk.highest_contract_triggered_severity)
+        ? resolveRiskLevel(null, item.risk)
         : null,
       totalRulesTriggered: contractTriggeredRuleIds.length,
       triggeredRuleIds: contractTriggeredRuleIds,
@@ -550,7 +599,7 @@ function mapApiContract(item: ApiContract): ContractRecord {
       triggeredRules: (item.risk?.triggered_rules ?? []).map((rule) => ({
         ruleId: rule.rule_id || "UNKNOWN_RULE",
         scope: normalizeRiskScope(rule.scope),
-        severity: normalizeRiskLevel(rule.severity),
+        severity: normalizeRiskLevel(rule.severity) ?? "low",
         requiredAction: rule.required_action || "",
         message: rule.message || "",
       })),
@@ -560,7 +609,7 @@ function mapApiContract(item: ApiContract): ContractRecord {
       portfolioRisks,
       portfolioAlerts,
       highestPortfolioRiskLevel: item.risk?.highest_portfolio_triggered_severity
-        ? normalizeRiskLevel(item.risk.highest_portfolio_triggered_severity)
+        ? normalizeRiskLevel(item.risk.highest_portfolio_triggered_severity) ?? "low"
         : null,
       portfolioApprovalRequired: item.risk?.portfolio_transaction_approval_required ?? false,
     },
@@ -590,22 +639,7 @@ async function fetchDashboard(signal?: AbortSignal): Promise<DashboardBootstrap>
     pending_approvals?: ApiPendingApproval[];
     approval_errors?: Array<{ session_id?: number; message?: string }>;
   };
-  const pendingRequests: Record<string, PendingApprovalRequest> = {};
-  (payload.pending_approvals ?? []).forEach((request) => {
-    if (!request.approval_id || !request.contract_id || request.session_id == null) return;
-    pendingRequests[request.contract_id] = {
-      approvalId: request.approval_id,
-      contractId: request.contract_id,
-      runId: request.session_id,
-      status: request.status || "pending",
-      result: request.result ? {
-        eligibleScore: normalizeEligibilityScore(request.result.eligible_score),
-        precheckNote: request.result.precheck_note ?? null,
-      } : null,
-      tool: request.tool || "bank_precheck",
-      arguments: request.arguments ?? {},
-    };
-  });
+  const pendingRequests = pendingApprovalMap(payload.pending_approvals ?? []);
   const approvalErrors = payload.approval_errors ?? [];
   return {
     contracts: (payload.contracts ?? []).map(mapApiContract),
@@ -734,16 +768,34 @@ const requestTypeLabels: Record<string, string> = {
   RECEIVABLE_FINANCING: "Tài trợ khoản phải thu",
 };
 
-function BankPrecheckGate({
-  contract,
-  pendingRequest,
+type PrecheckRow = {
+  contractId: string;
+  runId?: number;
+  requestType: string;
+  requestedAmount: number | null;
+  eligibleScore: number | null;
+  precheckNote: string | null;
+  approvalStatus: boolean;
+  requiresFounderConfirmation: boolean;
+  request?: PendingApprovalRequest;
+};
+
+/** Portfolio-wide approval queue.
+ *
+ * BankPrecheckGate below only serves the contract currently selected, which
+ * leaves no way to see or clear the other pending human gates. This table is
+ * the original cross-contract view, kept alongside it.
+ */
+function BankPrecheckApprovals({
+  contracts,
+  pendingRequests,
   isLoadingRequests,
   onResult,
   onRequestResolved,
   connectionIssue,
 }: {
-  contract: ContractRecord;
-  pendingRequest?: PendingApprovalRequest;
+  contracts: ContractRecord[];
+  pendingRequests: Record<string, PendingApprovalRequest>;
   isLoadingRequests: boolean;
   onResult: (contractId: string, result: {
     eligibleScore: number | null;
@@ -753,21 +805,337 @@ function BankPrecheckGate({
   onRequestResolved: (contractId: string) => void;
   connectionIssue: string;
 }) {
+  const [processing, setProcessing] = useState<{ contractId: string; approved: boolean } | null>(null);
+  const [resolutions, setResolutions] = useState<Record<string, "approved" | "rejected">>({});
+  const [notice, setNotice] = useState("");
+
+  const rows = useMemo<PrecheckRow[]>(() => {
+    return contracts
+      .filter((contract) => (
+        !isActiveContract(contract)
+        && (
+          contract.bankPrecheck.approvalStatus
+          || contract.bankPrecheck.eligibleScore != null
+          || Boolean(contract.bankPrecheck.precheckNote)
+          || Boolean(pendingRequests[contract.id])
+          || (
+            contract.bankPrecheck.requiresFounderConfirmation
+            && Boolean(contract.bankPrecheck.requestType)
+          )
+        )
+      ))
+      .map((contract) => ({
+        contractId: contract.id,
+        runId: contract.runId,
+        requestType: contract.bankPrecheck.requestType || "BANK_PRECHECK",
+        requestedAmount: contract.bankPrecheck.requestedAmount,
+        eligibleScore: contract.bankPrecheck.eligibleScore
+          ?? pendingRequests[contract.id]?.result?.eligibleScore
+          ?? null,
+        precheckNote: contract.bankPrecheck.precheckNote
+          ?? pendingRequests[contract.id]?.result?.precheckNote
+          ?? null,
+        approvalStatus: contract.bankPrecheck.approvalStatus,
+        requiresFounderConfirmation: contract.bankPrecheck.requiresFounderConfirmation,
+        request: pendingRequests[contract.id],
+      }));
+  }, [contracts, pendingRequests]);
+
+  const pendingCount = rows.filter((row) => row.request && !row.approvalStatus && !resolutions[row.contractId]).length;
+  const completedCount = rows.filter((row) => row.approvalStatus || resolutions[row.contractId] === "approved").length;
+  const eligibleCount = rows.filter((row) => row.eligibleScore != null && row.eligibleScore >= 0.7).length;
+  const missingAmountCount = rows.filter((row) => (
+    row.requestedAmount == null
+    && !row.request
+    && !row.approvalStatus
+  )).length;
+
+  const submitApproval = async (row: PrecheckRow, approved: boolean) => {
+    if (!row.runId || !row.request?.approvalId) return;
+    setProcessing({ contractId: row.contractId, approved });
+    setNotice("");
+
+    try {
+      const response = await fetch(
+        apiUrl(`/runs/${row.runId}/approvals/${row.request.approvalId}?approved=${approved}`),
+        { method: "POST", headers: API_REQUEST_HEADERS },
+      );
+      if (!response.ok) {
+        const errorPayload = await response.json().catch(() => null) as {
+          detail?: { message?: string } | string;
+        } | null;
+        const detail = errorPayload?.detail;
+        const message = typeof detail === "string" ? detail : detail?.message;
+        throw new Error(message || `Approval API returned ${response.status}`);
+      }
+      const payload = await response.json();
+      const decision = (payload.decision_result?.decisions ?? []).find(
+        (item: { contract_id?: string }) => item.contract_id === row.contractId,
+      );
+      if (!decision) throw new Error("Updated Decision Card is missing");
+      const score = normalizeEligibilityScore(
+        decision.eligibility_score ?? decision.eligible_score,
+      );
+      const approvalExecuted =
+        decision.external_api_submission_approval_status === "EXECUTED"
+        || decision.approval_status === true;
+      if (approved && (score == null || !decision.precheck_note)) {
+        throw new Error("Bank precheck did not return score and note");
+      }
+
+      onResult(row.contractId, {
+        eligibleScore: score ?? null,
+        precheckNote: decision.precheck_note ?? null,
+        approvalStatus: approvalExecuted,
+      });
+      setResolutions((current) => ({ ...current, [row.contractId]: approved ? "approved" : "rejected" }));
+      onRequestResolved(row.contractId);
+      setNotice(
+        approved
+          ? `Đã chạy bank pre-check cho ${row.contractId} và nhận kết quả mới.`
+          : `Đã từ chối quyền gọi bank pre-check cho ${row.contractId}.`,
+      );
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Không thể hoàn tất approval.");
+    } finally {
+      setProcessing(null);
+    }
+  };
+
+  return (
+    <section className="mt-5 overflow-hidden rounded-xl border border-[var(--fin-soft-border)] bg-[var(--fin-surface)]">
+      <header className="flex flex-col justify-between gap-4 border-b border-[var(--fin-soft-border)] px-5 py-5 lg:flex-row lg:items-start">
+        <div>
+          <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-emerald-300">Human-gated bank API</p>
+          <h3 className="mt-2 text-base font-semibold tracking-[-0.025em] text-[var(--fin-text)]">Nhu cầu tài chính và chấp thuận kiểm tra ngân hàng</h3>
+          <p className="mt-1 max-w-2xl text-xs leading-5 text-[var(--fin-muted)]">
+            Chỉ hồ sơ đã có số tiền đề nghị mới tạo được approval request. Giá trị hợp đồng không được dùng thay cho số tiền vay hoặc bảo lãnh.
+          </p>
+        </div>
+        <div className="grid grid-cols-4 gap-px overflow-hidden rounded-lg border border-[var(--fin-soft-border)] bg-[var(--fin-soft-border)]">
+          {[
+            { label: "Chờ duyệt", value: pendingCount },
+            { label: "Thiếu số tiền", value: missingAmountCount },
+            { label: "Đã kiểm tra", value: completedCount },
+            { label: "Đủ điều kiện", value: eligibleCount },
+          ].map((metric) => (
+            <div key={metric.label} className="min-w-24 bg-[var(--fin-bg)] px-3 py-2.5 text-center">
+              <p className="text-[9px] text-[var(--fin-muted)]">{metric.label}</p>
+              <p className="mt-1 font-mono text-base font-semibold text-[var(--fin-text)]">{metric.value}</p>
+            </div>
+          ))}
+        </div>
+      </header>
+
+      {rows.length > 0 ? (
+        <div className="fin-scrollbar max-w-full overflow-x-auto">
+          <table className="w-full min-w-[1080px] border-collapse text-left">
+            <thead>
+              <tr className="border-b border-[var(--fin-soft-border)] bg-white/[0.018] text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--fin-muted)]">
+                <th className="px-5 py-3.5">Contract ID</th>
+                <th className="px-4 py-3.5">Request type</th>
+                <th className="px-4 py-3.5 text-right">Giá trị đề nghị</th>
+                <th className="px-4 py-3.5">Eligibility score</th>
+                <th className="w-[28%] px-4 py-3.5">Pre-check note</th>
+                <th className="px-4 py-3.5">Approval</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) => {
+                const isProcessing = processing?.contractId === row.contractId;
+                const requestStatus = row.request?.status || "pending";
+                const resolution = resolutions[row.contractId];
+                const isCompleted = row.approvalStatus || resolution === "approved";
+                const isRejected = resolution === "rejected";
+                const isMissingRequestedAmount = row.requestedAmount == null
+                  && !row.request
+                  && !isCompleted;
+                const scoreTone = row.eligibleScore == null
+                  ? "bg-white/[0.06]"
+                  : row.eligibleScore >= 0.7 ? "bg-emerald-300" : "bg-red-400";
+
+                return (
+                  <tr key={row.contractId} className="border-b border-[var(--fin-soft-border)]/70 align-top last:border-b-0">
+                    <td className="px-5 py-4">
+                      <p className="font-mono text-xs font-semibold text-emerald-300">{row.contractId}</p>
+                      <p className="mt-1 text-[10px] text-[var(--fin-muted)]">{row.request?.tool || "Decision Agent pre-check"}</p>
+                    </td>
+                    <td className="px-4 py-4">
+                      <p className="text-xs font-medium text-[var(--fin-text)]">{requestTypeLabels[row.requestType] ?? row.requestType.replaceAll("_", " ")}</p>
+                      <p className="mt-1 font-mono text-[10px] text-[var(--fin-muted)]">{row.requestType}</p>
+                    </td>
+                    <td className="px-4 py-4 text-right font-mono text-xs font-semibold text-[var(--fin-text)]">
+                      {row.requestedAmount != null ? formatCompactCurrency(row.requestedAmount) : (
+                        <div>
+                          <span>—</span>
+                          <p className="mt-1 font-sans text-[9px] font-normal text-amber-200/80">Chưa cung cấp</p>
+                        </div>
+                      )}
+                    </td>
+                    <td className="px-4 py-4">
+                      {row.eligibleScore != null ? (
+                        <div className="w-32">
+                          <div className="flex items-baseline justify-between gap-2">
+                            <span className={`font-mono text-lg font-semibold ${row.eligibleScore >= 0.7 ? "text-emerald-300" : "text-red-300"}`}>{formatEligibilityScore(row.eligibleScore)}</span>
+                            <span className="text-[9px] text-[var(--fin-muted)]">/ 1</span>
+                          </div>
+                          <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-white/[0.06]">
+                            <div className={`h-full rounded-full ${scoreTone}`} style={{ width: `${row.eligibleScore * 100}%` }} />
+                          </div>
+                        </div>
+                      ) : (
+                        <div>
+                          <span className="font-mono text-sm text-[var(--fin-muted)]">—</span>
+                          <p className="mt-1 text-[9px] text-[var(--fin-muted)]">
+                            {isMissingRequestedAmount ? "Sau khi bổ sung số tiền và duyệt" : "Có sau approval"}
+                          </p>
+                        </div>
+                      )}
+                    </td>
+                    <td className="px-4 py-4">
+                      <p className={`text-[11px] leading-5 ${row.precheckNote ? "text-[var(--fin-text)]" : "text-[var(--fin-muted)]"}`}>
+                        {row.precheckNote || (
+                          isMissingRequestedAmount
+                            ? "Chưa thể tạo yêu cầu duyệt: cần bổ sung số tiền vay hoặc bảo lãnh đề nghị."
+                            : "Chưa gọi API ngân hàng nên chưa có pre-check note."
+                        )}
+                      </p>
+                    </td>
+                    <td className="px-4 py-4">
+                      {isCompleted ? (
+                        <span className="inline-flex items-center gap-1.5 rounded-md border border-emerald-400/20 bg-emerald-400/[0.08] px-2.5 py-1.5 text-[10px] font-semibold text-emerald-300">
+                          <Check className="size-3" aria-hidden="true" /> Đã kiểm tra
+                        </span>
+                      ) : isRejected ? (
+                        <span className="inline-flex items-center gap-1.5 rounded-md border border-red-400/25 bg-red-400/[0.08] px-2.5 py-1.5 text-[10px] font-semibold text-red-300">
+                          <X className="size-3" aria-hidden="true" /> Đã từ chối
+                        </span>
+                      ) : isMissingRequestedAmount ? (
+                        <span className="inline-flex items-center gap-1.5 rounded-md border border-amber-300/25 bg-amber-300/[0.08] px-2.5 py-1.5 text-[10px] font-semibold text-amber-100">
+                          <AlertTriangle className="size-3" aria-hidden="true" /> Cần nhập số tiền
+                        </span>
+                      ) : row.request && requestStatus === "executing" ? (
+                        <span className="inline-flex items-center gap-1.5 text-[10px] text-amber-200">
+                          <RefreshCw className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" /> Đang chạy pre-check…
+                        </span>
+                      ) : row.request ? (
+                        <div className="flex items-center gap-2">
+                          {requestStatus === "pending" && (
+                            <button
+                              type="button"
+                              onClick={() => void submitApproval(row, false)}
+                              disabled={isProcessing}
+                              className="min-h-9 rounded-lg border border-red-400/20 px-3 text-[10px] font-semibold text-red-300 transition hover:bg-red-400/[0.08] active:translate-y-px disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-300/60"
+                            >
+                              Từ chối
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void submitApproval(row, requestStatus !== "rejected")}
+                            disabled={isProcessing}
+                            className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-emerald-300 px-3 text-[10px] font-bold text-[#07110c] transition hover:bg-emerald-200 active:translate-y-px disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-200"
+                          >
+                            {isProcessing ? <RefreshCw className="size-3 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : <Check className="size-3" aria-hidden="true" />}
+                            {isProcessing
+                              ? "Đang xử lý…"
+                              : requestStatus === "executed"
+                                ? "Áp dụng kết quả"
+                                : requestStatus === "failed"
+                                  ? "Thử lại pre-check"
+                                  : requestStatus === "rejected"
+                                    ? "Áp dụng từ chối"
+                                    : requestStatus === "approved"
+                                      ? "Tiếp tục pre-check"
+                                      : "Duyệt & kiểm tra"}
+                          </button>
+                        </div>
+                      ) : (
+                        <span className="inline-flex items-center gap-1.5 text-[10px] text-[var(--fin-muted)]">
+                          <Clock3 className="size-3" aria-hidden="true" /> {isLoadingRequests ? "Đang tải…" : "Chưa tạo request"}
+                        </span>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <div className="flex min-h-52 flex-col items-center justify-center px-5 text-center">
+          <ShieldCheck className="size-5 text-[var(--fin-muted)]" strokeWidth={1.7} aria-hidden="true" />
+          <p className="mt-4 text-xs font-semibold text-[var(--fin-text)]">Không có bank pre-check đang chờ</p>
+          <p className="mt-1 text-[10px] text-[var(--fin-muted)]">Decision Agent chưa tạo approval request cho danh mục hiện tại.</p>
+        </div>
+      )}
+
+      <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--fin-soft-border)] px-5 py-3 text-[9px] text-[var(--fin-muted)]" aria-live="polite">
+        <span>{notice || connectionIssue || "Approval chỉ cấp quyền cho đúng tool và arguments đã lưu trong StateStore."}</span>
+        <span>Nguồn: /dashboard</span>
+      </footer>
+    </section>
+  );
+}
+
+function BankPrecheckGate({
+  contract,
+  pendingRequest,
+  isLoadingRequests,
+  onResult,
+  onRequestResolved,
+  connectionIssue,
+  gateOverride,
+  approvalScopePath,
+  onDecisionResult,
+}: {
+  contract: ContractRecord;
+  pendingRequest?: PendingApprovalRequest;
+  isLoadingRequests: boolean;
+  onResult?: (contractId: string, result: {
+    eligibleScore: number | null;
+    precheckNote: string | null;
+    approvalStatus: boolean;
+  }) => void;
+  onRequestResolved?: (contractId: string) => void;
+  connectionIssue: string;
+  gateOverride?: HumanGateViewModel;
+  approvalScopePath?: string;
+  onDecisionResult?: (decisionResult: JsonRecord) => void;
+}) {
   const [processing, setProcessing] = useState(false);
   const [resolution, setResolution] = useState<"approved" | "rejected" | null>(null);
   const [notice, setNotice] = useState("");
 
-  const requestType = contract.bankPrecheck.requestType || "BANK_PRECHECK";
-  const requestedAmount = contract.bankPrecheck.requestedAmount;
-  const eligibleScore = contract.bankPrecheck.eligibleScore
-    ?? pendingRequest?.result?.eligibleScore
-    ?? null;
-  const precheckNote = contract.bankPrecheck.precheckNote
-    ?? pendingRequest?.result?.precheckNote
-    ?? null;
-  const approvalStatus = contract.bankPrecheck.approvalStatus;
+  const requestType = gateOverride?.requestType
+    || contract.bankPrecheck.requestType
+    || "BANK_PRECHECK";
+  const requestedAmount = gateOverride?.requestedAmount
+    ?? contract.bankPrecheck.requestedAmount;
   const requestStatus = pendingRequest?.status || "pending";
-  const isCompleted = approvalStatus || resolution === "approved";
+  const approvalStatus = gateOverride
+    ? gateOverride.status === "EXECUTED"
+      || gateOverride.bankPrecheckStatus === "COMPLETED"
+    : contract.bankPrecheck.approvalStatus;
+  // A live pending request is authoritative over any score still present in a
+  // Decision pack. In particular, After must never fall back to the baseline
+  // contract's pre-check result while its own scenario request is pending.
+  const isCompleted = resolution === "approved" || (!pendingRequest && approvalStatus);
+  const hasBankResult = isCompleted || requestStatus === "executed";
+  const eligibleScore = hasBankResult
+    ? pendingRequest?.result?.eligibleScore
+      ?? (gateOverride
+        ? gateOverride.eligibleScore
+        : contract.bankPrecheck.eligibleScore)
+      ?? null
+    : null;
+  const precheckNote = hasBankResult
+    ? pendingRequest?.result?.precheckNote
+      ?? (gateOverride
+        ? gateOverride.note
+        : contract.bankPrecheck.precheckNote)
+      ?? null
+    : null;
   const isRejected = resolution === "rejected";
   const isMissingRequestedAmount = requestedAmount == null && !pendingRequest && !isCompleted;
   const scoreTone = eligibleScore == null
@@ -775,13 +1143,13 @@ function BankPrecheckGate({
     : eligibleScore >= 0.7 ? "bg-emerald-300" : "bg-red-400";
 
   const submitApproval = async (approved: boolean) => {
-    if (!contract.runId || !pendingRequest?.approvalId) return;
+    if ((!contract.runId && !approvalScopePath) || !pendingRequest?.approvalId) return;
     setProcessing(true);
     setNotice("");
 
     try {
       const response = await fetch(
-        apiUrl(`/runs/${contract.runId}/approvals/${pendingRequest.approvalId}?approved=${approved}`),
+        apiUrl(`${approvalScopePath ?? `/runs/${contract.runId}`}/approvals/${pendingRequest.approvalId}?approved=${approved}`),
         { method: "POST", headers: API_REQUEST_HEADERS },
       );
       if (!response.ok) {
@@ -797,6 +1165,7 @@ function BankPrecheckGate({
         (item: { contract_id?: string }) => item.contract_id === contract.id,
       );
       if (!decision) throw new Error("Updated Decision Card is missing");
+      onDecisionResult?.(payload.decision_result as JsonRecord);
       const score = normalizeEligibilityScore(
         decision.eligibility_score ?? decision.eligible_score,
       );
@@ -807,13 +1176,13 @@ function BankPrecheckGate({
         throw new Error("Bank precheck did not return score and note");
       }
 
-      onResult(contract.id, {
+      onResult?.(contract.id, {
         eligibleScore: score ?? null,
         precheckNote: decision.precheck_note ?? null,
         approvalStatus: approvalExecuted,
       });
       setResolution(approved ? "approved" : "rejected");
-      onRequestResolved(contract.id);
+      onRequestResolved?.(contract.id);
       setNotice(
         approved
           ? `Đã chạy bank pre-check cho ${contract.id} và nhận kết quả mới.`
@@ -829,7 +1198,7 @@ function BankPrecheckGate({
   return (
     <div className="mt-4 border-t border-[var(--fin-soft-border)] pt-4">
       <div className="flex items-center justify-between gap-3">
-        <p className="text-[10px] font-semibold uppercase tracking-[0.1em] text-[var(--fin-muted)]">Human-gated bank API</p>
+        <p className="text-[10px] font-semibold uppercase tracking-[0.1em] text-[var(--fin-muted)]">Phê duyệt và gọi bank API</p>
         <span className="text-[10px] text-[var(--fin-muted)]">{pendingRequest?.tool || "Decision Agent pre-check"}</span>
       </div>
       <p className="mt-1.5 text-[11px] leading-5 text-[var(--fin-muted)]">
@@ -961,11 +1330,18 @@ export function ContractApprovalWorkspace() {
   const [scenarioLoading, setScenarioLoading] = useState(false);
   const [comparisonLoading, setComparisonLoading] = useState(false);
   const [scenarioIssue, setScenarioIssue] = useState("");
+  const [scenarioPendingRequests, setScenarioPendingRequests] = useState<Record<string, PendingApprovalRequest>>({});
+  const [scenarioApprovalLoading, setScenarioApprovalLoading] = useState(false);
+  const [scenarioApprovalIssue, setScenarioApprovalIssue] = useState("");
   const detailGenerationRef = useRef(0);
   const detailCacheRef = useRef<Map<number, RunDetailPayload>>(new Map());
 
   const viewMode = dashboardViewMode(searchParams.get("view"));
-  const selectedScenarioId = searchParams.get("scenario")?.trim() ?? "";
+  const requestedScenarioId = searchParams.get("scenario")?.trim() ?? "";
+  // Fall back to the newest scenario so the picker never shows one the state
+  // does not hold: a <select> whose value matches no option renders the first
+  // option, which made the workspace claim no scenario was chosen.
+  const selectedScenarioId = requestedScenarioId || scenarios[0]?.scenario_id || "";
 
   const updateDashboardUrl = useCallback((
     updates: Record<string, string | number | null>,
@@ -1085,13 +1461,19 @@ export function ContractApprovalWorkspace() {
   }, [detailRefreshVersion, selectedRunId]);
 
   useEffect(() => {
-    if (!selectedScenarioId || !selectedRunId) return;
+    if (!selectedRunId) return;
     const controller = new AbortController();
     void Promise.resolve().then(() => {
       setComparisonLoading(true);
       setScenarioIssue("");
+      // Keyed by session, not scenario: the dashboard knows the contract it is
+      // showing, and a bookmarked scenario id that a rerun superseded would
+      // otherwise 404 and empty the view.
+      const contractQuery = selectedForDetail?.id
+        ? `?contract_id=${encodeURIComponent(selectedForDetail.id)}`
+        : "";
       return fetchJson<ScenarioComparisonResponse>(
-        `/crisis/scenarios/${encodeURIComponent(selectedScenarioId)}/comparison`,
+        `/runs/${selectedRunId}/comparison${contractQuery}`,
         controller.signal,
       );
     }).then((payload) => {
@@ -1102,12 +1484,50 @@ export function ContractApprovalWorkspace() {
       }).catch((error) => {
         if ((error as Error).name === "AbortError") return;
         setComparison(null);
-        setScenarioIssue(error instanceof Error ? `Không tải được comparison: ${error.message}` : "Không tải được comparison.");
+        const message = error instanceof Error ? error.message : "";
+        setScenarioIssue(
+          /No Crisis scenario/i.test(message)
+            ? ""
+            : `Không tải được comparison: ${message || "lỗi không xác định"}`,
+        );
       }).finally(() => {
         if (!controller.signal.aborted) setComparisonLoading(false);
       });
     return () => controller.abort();
-  }, [detailRefreshVersion, selectedRunId, selectedScenarioId]);
+  }, [detailRefreshVersion, selectedRunId, selectedForDetail?.id]);
+
+  useEffect(() => {
+    const scenarioId = comparison?.scenario_id || selectedScenarioId;
+    if (!scenarioId || !selectedRunId || !comparison) {
+      const timeout = window.setTimeout(() => {
+        setScenarioPendingRequests({});
+        setScenarioApprovalIssue("");
+      }, 0);
+      return () => window.clearTimeout(timeout);
+    }
+    const controller = new AbortController();
+    void Promise.resolve().then(() => {
+      setScenarioApprovalLoading(true);
+      setScenarioApprovalIssue("");
+      return fetchJson<ApiPendingApproval[]>(
+        `/crisis/scenarios/${encodeURIComponent(scenarioId)}/approvals`,
+        controller.signal,
+      );
+    }).then((requests) => {
+      setScenarioPendingRequests(pendingApprovalMap(requests, selectedRunId));
+    }).catch((error) => {
+      if ((error as Error).name === "AbortError") return;
+      setScenarioPendingRequests({});
+      setScenarioApprovalIssue(
+        error instanceof Error
+          ? `Không tải được approval After: ${error.message}`
+          : "Không tải được approval After.",
+      );
+    }).finally(() => {
+      if (!controller.signal.aborted) setScenarioApprovalLoading(false);
+    });
+    return () => controller.abort();
+  }, [comparison, selectedRunId, selectedScenarioId]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -1236,7 +1656,7 @@ export function ContractApprovalWorkspace() {
           const mappedAlerts: AgentAlert[] = (risk?.alerts ?? []).flatMap((match) => match.alert ? [{
             alertId: match.alert.alert_id || "UNKNOWN_ALERT",
             alertType: match.alert.alert_type || "Risk alert",
-            severity: normalizeRiskLevel(match.alert.severity),
+            severity: normalizeRiskLevel(match.alert.severity) ?? "low",
             riskScore: match.alert.risk_score ?? null,
             description: match.alert.description || "",
             recommendedAction: match.alert.recommended_action || "",
@@ -1282,15 +1702,13 @@ export function ContractApprovalWorkspace() {
                   requiresFounderConfirmation: decision.requires_founder_confirmation ?? false,
                 }
               : item.bankPrecheck,
-            riskLevel: risk
-              ? normalizeRiskLevel(risk.highest_contract_triggered_severity)
-              : item.riskLevel,
+            riskLevel: risk ? resolveRiskLevel(null, risk) ?? item.riskLevel : item.riskLevel,
             agentRisk: risk
               ? {
                   available: true,
                   contractId: item.id,
                   overallRiskLevel: risk.highest_contract_triggered_severity
-                    ? normalizeRiskLevel(risk.highest_contract_triggered_severity)
+                    ? resolveRiskLevel(null, risk)
                     : null,
                   totalRulesTriggered: contractTriggeredRuleIds.length,
                   triggeredRuleIds: contractTriggeredRuleIds,
@@ -1316,7 +1734,7 @@ export function ContractApprovalWorkspace() {
                     }) => ({
                       ruleId: entry.rule_id || "UNKNOWN_RULE",
                       scope: normalizeRiskScope(entry.scope),
-                      severity: normalizeRiskLevel(entry.severity),
+                      severity: normalizeRiskLevel(entry.severity) ?? "low",
                       requiredAction: entry.required_action || "",
                       message: entry.message || "",
                     })),
@@ -1326,7 +1744,7 @@ export function ContractApprovalWorkspace() {
                   portfolioRisks: portfolioEvaluations,
                   portfolioAlerts,
                   highestPortfolioRiskLevel: risk.highest_portfolio_triggered_severity
-                    ? normalizeRiskLevel(risk.highest_portfolio_triggered_severity)
+                    ? normalizeRiskLevel(risk.highest_portfolio_triggered_severity) ?? "low"
                     : null,
                   portfolioApprovalRequired: risk.portfolio_transaction_approval_required ?? false,
                 }
@@ -1375,6 +1793,14 @@ export function ContractApprovalWorkspace() {
         }
       : null
     : null, [pendingRequests, selected]);
+  const scenarioApprovalReference = useMemo(() => selected
+    ? scenarioPendingRequests[selected.id]
+      ? {
+          approvalId: scenarioPendingRequests[selected.id].approvalId,
+          status: scenarioPendingRequests[selected.id].status,
+        }
+      : null
+    : null, [scenarioPendingRequests, selected]);
   const beforeModel = useMemo(() => buildScenarioDashboardModel({
     packs: comparison?.before ?? baselinePacks,
     contractId: selected?.id ?? "",
@@ -1385,8 +1811,17 @@ export function ContractApprovalWorkspace() {
     packs: comparison?.after ?? null,
     contractId: selected?.id ?? "",
     label: "After",
-    approval: approvalReference,
-  }), [approvalReference, comparison?.after, selected?.id]);
+    approval: scenarioApprovalReference,
+  }), [comparison?.after, scenarioApprovalReference, selected?.id]);
+  // Analytics panels follow whichever side the view shows, so After reflects
+  // the scenario's FinanceChange rather than the baseline.
+  const insightPacks = viewMode === "after"
+    ? (comparison?.after ?? null)
+    : (comparison?.before ?? baselinePacks);
+  const insights = useMemo(() => buildDashboardInsights({
+    packs: insightPacks,
+    contractId: selected?.id ?? "",
+  }), [insightPacks, selected?.id]);
   const selectedScenario = scenarios.find((item) => item.scenario_id === selectedScenarioId);
   const scenarioComplete = (
     (comparison?.status ?? selectedScenario?.status)?.toUpperCase() === "COMPLETE"
@@ -1402,9 +1837,26 @@ export function ContractApprovalWorkspace() {
     && afterPacksComplete
     && afterModel.available
   );
-  const effectiveViewMode: DashboardViewMode = viewMode !== "before" && !afterEnabled
-    ? "before"
-    : viewMode;
+  // After/Compare stay reachable even when the scenario is incomplete; the view
+  // then names the Crisis Card column that is still empty instead of the tab
+  // silently bouncing back to Before.
+  const effectiveViewMode: DashboardViewMode = viewMode;
+  const missingChangeColumns = selectedScenarioId
+    ? ([
+        ["FinanceChange", comparison?.after.finance_pack],
+        ["RiskChange", comparison?.after.risk_pack],
+        ["DecisionChange", comparison?.after.decision_pack],
+      ] as const)
+        .filter(([, pack]) => !pack)
+        .map(([column]) => column)
+    : [];
+  const scenarioUnavailableMessage = !selectedScenarioId
+    ? "Chưa chọn Crisis scenario. Chạy một Crisis Card rồi chọn scenario để xem dữ liệu After."
+    : comparisonLoading
+      ? "Đang tải dữ liệu scenario..."
+      : missingChangeColumns.length
+        ? `Chưa có dữ liệu từ Crisis Card: ${missingChangeColumns.join(", ")} còn trống trên context session ${selected?.runId ?? "—"}. Chart sẽ hiện khi scenario ghi xong ba cột này.`
+        : null;
 
   const selectContract = (contract: ContractRecord) => {
     setSelectedId(contract.id);
@@ -1427,7 +1879,6 @@ export function ContractApprovalWorkspace() {
   };
 
   const selectViewMode = (mode: DashboardViewMode) => {
-    if (mode !== "before" && !afterEnabled) return;
     updateDashboardUrl({
       run: selected?.runId ?? null,
       contract: selected?.id ?? null,
@@ -1459,6 +1910,24 @@ export function ContractApprovalWorkspace() {
       delete next[contractId];
       return next;
     });
+  };
+
+  const resolveScenarioPendingRequest = (contractId: string) => {
+    setScenarioPendingRequests((current) => {
+      const next = { ...current };
+      delete next[contractId];
+      return next;
+    });
+  };
+
+  const updateScenarioDecisionResult = (decisionResult: JsonRecord) => {
+    setComparison((current) => current ? {
+      ...current,
+      after: {
+        ...current.after,
+        decision_pack: decisionResult,
+      },
+    } : current);
   };
 
   const applyDecision = (status: ApprovalStatus) => {
@@ -1510,6 +1979,20 @@ export function ContractApprovalWorkspace() {
       connectionIssue={apiConnectionIssue || approvalDataIssue}
     />
   ) : null;
+  const approvalScenarioId = comparison?.scenario_id || selectedScenarioId;
+  const scenarioBankGate = approvalScenarioId ? (
+    <BankPrecheckGate
+      key={`scenario-bank-gate-${approvalScenarioId}-${selected.id}`}
+      contract={selected}
+      pendingRequest={scenarioPendingRequests[selected.id]}
+      isLoadingRequests={scenarioApprovalLoading}
+      onRequestResolved={resolveScenarioPendingRequest}
+      connectionIssue={scenarioApprovalIssue}
+      gateOverride={afterModel.humanGate}
+      approvalScopePath={`/crisis/scenarios/${encodeURIComponent(approvalScenarioId)}`}
+      onDecisionResult={updateScenarioDecisionResult}
+    />
+  ) : null;
 
   const decisionIdentitySlot = (
     <div className="mt-4 border-t border-[var(--fin-soft-border)] pt-4">
@@ -1518,16 +2001,12 @@ export function ContractApprovalWorkspace() {
         <h2 className="mt-2 text-pretty text-base font-semibold leading-6 tracking-[-0.03em] text-[var(--fin-text)]">{selected.title}</h2>
         <p className="mt-1.5 text-xs text-[var(--fin-muted)]">{selected.counterparty}</p>
       </div>
-      <div className="mt-4 grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-[var(--fin-soft-border)] bg-[var(--fin-soft-border)]">
+      {/* Risk lives inside DecisionCard: this slot is shared by Before and After,
+          so it cannot show a level that belongs to one side. */}
+      <div className="mt-4 overflow-hidden rounded-lg border border-[var(--fin-soft-border)]">
         <div className="bg-[var(--fin-bg)] p-3">
           <p className="text-[10px] text-[var(--fin-muted)]">Giá trị</p>
           <p className="mt-1 font-mono text-xs font-semibold text-[var(--fin-text)]">{formatCompactCurrency(selected.amount)}</p>
-        </div>
-        <div className="bg-[var(--fin-bg)] p-3">
-          <p className="text-[10px] text-[var(--fin-muted)]">Mức rủi ro</p>
-          <div className="mt-1">
-            {selected.agentRisk.available ? <RiskBadge level={selected.riskLevel} /> : <span className="text-[10px] font-medium text-[var(--fin-muted)]">Chờ Risk Agent</span>}
-          </div>
         </div>
       </div>
       {!selectedIsActive && selected.bankPrecheck.requestType && selected.bankPrecheck.requestedAmount == null && (
@@ -1739,7 +2218,7 @@ export function ContractApprovalWorkspace() {
                           <span className="min-w-0">
                             <span className="flex flex-wrap items-center gap-1.5">
                               <span className="font-mono text-[11px] font-semibold text-emerald-300">{item.id}</span>
-                              {item.agentRisk.available ? (
+                              {item.agentRisk.available && item.riskLevel ? (
                                 <RiskBadge level={item.riskLevel} />
                               ) : (
                                 <span className="rounded border border-[var(--fin-soft-border)] px-2 py-1 text-[9px] font-medium text-[var(--fin-muted)]">Chưa có RiskPack</span>
@@ -1795,6 +2274,15 @@ export function ContractApprovalWorkspace() {
 
       </div>
 
+      <BankPrecheckApprovals
+        contracts={contracts}
+        pendingRequests={pendingRequests}
+        isLoadingRequests={isRefreshing}
+        onResult={updateBankPrecheckResult}
+        onRequestResolved={resolvePendingRequest}
+        connectionIssue={apiConnectionIssue || approvalDataIssue}
+      />
+
       <DashboardViewSwitcher
         mode={effectiveViewMode}
         scenarios={scenarios}
@@ -1809,25 +2297,37 @@ export function ContractApprovalWorkspace() {
       <section aria-live="polite" aria-busy={scenarioLoading || comparisonLoading}>
         {effectiveViewMode === "compare" ? (
           <DashboardCompareView
+            unavailableMessage={scenarioUnavailableMessage}
             before={beforeModel}
             after={afterModel}
             changes={comparison?.changes ?? []}
             bankGate={bankGate}
+            scenarioBankGate={scenarioBankGate}
+            approvalChange={comparison?.approval_change ?? null}
             decisionIdentitySlot={decisionIdentitySlot}
             decisionInfoSlot={decisionInfoSlot}
             decisionActionsSlot={decisionActionsSlot}
           />
         ) : (
           <DashboardSingleView
+            unavailableMessage={effectiveViewMode === "after" ? scenarioUnavailableMessage : null}
             model={effectiveViewMode === "after" ? afterModel : beforeModel}
             baseline={effectiveViewMode === "after" ? beforeModel : null}
             bankGate={bankGate}
+            scenarioBankGate={scenarioBankGate}
+            approvalChange={comparison?.approval_change ?? null}
             decisionIdentitySlot={decisionIdentitySlot}
             decisionInfoSlot={decisionInfoSlot}
             decisionActionsSlot={decisionActionsSlot}
           />
         )}
       </section>
+
+      <DashboardInsightsSection
+        insights={insights}
+        contractId={selected?.id}
+        selectedBankProductId={insights.selectedBankProductId}
+      />
     </div>
   );
 }

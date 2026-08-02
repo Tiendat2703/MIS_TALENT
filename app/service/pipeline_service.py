@@ -190,6 +190,19 @@ async def run_pipeline_and_wait(
     }
 
 
+def _stream_closed(session_id: int, status: str) -> dict[str, Any]:
+    """Final event of a run's stream: the run is over, do not reconnect.
+
+    Without it a client sees only a closed connection, which is indistinguishable
+    from a network drop, so it reconnects and replays the full history on a loop.
+    """
+    return {
+        "type": "stream_closed",
+        "run_id": str(session_id),
+        "status": status,
+    }
+
+
 async def stream_run_events(
     session_id: int,
     *,
@@ -214,6 +227,7 @@ async def stream_run_events(
                 max_seq = max(max_seq, seq)
                 yield event
             if snapshot and str(snapshot.get("status")) in _TERMINAL_STATUSES:
+                yield _stream_closed(session_id, str(snapshot.get("status")))
                 return
 
         while True:
@@ -224,6 +238,7 @@ async def stream_run_events(
                 yield {"type": "heartbeat", "run_id": str(session_id),
                         "status": _run_status(session_id)}
                 if _run_status(session_id) in _TERMINAL_STATUSES:
+                    yield _stream_closed(session_id, _run_status(session_id))
                     return
                 continue
 
@@ -233,6 +248,7 @@ async def stream_run_events(
             yield event
 
             if _run_status(session_id) in _TERMINAL_STATUSES:
+                yield _stream_closed(session_id, _run_status(session_id))
                 return
     finally:
         event_bus.unsubscribe(session_id, queue)

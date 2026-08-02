@@ -1,26 +1,32 @@
-import { CirclePlay } from "lucide-react";
+import { ShieldCheck } from "lucide-react";
 
-export function AiBackingCard() {
+import type { BackingReason } from "./dashboard-insight-adapters";
+
+/** The reasons and required actions the Decision Agent recorded for its call. */
+export function AiBackingCard({ reasons }: { reasons: BackingReason[] }) {
   return (
-    <article className="flex h-full min-h-64 flex-col rounded-2xl border border-white/[0.08] bg-[#0f1210] p-6 sm:p-8">
-      <div className="flex -space-x-2">
-        {["LI", "AB", "UB"].map((initials, index) => (
-          <span
-            key={initials}
-            className="flex size-9 items-center justify-center rounded-full border-2 border-[#0f1210] text-[10px] font-semibold text-[#07110c]"
-            style={{ backgroundColor: ["#34d399", "#6ee7b7", "#a7f3d0"][index] }}
-          >
-            {initials}
-          </span>
-        ))}
+    <section className="rounded-xl border border-[var(--fin-soft-border)] bg-[var(--fin-surface)] p-4 sm:p-5">
+      <div className="flex items-center gap-2">
+        <ShieldCheck className="size-4 text-emerald-300" aria-hidden="true" />
+        <h3 className="text-sm font-semibold text-[var(--fin-text)]">Cơ sở của đề xuất</h3>
       </div>
-      <h3 className="mt-6 text-2xl font-semibold tracking-[-0.03em] text-zinc-50">Funding match</h3>
-      <p className="mt-2 text-sm leading-6 text-zinc-400">
-        Compare project health with investor criteria and available financing profiles.
-      </p>
-      <button className="mt-auto flex min-h-11 w-full items-center justify-center gap-2 rounded-xl border border-white/10 bg-white/[0.06] text-sm font-medium text-zinc-100 transition-colors hover:border-emerald-400/25 hover:bg-emerald-400/10 active:translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300">
-        Find investors <CirclePlay className="size-4 text-emerald-300" strokeWidth={1.7} aria-hidden="true" />
-      </button>
-    </article>
+      {reasons.length === 0 ? (
+        <p className="mt-4 text-xs text-[var(--fin-muted)]">DecisionPack chưa ghi lý do hoặc hành động yêu cầu.</p>
+      ) : (
+        <ol className="mt-4 space-y-2.5">
+          {reasons.map((reason, index) => (
+            <li key={reason.key} className="flex gap-3">
+              <span className="mt-0.5 grid size-5 shrink-0 place-items-center rounded-md bg-emerald-400/10 font-mono text-[10px] font-semibold text-emerald-300">
+                {index + 1}
+              </span>
+              <div className="min-w-0">
+                <p className="text-[11px] leading-5 text-[var(--fin-text)]">{reason.text}</p>
+                <p className="mt-0.5 text-[10px] text-[var(--fin-muted)]">{reason.source}</p>
+              </div>
+            </li>
+          ))}
+        </ol>
+      )}
+    </section>
   );
 }

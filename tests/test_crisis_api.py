@@ -198,3 +198,52 @@ def test_calculation_graph_publish_endpoint(monkeypatch) -> None:
 
     assert response.status_code == 200
     assert response.json()["graph_id"] == "CALC-RUN-82"
+
+
+def test_scenario_approval_endpoints_use_scenario_namespace(monkeypatch) -> None:
+    calls: list[tuple] = []
+
+    class ScenarioApprovalService:
+        @staticmethod
+        async def list_scenario_approvals(scenario_id):
+            calls.append(("list", scenario_id))
+            return [{
+                "approval_id": "APR-AFTER-1",
+                "contract_id": "CON-005",
+                "status": "pending",
+            }]
+
+        @staticmethod
+        async def submit_scenario_approval(
+            scenario_id,
+            approval_id,
+            approved,
+        ):
+            calls.append(("submit", scenario_id, approval_id, approved))
+            return {
+                "scenario_id": scenario_id,
+                "approval_id": approval_id,
+                "approved": approved,
+                "decision_result": {"decisions": []},
+            }
+
+    monkeypatch.setattr(
+        api_module,
+        "_scenario_approval_service",
+        lambda: ScenarioApprovalService(),
+    )
+
+    listed = client.get("/crisis/scenarios/CRISIS-001/approvals")
+    submitted = client.post(
+        "/crisis/scenarios/CRISIS-001/approvals/APR-AFTER-1",
+        params={"approved": True},
+    )
+
+    assert listed.status_code == 200
+    assert listed.json()[0]["approval_id"] == "APR-AFTER-1"
+    assert submitted.status_code == 200
+    assert submitted.json()["approved"] is True
+    assert calls == [
+        ("list", "CRISIS-001"),
+        ("submit", "CRISIS-001", "APR-AFTER-1", True),
+    ]

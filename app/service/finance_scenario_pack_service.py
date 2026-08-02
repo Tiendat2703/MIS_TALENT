@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from typing import Any, Mapping
+from datetime import date
+from typing import Any, Mapping, Sequence
 
 from app.schema.finance_crisis import FinanceCrisisBatchResult
 from app.schema.handoff_packs import FinanceBatchPack
@@ -208,6 +209,113 @@ def _scenario_handoff_summary(
     )
 
 
+def _announced_delivery_slip(
+    changes: Sequence[Any],
+    *,
+    contract_id: str,
+    order_contracts: Mapping[str, str],
+) -> int | None:
+    """Days a Crisis Card pushed this contract's delivery commitment back.
+
+    RR-007 asks ``delivery_delay_days > 7``, but the Risk agent derives that
+    metric as "days an unfinished order is past due *as of the reference date*".
+    An announced slip lands in the future, so moving a due date later makes the
+    order *less* overdue and the rule reads 0 — a 10-day delay produced no
+    delivery risk at all. The slip against the baseline commitment is the number
+    the rule is actually about, and only the scenario knows it.
+
+    Returns the largest slip in days, or None when nothing moved.
+    """
+    slips: list[int] = []
+    for item in changes:
+        kind = getattr(item, "target_kind", None)
+        if kind not in {"ORDER_DUE_DATE", "CONTRACT_END_DATE"}:
+            continue
+        target_key = str(getattr(item, "target_key", ""))
+        parts = target_key.split(":")
+        if len(parts) < 2:
+            continue
+        record_id = parts[1]
+        owner = (
+            contract_id
+            if kind == "CONTRACT_END_DATE"
+            else order_contracts.get(record_id)
+        )
+        if kind == "CONTRACT_END_DATE" and record_id != contract_id:
+            continue
+        if owner != contract_id:
+            continue
+        try:
+            before = date.fromisoformat(str(item.baseline_before))
+            after = date.fromisoformat(str(item.scenario_after))
+        except (TypeError, ValueError):
+            continue
+        slips.append((after - before).days)
+    if not slips:
+        return None
+    # A pulled-in deadline is not a delay; only a push-back is.
+    largest = max(slips)
+    return largest if largest > 0 else None
+
+
+def _sync_contract_dates(
+    pack: dict[str, Any],
+    contract: Mapping[str, Any],
+) -> None:
+    """Carry a scenario's shifted contract dates into the contract pack.
+
+    A Crisis Card can move ``start_date``/``end_date``. Those land in
+    ``baseline_inputs`` only, so without this the pack keeps the baseline dates
+    and one scenario reports two different end dates, with ``tenor`` disagreeing
+    with both. ``tenor`` follows the same precedence the baseline builder uses:
+    an explicit value wins, otherwise it is derived from the two dates.
+    """
+    for field in ("start_date", "end_date"):
+        value = contract.get(field)
+        if value is not None:
+            pack[field] = value
+
+    explicit_tenor = contract.get("tenor")
+    if explicit_tenor:
+        pack["tenor"] = str(explicit_tenor)
+        return
+    start, end = pack.get("start_date"), pack.get("end_date")
+    if start and end:
+        pack["tenor"] = f"{start} to {end}"
+
+
+def _scenario_portfolio_handoff_summary(
+    *,
+    scenario_id: str,
+    liquidity: Mapping[str, Any],
+    margin: Mapping[str, Any] | None,
+) -> str:
+    """Restate the portfolio handoff from recalculated figures.
+
+    The baseline summary is LLM prose written against the baseline numbers. Kept
+    as-is on a scenario it contradicts ``key_facts`` in the very same pack, which
+    is worse than terse: a reader who trusts the sentence gets the pre-crisis
+    funding need and margin. Deterministic text cannot drift from the values.
+    """
+    facts = [
+        f"funding_need={liquidity.get('funding_need')}",
+        f"max_reserve_gap={liquidity.get('max_reserve_gap')}",
+        f"months_below_reserve={len(liquidity.get('months_below_reserve') or [])}",
+        f"months_negative_cash={len(liquidity.get('months_negative_cash') or [])}",
+    ]
+    if isinstance(margin, Mapping):
+        facts += [
+            f"portfolio_margin_pct={margin.get('portfolio_margin_pct')}",
+            f"target_margin_pct={margin.get('target_margin_pct')}",
+            f"margin_gap={margin.get('margin_gap')}",
+        ]
+    return (
+        f"Finance scenario {scenario_id} portfolio recalculation: "
+        + "; ".join(facts)
+        + "."
+    )
+
+
 def _update_key_facts(
     portfolio: dict[str, Any],
     *,
@@ -383,6 +491,17 @@ def build_scenario_finance_pack(
         liquidity=liquidity,
         margin=margin,
     )
+    portfolio["handoff_summary"] = _scenario_portfolio_handoff_summary(
+        scenario_id=scenario_id,
+        liquidity=liquidity,
+        margin=margin,
+    )
+
+    order_contracts = {
+        str(row.get("order_id")): str(row.get("contract_id"))
+        for row in (scenario_inputs.get("orders") or [])
+        if isinstance(row, dict) and row.get("order_id") and row.get("contract_id")
+    }
 
     portfolio_context = _portfolio_context(liquidity)
     for pack in baseline_payload["packs"]:
@@ -398,9 +517,19 @@ def build_scenario_finance_pack(
         else:
             details["portfolio_context"] = deepcopy(portfolio_context)
 
+        slip = _announced_delivery_slip(
+            finance_crisis_result.changes,
+            contract_id=contract_id,
+            order_contracts=order_contracts,
+        )
+        if slip is not None:
+            pack["delivery_delay_days"] = slip
+
         contract = _contract_row(contract_rows, contract_id)
-        if contract is not None and "payment_terms" in contract:
-            details["payment_terms"] = contract.get("payment_terms")
+        if contract is not None:
+            _sync_contract_dates(pack, contract)
+            if "payment_terms" in contract:
+                details["payment_terms"] = contract.get("payment_terms")
 
         contract_margin = margins.get(contract_id)
         if contract_margin is not None:

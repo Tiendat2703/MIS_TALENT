@@ -2,34 +2,46 @@ import type { ReactNode } from "react";
 
 import { formatMetricValue, metricDelta } from "./scenario-dashboard-adapters";
 import {
+  ApprovalMethodMismatch,
   BankGateScenarioNote,
   BusinessMetrics,
   CashflowChart,
-  DecisionActionsScenarioNote,
+  ScenarioSymbolicApproval,
   DecisionCard,
   EmptyScenarioPanel,
   HumanGateCard,
   RiskAnalysisCard,
 } from "./scenario-dashboard-components";
-import type { ScenarioDashboardModel } from "./scenario-dashboard-types";
+import type { ApprovalChange, ScenarioDashboardModel } from "./scenario-dashboard-types";
 
 export function DashboardSingleView({
   model,
   baseline,
   bankGate,
+  scenarioBankGate,
+  approvalChange,
   decisionIdentitySlot,
   decisionInfoSlot,
   decisionActionsSlot,
+  unavailableMessage,
 }: {
   model: ScenarioDashboardModel;
   baseline?: ScenarioDashboardModel | null;
   bankGate?: ReactNode;
+  scenarioBankGate?: ReactNode;
+  approvalChange?: ApprovalChange | null;
   decisionIdentitySlot?: ReactNode;
   decisionInfoSlot?: ReactNode;
   decisionActionsSlot?: ReactNode;
+  unavailableMessage?: string | null;
 }) {
   if (!model.available) {
-    return <EmptyScenarioPanel message={`${model.label} pack không có dữ liệu cho ${model.contractId}.`} />;
+    return (
+      <EmptyScenarioPanel
+        message={unavailableMessage
+          ?? `${model.label} pack không có dữ liệu cho ${model.contractId}.`}
+      />
+    );
   }
   const deltas = new Map<string, string>();
   if (model.label === "After" && baseline) {
@@ -50,13 +62,25 @@ export function DashboardSingleView({
         <RiskAnalysisCard risk={model.risk} />
       </div>
       <div className="space-y-4">
-        <HumanGateCard gate={model.humanGate} precheckSlot={model.label === "After" ? <BankGateScenarioNote /> : bankGate} />
+        <HumanGateCard
+          gate={model.humanGate}
+          precheckSlot={model.label === "After" ? (
+            scenarioBankGate ?? <BankGateScenarioNote approval={approvalChange} />
+          ) : (
+            <>
+              {bankGate}
+              <ApprovalMethodMismatch approval={approvalChange} tone="before" />
+            </>
+          )}
+        />
         <DecisionCard
           decision={model.decision}
+          baselineReasons={model.label === "After" ? baseline?.decision.reasons : undefined}
+          baselineRisk={model.label === "After" ? baseline?.risk : undefined}
           risk={model.risk}
           identitySlot={decisionIdentitySlot}
           infoSlot={decisionInfoSlot}
-          actionsSlot={model.label === "After" ? <DecisionActionsScenarioNote /> : decisionActionsSlot}
+          actionsSlot={model.label === "After" ? <ScenarioSymbolicApproval key={model.contractId} /> : decisionActionsSlot}
         />
       </div>
       {model.summary ? <p className="rounded-xl border border-[var(--fin-soft-border)] bg-[var(--fin-surface)] p-4 text-xs leading-6 text-[var(--fin-muted)]"><span className="font-semibold text-[var(--fin-text)]">Deterministic summary:</span> {model.summary}</p> : null}

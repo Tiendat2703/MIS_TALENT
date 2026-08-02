@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 from copy import deepcopy
 import hashlib
 import json
@@ -45,15 +46,60 @@ def _json_default(value: Any) -> Any:
     raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
 
+# A Crisis scenario deliberately reuses its baseline session id, so without a
+# scope every scenario run would overwrite the baseline's approval state: the
+# pending bank approval would end up carrying the scenario's Decision Batch, and
+# approving on Before would fail the immutable-field guard forever. Scoping the
+# filename keeps the two apart while leaving the run id itself untouched.
+_SCENARIO_STATE_SCOPE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "approval_state_scenario_scope",
+    default=None,
+)
+
+
+def _state_key(run_id: int) -> str:
+    scope = _SCENARIO_STATE_SCOPE.get()
+    return f"{run_id}@{scope}" if scope else str(run_id)
+
+
+@contextmanager
+def scenario_approval_scope(scenario_id: str):
+    """Route approval-state reads/writes for this task to a scenario-owned file."""
+    if not scenario_id:
+        raise ValueError("scenario_id must not be empty")
+    token = _SCENARIO_STATE_SCOPE.set(scenario_id)
+    try:
+        yield
+    finally:
+        _SCENARIO_STATE_SCOPE.reset(token)
+
+
+def active_scenario_approval_scope() -> str | None:
+    return _SCENARIO_STATE_SCOPE.get()
+
+
+def discard_scenario_approval_state(run_id: int, scenario_id: str) -> None:
+    """Delete a scenario's HITL file after failure or scenario removal.
+
+    Successful scenarios retain this state so After approvals can resume the
+    exact request. Takes the id explicitly because cleanup runs after the scope
+    has been reset.
+    """
+    key = f"{run_id}@{scenario_id}"
+    (PENDING_STATE_DIR / f"{key}.json").unlink(missing_ok=True)
+    (PENDING_STATE_DIR / f"{key}.json.tmp").unlink(missing_ok=True)
+    (PENDING_STATE_DIR / f".{key}.lock").unlink(missing_ok=True)
+
+
 def _state_path(run_id: int) -> Path:
-    return PENDING_STATE_DIR / f"{run_id}.json"
+    return PENDING_STATE_DIR / f"{_state_key(run_id)}.json"
 
 
 @contextmanager
 def _process_lock(run_id: int):
     """Serialize state transitions across separate CLI processes."""
     PENDING_STATE_DIR.mkdir(parents=True, exist_ok=True)
-    lock_path = PENDING_STATE_DIR / f".{run_id}.lock"
+    lock_path = PENDING_STATE_DIR / f".{_state_key(run_id)}.lock"
     with lock_path.open("a+", encoding="utf-8") as lock_file:
         if os.name == "nt":
             lock_file.seek(0, 2)

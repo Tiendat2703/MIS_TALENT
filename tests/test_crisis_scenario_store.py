@@ -358,6 +358,10 @@ def test_commit_writes_all_three_change_columns_on_the_baseline_row(
         finance_pack=context.finance_pack,
         risk_pack=context.risk_pack,
         decision_pack=context.decision_pack,
+        approval_state={
+            "workflow_status": "review",
+            "approval_requests": [{"approval_id": "APR-AFTER-1"}],
+        },
         pending_approval_count=1,
         validation_reports=[{"stage": "risk", "verdict": "PASS"}],
     )
@@ -396,9 +400,83 @@ def test_commit_writes_all_three_change_columns_on_the_baseline_row(
     decision_entry = decision_document["scenarios"][0]
     assert decision_entry["pack_schema"] == "DecisionBatchOutput"
     assert decision_entry["pending_approval_count"] == 1
+    assert decision_entry["approval_state"]["approval_requests"][0][
+        "approval_id"
+    ] == "APR-AFTER-1"
     assert [
         item["contract_id"] for item in decision_entry["pack"]["decisions"]
     ] == ["CON-005"]
+
+
+def test_after_approval_updates_only_the_scenario_decision_entry(
+    monkeypatch,
+) -> None:
+    context = _context_record()
+    finance_document = {
+        "schema_version": "finance-change-v1",
+        "latest_scenario_id": "CRISIS-001",
+        "scenarios": [{
+            "scenario_id": "CRISIS-001",
+            "baseline_session_id": 82,
+            "status": "COMPLETE",
+            "finance_pack": context.finance_pack.model_dump(mode="json"),
+            "downstream": {
+                "status": "COMPLETE",
+                "pending_approval_count": 1,
+            },
+        }],
+    }
+    decision_document = {
+        "schema_version": "decision-change-v1",
+        "latest_scenario_id": "CRISIS-001",
+        "scenarios": [{
+            "scenario_id": "CRISIS-001",
+            "baseline_session_id": 82,
+            "status": "COMPLETE",
+            "pack": context.decision_pack.model_dump(mode="json"),
+            "pending_approval_count": 1,
+        }],
+    }
+    cursor = _Cursor([
+        {
+            "finance_change": json.dumps(finance_document),
+            "decision_change": json.dumps(decision_document),
+        },
+        {"session_id": 82},
+    ])
+    monkeypatch.setattr(
+        crisis_scenario_store,
+        "transaction_cursor",
+        _transaction(cursor),
+    )
+    state = {
+        "workflow_status": "done",
+        "approval_requests": [{
+            "approval_id": "APR-AFTER-1",
+            "decision_applied_at": "2026-08-02T00:00:00+00:00",
+        }],
+    }
+
+    entry = crisis_scenario_store.update_crisis_decision_after_approval(
+        scenario_id="CRISIS-001",
+        baseline_session_id=82,
+        decision_pack=context.decision_pack,
+        approval_state=state,
+    )
+
+    assert len(cursor.executions) == 2
+    update_query, params = cursor.executions[1]
+    assert 'SET "FinanceChange" = %s' in update_query
+    assert '"DecisionChange" = %s' in update_query
+    assert params[2] == 82
+    saved_finance = json.loads(params[0])
+    saved_decision = json.loads(params[1])
+    assert saved_finance["scenarios"][0]["downstream"][
+        "pending_approval_count"
+    ] == 0
+    assert saved_decision["scenarios"][0]["approval_state"] == state
+    assert saved_decision["scenarios"][0]["pending_approval_count"] == 0
+    assert entry["approval_state"] == state
 
 
 def test_commit_replaces_the_same_scenario_instead_of_duplicating_it(

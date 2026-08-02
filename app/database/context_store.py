@@ -69,6 +69,36 @@ def stage_pipeline_context(
         return _STAGED_CONTEXTS[session_id].model_copy(deep=True)
 
 
+def stage_complete_pipeline_context(
+    session_id: int,
+    finance_pack: FinanceBatchPack,
+    risk_pack: RiskBatchPack,
+    decision_pack: DecisionBatchOutput,
+) -> PipelineContextRecord:
+    """Restore a complete scenario context for an approval continuation."""
+
+    if session_id <= 0:
+        raise ValueError("session_id must be greater than zero")
+    if risk_pack.contract_ids != finance_pack.contract_ids:
+        raise ValueError("RiskBatchPack contracts do not match FinanceBatchPack")
+    returned_ids = [item.contract_id for item in decision_pack.decisions]
+    if returned_ids != finance_pack.contract_ids:
+        raise ValueError("DecisionPack contracts do not match FinanceBatchPack")
+    record = PipelineContextRecord(
+        session_id=session_id,
+        finance_pack=finance_pack.model_copy(deep=True),
+        risk_pack=risk_pack.model_copy(deep=True),
+        decision_pack=decision_pack.model_copy(deep=True),
+    )
+    with _STAGED_CONTEXTS_LOCK:
+        if session_id in _STAGED_CONTEXTS:
+            raise ValueError(
+                f"Staged pipeline context already exists: session_id={session_id}"
+            )
+        _STAGED_CONTEXTS[session_id] = record
+        return record.model_copy(deep=True)
+
+
 @contextmanager
 def activate_staged_pipeline_context(session_id: int):
     """Route context-store reads/writes for this task to the local buffer."""
@@ -643,6 +673,7 @@ __all__ = [
     "load_pipeline_context",
     "save_decision_pack",
     "save_risk_pack",
+    "stage_complete_pipeline_context",
     "stage_pipeline_context",
     "validate_pipeline_schema",
 ]

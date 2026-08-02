@@ -89,6 +89,24 @@ function cashflowSeries(financePack: JsonRecord | null): CashflowPoint[] {
     ));
 }
 
+const RISK_SEVERITY_RANK: Record<string, number> = {
+  LOW: 1,
+  MEDIUM: 2,
+  HIGH: 3,
+  CRITICAL: 4,
+};
+
+/** Worst severity among the given rules, or null when none carry one. */
+function peakSeverity(rules: Array<{ severity: string | null }>): string | null {
+  let best: string | null = null;
+  for (const rule of rules) {
+    const level = rule.severity?.toUpperCase();
+    if (!level || !(level in RISK_SEVERITY_RANK)) continue;
+    if (!best || RISK_SEVERITY_RANK[level] > RISK_SEVERITY_RANK[best]) best = level;
+  }
+  return best;
+}
+
 export function buildScenarioDashboardModel({
   packs,
   contractId,
@@ -109,6 +127,12 @@ export function buildScenarioDashboardModel({
   const details = record(finance?.finance_details);
   const economics = record(details?.contract_economics);
   const funding = record(details?.funding_need);
+  // contract_economics holds the contract's agreed terms, which a Crisis Card
+  // never moves. The recalculated figures live in contract_margin and
+  // order_allocation, and the liquidity impact in portfolio_context.
+  const contractMargin = record(details?.contract_margin);
+  const allocation = record(details?.order_allocation);
+  const portfolio = record(details?.portfolio_context);
   const cashflow = cashflowSeries(financeBatch);
   const finalCash = [...cashflow]
     .reverse()
@@ -128,12 +152,20 @@ export function buildScenarioDashboardModel({
     const message = firstText(item.message);
     const observed = firstText(item.observed_value);
     return {
+      // A PORTFOLIO hit is company-wide evidence this contract inherits, not a
+      // fault of the contract itself, so the Decision card can separate them.
+      scope: firstText(item.scope)?.toUpperCase() === "PORTFOLIO"
+        ? ("PORTFOLIO" as const)
+        : ("CONTRACT" as const),
       ruleId,
+      severity: firstText(item.severity),
       status: firstText(item.status) ?? "TRIGGERED",
       description: message
         ?? (observed ? `Giá trị quan sát: ${observed}` : `Rule ${ruleId} bị vi phạm`),
     };
   });
+  const contractRules = triggeredRules.filter((rule) => rule.scope === "CONTRACT");
+  const portfolioRules = triggeredRules.filter((rule) => rule.scope === "PORTFOLIO");
   const riskReasons = triggeredRules.map((item) => item.description);
   const reasons = Array.isArray(decision?.reasons)
     ? decision.reasons.map(text).filter((item): item is string => item !== null)
@@ -165,8 +197,23 @@ export function buildScenarioDashboardModel({
       metric(
         "gross-margin",
         "Biên lợi nhuận",
-        firstNumber(finance?.gross_margin, economics?.expected_gross_margin_rate),
+        firstNumber(
+          contractMargin?.margin_pct,
+          allocation?.allocated_order_margin_rate,
+          finance?.gross_margin,
+          economics?.expected_gross_margin_rate,
+        ),
         "percent",
+      ),
+      metric(
+        "margin-amount",
+        "Lợi nhuận gộp",
+        firstNumber(
+          contractMargin?.margin_amount,
+          allocation?.allocated_order_margin_amount,
+          economics?.expected_gross_margin_amount,
+        ),
+        "currency",
       ),
       metric(
         "closing-cash",
@@ -175,8 +222,20 @@ export function buildScenarioDashboardModel({
         "currency",
       ),
       metric(
+        "reserve-gap",
+        "Thiếu hụt dự trữ",
+        firstNumber(portfolio?.reserve_gap, portfolio?.maximum_reserve_gap),
+        "currency",
+      ),
+      metric(
         "funding-need",
-        "Nhu cầu vốn",
+        "Nhu cầu vốn Finance",
+        firstNumber(portfolio?.funding_need),
+        "currency",
+      ),
+      metric(
+        "requested-amount",
+        "Số tiền đề nghị",
         firstNumber(finance?.requested_amount, funding?.requested_amount, decision?.capital_need),
         "currency",
       ),
@@ -184,7 +243,16 @@ export function buildScenarioDashboardModel({
     cashflow,
     risk: {
       available: Boolean(risk),
-      level: firstText(risk?.highest_contract_triggered_severity, risk?.overall_risk_level),
+      // Overall severity first. The contract-scope field only covers rules that
+      // fired on this contract, so a Medium there would otherwise mask a High
+      // the portfolio raised. Real packs leave the top-level fields null and
+      // carry the value in summary.highest_severity, hence the summary here.
+      level: firstText(
+        riskSummary?.highest_severity,
+        risk?.overall_risk_level,
+        risk?.highest_portfolio_triggered_severity,
+        risk?.highest_contract_triggered_severity,
+      ),
       assessmentStatus: firstText(risk?.risk_assessment_status),
       triggeredCount: firstNumber(riskSummary?.total_rules_triggered, triggered.length),
       evaluatedCount: evaluations.length || null,
@@ -196,6 +264,18 @@ export function buildScenarioDashboardModel({
       actions: riskActions,
       reasons: riskReasons,
       triggeredRules,
+      // Scope-split severity: the gauge answers "how risky is this contract",
+      // which a company-wide hit it merely inherits must not decide.
+      contractLevel: firstText(
+        risk?.highest_contract_triggered_severity,
+        peakSeverity(contractRules),
+      ),
+      contractTriggeredCount: contractRules.length,
+      portfolioLevel: firstText(
+        risk?.highest_portfolio_triggered_severity,
+        peakSeverity(portfolioRules),
+      ),
+      portfolioTriggeredCount: portfolioRules.length,
     },
     decision: {
       available: Boolean(decision),

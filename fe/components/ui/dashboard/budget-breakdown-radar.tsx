@@ -1,69 +1,59 @@
-const WIDTH = 620;
-const HEIGHT = 540;
-const CENTER = { x: WIDTH / 2, y: 266 };
-const RADIUS = 185;
+import type { RadarAxis } from "./dashboard-insight-adapters";
 
-const categories = [
-  { name: "Land Acquisition", value: "9.8m (-2%)", tone: "positive" },
-  { name: "Design & Architecture", value: "3.5m (+9%)", tone: "negative" },
-  { name: "Materials & Supplies", value: "8.7m (+2%)", tone: "negative" },
-  { name: "Labor & Contractors", value: "12.3m (+2.5%)", tone: "negative" },
-  { name: "Permits & Legal", value: "1.6m (-11%)", tone: "positive" },
-  { name: "Marketing & Sales", value: "4.8m (-4%)", tone: "positive" },
-  { name: "Miscellaneous", value: "2.1m (+5%)", tone: "negative" },
-] as const;
+const CENTER = { x: 50, y: 50 };
+const RADIUS = 34;
 
-const budget = [0.9, 0.62, 0.82, 0.96, 0.58, 0.76, 0.54];
-const actual = [0.35, 0.86, 0.24, 0.72, 0.15, 0.32, 0.88];
-
-function polarPoint(index: number, scale: number) {
-  const angle = -Math.PI / 2 + (index / categories.length) * Math.PI * 2;
-  return {
-    x: CENTER.x + Math.cos(angle) * RADIUS * scale,
-    y: CENTER.y + Math.sin(angle) * RADIUS * scale,
-  };
+function point(index: number, count: number, ratio: number) {
+  const angle = (Math.PI * 2 * index) / count - Math.PI / 2;
+  const r = RADIUS * Math.max(0.04, ratio);
+  return { x: CENTER.x + Math.cos(angle) * r, y: CENTER.y + Math.sin(angle) * r };
 }
 
-function polygon(values: readonly number[]) {
-  return values.map((value, index) => {
-    const point = polarPoint(index, value);
-    return `${point.x},${point.y}`;
-  }).join(" ");
+function money(value: number): string {
+  return value >= 1_000_000_000
+    ? `${(value / 1_000_000_000).toLocaleString("vi-VN", { maximumFractionDigits: 2 })} tỷ`
+    : `${Math.round(value / 1_000_000).toLocaleString("vi-VN")} tr`;
 }
 
-export function BudgetBreakdownRadar() {
+/** Cash structure: each axis is one cashflow line summed across the horizon. */
+export function BudgetBreakdownRadar({ axes }: { axes: RadarAxis[] }) {
+  if (axes.length < 3) {
+    return (
+      <section className="rounded-xl border border-[var(--fin-soft-border)] bg-[var(--fin-surface)] p-4 sm:p-5">
+        <h3 className="text-sm font-semibold text-[var(--fin-text)]">Cấu trúc dòng tiền</h3>
+        <p className="mt-4 text-xs text-[var(--fin-muted)]">Không đủ dữ liệu dòng tiền để dựng biểu đồ.</p>
+      </section>
+    );
+  }
+  const shape = axes.map((axis, index) => point(index, axes.length, axis.ratio));
+  const outline = axes.map((_, index) => point(index, axes.length, 1));
+  const path = (pts: Array<{ x: number; y: number }>) =>
+    `${pts.map((p, i) => `${i === 0 ? "M" : "L"} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(" ")} Z`;
+
   return (
-    <svg viewBox={`0 0 ${WIDTH} ${HEIGHT}`} className="h-auto w-full" role="img" aria-label="Budget breakdown radar chart">
-      {[0.2, 0.4, 0.6, 0.8, 1].map((level) => (
-        <polygon key={level} points={polygon(Array(categories.length).fill(level))} fill="none" stroke="rgba(255,255,255,.10)" />
-      ))}
-      {categories.map((category, index) => {
-        const edge = polarPoint(index, 1);
-        return <line key={category.name} x1={CENTER.x} y1={CENTER.y} x2={edge.x} y2={edge.y} stroke="rgba(255,255,255,.08)" />;
-      })}
-
-      <polygon points={polygon(actual)} fill="rgba(52,211,153,.10)" stroke="#34d399" strokeWidth="2.5" />
-      <polygon points={polygon(budget)} fill="rgba(161,161,170,.06)" stroke="#71717a" strokeWidth="2" strokeDasharray="7 6" />
-
-      {actual.map((value, index) => {
-        const point = polarPoint(index, value);
-        return <circle key={`actual-${categories[index].name}`} cx={point.x} cy={point.y} r="4" fill="#34d399" />;
-      })}
-      {budget.map((value, index) => {
-        const point = polarPoint(index, value);
-        return <circle key={`budget-${categories[index].name}`} cx={point.x} cy={point.y} r="3.5" fill="#71717a" />;
-      })}
-
-      {categories.map((category, index) => {
-        const point = polarPoint(index, 1.22);
-        const anchor = point.x < CENTER.x - 20 ? "end" : point.x > CENTER.x + 20 ? "start" : "middle";
-        return (
-          <text key={category.name} x={point.x} y={point.y - 6} textAnchor={anchor} fill="#a1a1aa" fontSize="11">
-            <tspan x={point.x}>{category.name}</tspan>
-            <tspan x={point.x} dy="15" fill={category.tone === "positive" ? "#34d399" : "#f87171"} fontWeight="700">{category.value}</tspan>
-          </text>
-        );
-      })}
-    </svg>
+    <section className="rounded-xl border border-[var(--fin-soft-border)] bg-[var(--fin-surface)] p-4 sm:p-5">
+      <h3 className="text-sm font-semibold text-[var(--fin-text)]">Cấu trúc dòng tiền</h3>
+      <p className="mt-1 text-[11px] text-[var(--fin-muted)]">Tổng mỗi khoản trên toàn kỳ dự báo, chuẩn hóa theo khoản lớn nhất.</p>
+      <div className="mt-4 flex flex-wrap items-center gap-5">
+        <svg viewBox="0 0 100 100" className="size-40 shrink-0" role="img" aria-label="Cấu trúc dòng tiền">
+          {[0.25, 0.5, 0.75, 1].map((ring) => (
+            <path key={ring} d={path(axes.map((_, index) => point(index, axes.length, ring)))} fill="none" stroke="currentColor" className="text-white/10" strokeWidth="0.5" />
+          ))}
+          {outline.map((p, index) => (
+            <line key={index} x1={CENTER.x} y1={CENTER.y} x2={p.x} y2={p.y} stroke="currentColor" className="text-white/10" strokeWidth="0.4" />
+          ))}
+          <path d={path(shape)} fill="#34d399" fillOpacity="0.22" stroke="#34d399" strokeWidth="1.2" />
+          {shape.map((p, index) => <circle key={index} cx={p.x} cy={p.y} r="1.2" fill="#34d399" />)}
+        </svg>
+        <dl className="min-w-0 flex-1 space-y-1.5 text-[11px]">
+          {axes.map((axis) => (
+            <div key={axis.key} className="flex justify-between gap-3">
+              <dt className="text-[var(--fin-muted)]">{axis.label}</dt>
+              <dd className="font-mono tabular-nums text-[var(--fin-text)]">{money(axis.value)}</dd>
+            </div>
+          ))}
+        </dl>
+      </div>
+    </section>
   );
 }

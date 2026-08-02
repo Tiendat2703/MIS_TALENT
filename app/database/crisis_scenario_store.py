@@ -124,6 +124,64 @@ def _upsert_change_entry(
     return document
 
 
+
+def _entry_contract_ids(entry: Any) -> set[str]:
+    """Contracts a stored Finance scenario entry covers."""
+
+    if not isinstance(entry, dict):
+        return set()
+    for source in (
+        entry.get("finance_pack"),
+        (entry.get("result_payload") or {}).get("finance_pack")
+        if isinstance(entry.get("result_payload"), dict)
+        else None,
+    ):
+        if isinstance(source, dict):
+            ids = source.get("contract_ids")
+            if isinstance(ids, list):
+                return {str(item) for item in ids if item}
+    return set()
+
+
+def _prune_superseded_scenarios(
+    finance_document: dict[str, Any],
+    contract_ids: set[str],
+    keep_scenario_id: str,
+) -> set[str]:
+    """Keep one scenario per contract by dropping the ones it supersedes.
+
+    Re-running a Crisis Card on the same contract otherwise leaves every past
+    attempt on the row, and the dashboard picker fills with entries that carry
+    the same numbers. Returns the ids removed so the Risk and Decision columns
+    can drop the same runs and the three stay consistent.
+    """
+
+    if not contract_ids:
+        return set()
+
+    removed: set[str] = set()
+    kept: list[dict[str, Any]] = []
+    for entry in finance_document["scenarios"]:
+        scenario_id = str(entry.get("scenario_id") or "")
+        if scenario_id == keep_scenario_id or not (
+            _entry_contract_ids(entry) & contract_ids
+        ):
+            kept.append(entry)
+            continue
+        removed.add(scenario_id)
+    finance_document["scenarios"] = kept
+    return removed
+
+
+def _drop_scenarios(document: dict[str, Any], scenario_ids: set[str]) -> None:
+    if not scenario_ids:
+        return
+    document["scenarios"] = [
+        entry
+        for entry in document["scenarios"]
+        if str(entry.get("scenario_id") or "") not in scenario_ids
+    ]
+
 def _parse_document(value: Any) -> dict[str, Any]:
     """Normalize current and legacy text JSON without silently losing data."""
 
@@ -329,6 +387,7 @@ def commit_crisis_pipeline_context(
     finance_pack: FinanceBatchPack,
     risk_pack: RiskBatchPack,
     decision_pack: DecisionBatchOutput,
+    approval_state: dict[str, Any] | None = None,
     pending_approval_count: int = 0,
     validation_reports: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -381,6 +440,16 @@ def commit_crisis_pipeline_context(
             "persistence": "BASELINE_ROW_FINANCE_RISK_DECISION_CHANGE",
         }
 
+        # One scenario per contract: this run supersedes earlier attempts on the
+        # same contract, and all three columns must drop the same runs.
+        superseded = _prune_superseded_scenarios(
+            document,
+            set(finance_pack.contract_ids),
+            normalized_scenario_id,
+        )
+        if document.get("latest_scenario_id") in superseded:
+            document["latest_scenario_id"] = normalized_scenario_id
+
         risk_document = _upsert_change_entry(
             _parse_change_document(
                 row.get("risk_change"),
@@ -410,10 +479,13 @@ def commit_crisis_pipeline_context(
                 "created_at": completed_at,
                 "status": "COMPLETE",
                 "pending_approval_count": max(0, int(pending_approval_count)),
+                "approval_state": _json_safe(approval_state),
                 "pack_schema": DECISION_PACK_SCHEMA_NAME,
                 "pack": _json_safe(decision_pack),
             },
         )
+        _drop_scenarios(risk_document, superseded)
+        _drop_scenarios(decision_document, superseded)
 
         cursor.execute(
             """
@@ -435,6 +507,108 @@ def commit_crisis_pipeline_context(
         if updated is None:
             raise RuntimeError("Crisis change update returned no row")
     return deepcopy(entry)
+
+
+def update_crisis_decision_after_approval(
+    *,
+    scenario_id: str,
+    baseline_session_id: int,
+    decision_pack: DecisionBatchOutput,
+    approval_state: dict[str, Any],
+) -> dict[str, Any]:
+    """Persist one scenario's post-approval Decision pack and HITL state.
+
+    The scenario shares the baseline database row but owns a separate entry in
+    ``DecisionChange`` and a separate StateStore namespace. Updating both under
+    one row lock keeps the visible After status tied to the exact request that
+    the founder approved.
+    """
+
+    normalized_scenario_id = _required_text(scenario_id, "scenario_id")
+    baseline_id = _positive_session_id(baseline_session_id)
+    with transaction_cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT "FinanceChange" AS finance_change,
+                   "DecisionChange" AS decision_change
+            FROM public.context
+            WHERE session_id = %s
+            FOR UPDATE
+            """,
+            (baseline_id,),
+        )
+        row = cursor.fetchone()
+        if row is None:
+            raise LookupError(
+                f"Pipeline context not found: session_id={baseline_id}"
+            )
+
+        finance_document = _parse_document(row.get("finance_change"))
+        finance_entry = _scenario_entry(
+            finance_document,
+            normalized_scenario_id,
+        )
+        finance_pack = FinanceBatchPack.model_validate(
+            finance_entry.get("finance_pack")
+        )
+        returned_ids = [item.contract_id for item in decision_pack.decisions]
+        if returned_ids != finance_pack.contract_ids:
+            raise ValueError(
+                "DecisionPack contracts do not match scenario FinancePack"
+            )
+
+        decision_document = _parse_change_document(
+            row.get("decision_change"),
+            "DecisionChange",
+            DECISION_CHANGE_SCHEMA_VERSION,
+        )
+        decision_entry = next(
+            (
+                item
+                for item in decision_document["scenarios"]
+                if str(item.get("scenario_id")) == normalized_scenario_id
+            ),
+            None,
+        )
+        if decision_entry is None:
+            raise LookupError(
+                f"Scenario DecisionChange not found: {normalized_scenario_id}"
+            )
+
+        requests = approval_state.get("approval_requests")
+        pending_count = sum(
+            1
+            for request in requests if isinstance(request, dict)
+            and request.get("decision_applied_at") is None
+        ) if isinstance(requests, list) else 0
+        decision_entry.update({
+            "pack": _json_safe(decision_pack),
+            "approval_state": _json_safe(approval_state),
+            "pending_approval_count": pending_count,
+            "updated_at": datetime.now(UTC).isoformat(),
+        })
+
+        downstream = finance_entry.get("downstream")
+        if isinstance(downstream, dict):
+            downstream["pending_approval_count"] = pending_count
+
+        cursor.execute(
+            """
+            UPDATE public.context
+            SET "FinanceChange" = %s,
+                "DecisionChange" = %s
+            WHERE session_id = %s
+            RETURNING session_id
+            """,
+            (
+                _serialize_document(finance_document),
+                _serialize_document(decision_document),
+                baseline_id,
+            ),
+        )
+        if cursor.fetchone() is None:
+            raise RuntimeError("Scenario approval update returned no row")
+    return deepcopy(decision_entry)
 
 
 def record_crisis_pipeline_failure(
@@ -548,9 +722,9 @@ def load_crisis_scenario_packs(
     if finance_entry is None:
         raise LookupError(f"Crisis scenario not found: {normalized_scenario_id}")
 
-    def pack_of(column: str, value: Any, schema_version: str) -> Any:
+    def entry_of(column: str, value: Any, schema_version: str) -> dict[str, Any] | None:
         document = _parse_change_document(value, column, schema_version)
-        entry = next(
+        return next(
             (
                 item
                 for item in document["scenarios"]
@@ -558,7 +732,17 @@ def load_crisis_scenario_packs(
             ),
             None,
         )
-        return entry.get("pack") if entry is not None else None
+
+    risk_entry = entry_of(
+        "RiskChange",
+        row.get("risk_change"),
+        RISK_CHANGE_SCHEMA_VERSION,
+    )
+    decision_entry = entry_of(
+        "DecisionChange",
+        row.get("decision_change"),
+        DECISION_CHANGE_SCHEMA_VERSION,
+    )
 
     return {
         "scenario_id": normalized_scenario_id,
@@ -566,15 +750,14 @@ def load_crisis_scenario_packs(
         "status": finance_entry.get("status"),
         "downstream": finance_entry.get("downstream"),
         "finance_pack": finance_entry.get("finance_pack"),
-        "risk_pack": pack_of(
-            "RiskChange",
-            row.get("risk_change"),
-            RISK_CHANGE_SCHEMA_VERSION,
+        "risk_pack": risk_entry.get("pack") if risk_entry is not None else None,
+        "decision_pack": (
+            decision_entry.get("pack") if decision_entry is not None else None
         ),
-        "decision_pack": pack_of(
-            "DecisionChange",
-            row.get("decision_change"),
-            DECISION_CHANGE_SCHEMA_VERSION,
+        "approval_state": (
+            decision_entry.get("approval_state")
+            if decision_entry is not None
+            else None
         ),
     }
 
@@ -669,4 +852,5 @@ __all__ = [
     "load_crisis_scenario_packs",
     "record_crisis_pipeline_failure",
     "save_crisis_scenario",
+    "update_crisis_decision_after_approval",
 ]

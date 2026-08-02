@@ -40,6 +40,24 @@ export type CrisisChangeAudit = {
   execution_status?: string;
 };
 
+/** The exact bank precheck a state would need, derived from its Decision and
+ *  Finance packs. `funding_need_type` selects the tool *and* its arguments, so
+ *  a Crisis Card that moves payment terms produces a different bank call. */
+export type ApprovalSpec = {
+  tool: string | null;
+  arguments: Record<string, unknown> | null;
+  funding_need_type: string | null;
+  bank_product_id: string | null;
+  bank_product_name: string | null;
+  capital_need: number | null;
+};
+
+export type ApprovalChange = {
+  method_changed: boolean;
+  before: ApprovalSpec | null;
+  after: ApprovalSpec | null;
+};
+
 export type ScenarioComparisonResponse = {
   scenario_id: string;
   baseline_session_id: number;
@@ -48,6 +66,7 @@ export type ScenarioComparisonResponse = {
   after: PackSet;
   changes?: CrisisChangeAudit[];
   downstream?: JsonRecord | null;
+  approval_change?: ApprovalChange | null;
 };
 
 export type CashflowPoint = {
@@ -66,6 +85,9 @@ export type DashboardMetric = {
 };
 
 export type RiskRuleDetail = {
+  /** CONTRACT means the rule fired on this contract's own evidence. */
+  scope: "CONTRACT" | "PORTFOLIO";
+  severity: string | null;
   ruleId: string;
   status: string;
   description: string;
@@ -81,6 +103,12 @@ export type RiskViewModel = {
   actions: string[];
   reasons: string[];
   triggeredRules: RiskRuleDetail[];
+  /** Severity of rules that fired on this contract's own evidence. */
+  contractLevel: string | null;
+  contractTriggeredCount: number;
+  /** Company-wide severity this contract inherits but did not cause. */
+  portfolioLevel: string | null;
+  portfolioTriggeredCount: number;
 };
 
 export type DecisionViewModel = {

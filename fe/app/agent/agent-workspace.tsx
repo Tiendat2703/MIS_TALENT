@@ -32,7 +32,17 @@ import {
 
 type AgentId = "Finance" | "Risk" | "Decision" | "Validator";
 type AgentStatus = "Idle" | "Working" | "Waiting" | "Done" | "Review" | "Error";
-type ConnectionStatus = "idle" | "starting" | "connected" | "reconnecting" | "review" | "completed" | "error";
+type ConnectionStatus =
+  | "idle"
+  | "starting"
+  | "connected"
+  | "reconnecting"
+  | "review"
+  | "completed"
+  // The stream did its job and closed; the run itself ended badly.
+  | "failed"
+  // The stream could not be established or was lost.
+  | "error";
 type LogStatus = "Started" | "Working" | "Completed" | "Review" | "Error" | "Cancelled" | "Handoff" | "Update";
 type DataSourceKind = "supabase_table" | "runtime_log" | "runtime_store";
 type DataAccess = "read" | "write" | "read_write";
@@ -454,6 +464,7 @@ function connectionLabel(status: ConnectionStatus): string {
     reconnecting: "Đang kết nối lại",
     review: "Đang chờ phê duyệt",
     completed: "Đã hoàn tất",
+    failed: "Run kết thúc lỗi",
     error: "Kết nối lỗi",
   };
   return labels[status];
@@ -804,6 +815,9 @@ export function AgentWorkspace() {
   const startRequestRef = useRef<AbortController | null>(null);
   const dashboardRedirectedRef = useRef(false);
   const shouldRedirectToDashboardRef = useRef(false);
+  // Reconnecting replays the run from seq 1. Without this the replay drives
+  // setSelected/setActiveAgent again and the page walks through the whole run.
+  const seenEventKeysRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     // Restoring a stale pipeline run here would reconnect its stream and could
@@ -852,15 +866,28 @@ export function AgentWorkspace() {
   const handlePipelineEvent = useCallback((event: PipelineEvent) => {
     if (event.type === "heartbeat") return;
 
+    if (event.type === "stream_closed") {
+      // The run is over; the server will keep closing the stream, so stop asking.
+      setConnectionStatus(
+        event.status === "error" || event.status === "cancelled" ? "failed" : "completed",
+      );
+      setActiveAgent(null);
+      eventStreamRef.current?.abort();
+      eventStreamRef.current = null;
+      return;
+    }
+
+    if (event.seq !== undefined) {
+      const key = `${event.run_id}#${event.seq}`;
+      if (seenEventKeysRef.current.has(key)) return;
+      seenEventKeysRef.current.add(key);
+    }
+
     const eventAgent = resolveAgentId(event.agent);
     const targetAgent = resolveAgentId(event.target_agent);
     const task = humanizeTask(event.task, event.tool_name);
 
-    setActivity((current) => {
-      const duplicate = event.seq !== undefined
-        && current.some((item) => item.run_id === event.run_id && item.seq === event.seq);
-      return duplicate ? current : [event, ...current].slice(0, 80);
-    });
+    setActivity((current) => [event, ...current].slice(0, 80));
 
     setAgentStates((current) => {
       const next = { ...current };
@@ -949,7 +976,7 @@ export function AgentWorkspace() {
     }
 
     if (event.type === "run_error" || event.type === "run_cancelled") {
-      setConnectionStatus("error");
+      setConnectionStatus("failed");
       setErrorMessage(event.task || "Pipeline dừng trước khi hoàn tất.");
       setActiveAgent(null);
       eventStreamRef.current?.abort();
@@ -1007,6 +1034,7 @@ export function AgentWorkspace() {
   useEffect(() => {
     if (sessionId === null) return;
 
+    seenEventKeysRef.current = new Set();
     const controller = new AbortController();
     eventStreamRef.current = controller;
 
@@ -1118,16 +1146,20 @@ export function AgentWorkspace() {
       ? "Pipeline đang chờ phê duyệt"
       : connectionStatus === "completed"
         ? "Pipeline đã hoàn tất"
-        : connectionStatus === "starting"
-          ? "Đang khởi tạo pipeline"
-          : "Sẵn sàng chạy pipeline";
+        : connectionStatus === "failed"
+          ? "Pipeline dừng vì lỗi"
+          : connectionStatus === "starting"
+            ? "Đang khởi tạo pipeline"
+            : "Sẵn sàng chạy pipeline";
   const currentDescription = activeAgent
     ? currentAgent?.summary
     : connectionStatus === "review"
       ? "Validator Agent đã hoàn tất kiểm soát hoặc phát hiện nội dung cần người có thẩm quyền xem xét."
       : connectionStatus === "completed"
         ? "Finance, Risk, Decision và Validator Agent đã hoàn tất toàn bộ quy trình."
-        : "Nhấn Start Pipeline để bắt đầu và theo dõi công việc của từng agent theo thời gian thực.";
+        : connectionStatus === "failed"
+          ? "Lần chạy này kết thúc với lỗi. Xem log của agent bên dưới để biết bước nào dừng."
+          : "Nhấn Start Pipeline để bắt đầu và theo dõi công việc của từng agent theo thời gian thực.";
 
   return (
     <div className="relative min-h-[100dvh] overflow-x-hidden bg-[var(--fin-bg)] text-[var(--fin-text)]">
@@ -1137,8 +1169,8 @@ export function AgentWorkspace() {
         <header className="flex flex-col gap-5 border-b border-white/10 pb-6 lg:flex-row lg:items-end lg:justify-between">
           <div>
             <div className="flex flex-wrap items-center gap-3">
-              <span className={`flex items-center gap-2 text-xs font-medium ${connectionStatus === "error" ? "text-rose-300" : connectionStatus === "connected" ? "text-emerald-300" : "text-zinc-500"}`}>
-                <span className={`size-1.5 rounded-full ${connectionStatus === "connected" ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,.8)]" : connectionStatus === "error" ? "bg-rose-400" : "bg-zinc-600"}`} />
+              <span className={`flex items-center gap-2 text-xs font-medium ${connectionStatus === "error" || connectionStatus === "failed" ? "text-rose-300" : connectionStatus === "connected" ? "text-emerald-300" : "text-zinc-500"}`}>
+                <span className={`size-1.5 rounded-full ${connectionStatus === "connected" ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,.8)]" : connectionStatus === "error" || connectionStatus === "failed" ? "bg-rose-400" : "bg-zinc-600"}`} />
                 {connectionLabel(connectionStatus)}
               </span>
               {sessionId && <span className="font-mono text-[11px] tabular-nums text-zinc-600">RUN #{sessionId}</span>}

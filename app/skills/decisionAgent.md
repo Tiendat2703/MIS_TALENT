@@ -230,7 +230,10 @@ vệ, rồi vẫn hoàn tất batch. Không sao chép danh sách dữ liệu thi
      sáng lập đọc, KHÔNG chép tên trường kỹ thuật trong dữ liệu (như `requested_amount`,
      `capital_need`, `cash_impact`, `net_contract_margin`, `additional_funding_need`,
      `worst_month_after`, `projected_closing_cash`, `confirmed_invoice_collections`,
-     `funding_need`, `gross_margin`...). Hãy diễn giải Ý NGHĨA kèm con số tiền. Ví dụ
+     `funding_need`, `gross_margin`, `reference_date`...). Riêng `reference_date` phải
+     viết là "mốc ngày đối chiếu tiến độ"; không để tên field kỹ thuật xuất hiện trong
+     reason. Mọi số tiền trong câu phải viết theo dạng `4.200.000.000 VND`, không xuất
+     số thực thô như `4200000000.0`. Hãy diễn giải Ý NGHĨA kèm con số tiền. Ví dụ
      cách nói thay thế:
      - `requested_amount`/`capital_need` → "nhu cầu vốn (bảo lãnh) cần cho hợp đồng",
        nhưng chỉ khi giá trị này khác null và có `scope=contract`

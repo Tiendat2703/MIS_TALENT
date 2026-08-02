@@ -371,14 +371,22 @@ async def execute_confirmed_planner_draft(
         if reference_date is not None
         else None
     )
+    scenario_committed = False
     try:
         from app.Agent.validated_pipeline import (
             run_validated_downstream_pipeline,
+        )
+        from app.Agent.state_store import (
+            read_approval_state_snapshot,
+            scenario_approval_scope,
         )
 
         scenario_inputs = finance_pack.baseline_inputs
         with (
             activate_staged_pipeline_context(scenario_session_id),
+            # Same reason the pipeline context is staged: the scenario shares the
+            # baseline's session id, so its HITL state needs its own file too.
+            scenario_approval_scope(prepared.scenario_id),
             activate_scenario_overrides(
                 bank_products=scenario_inputs.get("bank_products"),
                 orders=scenario_inputs.get("orders"),
@@ -401,6 +409,15 @@ async def execute_confirmed_planner_draft(
                 raise RuntimeError(
                     "Crisis downstream pipeline did not produce all packages"
                 )
+            try:
+                scenario_approval_state = read_approval_state_snapshot(
+                    scenario_session_id,
+                )
+            except FileNotFoundError:
+                # Test doubles and legacy downstream runners may not create a
+                # human-gate state. The DecisionChange remains valid and can
+                # deterministically recover its request on first access.
+                scenario_approval_state = None
             await asyncio.to_thread(
                 commit_crisis_pipeline_context,
                 scenario_id=prepared.scenario_id,
@@ -408,6 +425,7 @@ async def execute_confirmed_planner_draft(
                 finance_pack=staged.finance_pack,
                 risk_pack=staged.risk_pack,
                 decision_pack=staged.decision_pack,
+                approval_state=scenario_approval_state,
                 pending_approval_count=len(
                     downstream_result.pending_approvals
                 ),
@@ -416,6 +434,7 @@ async def execute_confirmed_planner_draft(
                     for report in downstream_result.validation_reports
                 ],
             )
+            scenario_committed = True
     except Exception as exc:
         try:
             await asyncio.to_thread(
@@ -432,9 +451,17 @@ async def execute_confirmed_planner_draft(
             )
         raise
     finally:
-        # The buffer is keyed by the baseline session id, so it must never
-        # outlive this run even when the downstream pipeline fails.
+        # The staged Finance/Risk/Decision buffer is run-local. Scenario approval
+        # state is intentionally retained under ``session@scenario`` so the
+        # founder can resume the exact After request after this run completes.
         discard_staged_pipeline_context(scenario_session_id)
+        if not scenario_committed:
+            from app.Agent.state_store import discard_scenario_approval_state
+
+            discard_scenario_approval_state(
+                scenario_session_id,
+                prepared.scenario_id,
+            )
 
     return PlannerScenarioExecutionResult(
         draft_id=draft_id,

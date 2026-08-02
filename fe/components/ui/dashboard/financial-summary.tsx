@@ -1,36 +1,37 @@
-const metrics = [
-  { value: "$75,403,805", label: "Budget remaining", note: "66% utilised", progress: 66, color: "#34d399" },
-  { value: "8 months", label: "Schedule remaining", note: "40% completed", progress: 40, color: "#6ee7b7" },
-  { value: "$4,930,000", label: "Contingency remaining", note: "32% used", progress: 32, color: "#34d399" },
-  { value: "$150,000", label: "Pending changes", note: "2 changes, 3 edits", progress: null, color: "#71717a" },
-] as const;
+import { CircleDollarSign } from "lucide-react";
 
-export function FinancialSummary() {
+import type { SummaryStat } from "./dashboard-insight-adapters";
+
+function render(stat: SummaryStat): string {
+  if (stat.value === null) return "—";
+  if (stat.format === "percent") {
+    return new Intl.NumberFormat("vi-VN", { style: "percent", maximumFractionDigits: 2 }).format(stat.value);
+  }
+  if (stat.format === "number") return new Intl.NumberFormat("vi-VN").format(stat.value);
+  const abs = Math.abs(stat.value);
+  const sign = stat.value < 0 ? "-" : "";
+  if (abs >= 1_000_000_000) return `${sign}${(abs / 1_000_000_000).toLocaleString("vi-VN", { maximumFractionDigits: 2 })} tỷ ₫`;
+  if (abs >= 1_000_000) return `${sign}${(abs / 1_000_000).toLocaleString("vi-VN", { maximumFractionDigits: 0 })} triệu ₫`;
+  return `${sign}${abs.toLocaleString("vi-VN")} ₫`;
+}
+
+export function FinancialSummary({ stats }: { stats: SummaryStat[] }) {
   return (
-    <section className="h-full rounded-2xl border border-white/[0.08] bg-[#0f1210] p-5 sm:p-6">
-      <header>
-        <h3 className="text-base font-semibold tracking-[-0.02em] text-zinc-100 sm:text-lg">Financial summary</h3>
-        <p className="mt-1 text-sm text-zinc-500">Budget capacity and current change exposure.</p>
-      </header>
-      <div className="mt-5 grid overflow-hidden rounded-xl border border-white/[0.07] sm:grid-cols-2">
-        {metrics.map((metric, index) => (
-          <div
-            key={metric.label}
-            className={`min-w-0 p-5 ${index > 0 ? "border-t border-white/[0.07]" : ""} ${
-              index % 2 === 1 ? "sm:border-l" : ""
-            } ${index === 1 ? "sm:border-t-0" : ""}`}
-          >
-            <p className="font-mono text-xl font-semibold tracking-[-0.03em] text-zinc-100 sm:text-2xl">{metric.value}</p>
-            <p className="mt-1 text-sm text-zinc-400">{metric.label}</p>
-            {metric.progress !== null && (
-              <div className="mt-5 h-1 overflow-hidden rounded-full bg-white/[0.06]">
-                <div className="h-full" style={{ width: `${metric.progress}%`, backgroundColor: metric.color }} />
-              </div>
-            )}
-            <p className="mt-2 text-xs text-zinc-500">{metric.note}</p>
+    <section className="rounded-xl border border-[var(--fin-soft-border)] bg-[var(--fin-surface)] p-4 sm:p-5">
+      <div className="flex items-center gap-2">
+        <CircleDollarSign className="size-4 text-emerald-300" aria-hidden="true" />
+        <h3 className="text-sm font-semibold text-[var(--fin-text)]">Tổng quan tài chính</h3>
+      </div>
+      <dl className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+        {stats.map((stat) => (
+          <div key={stat.key} className="rounded-lg border border-[var(--fin-soft-border)] bg-[var(--fin-bg)] p-3">
+            <dt className="text-[10px] font-semibold uppercase tracking-[0.1em] text-[var(--fin-muted)]">{stat.label}</dt>
+            <dd className={`mt-2 font-mono text-base font-semibold tabular-nums ${stat.value !== null && stat.value < 0 ? "text-rose-300" : "text-[var(--fin-text)]"}`}>
+              {render(stat)}
+            </dd>
           </div>
         ))}
-      </div>
+      </dl>
     </section>
   );
 }

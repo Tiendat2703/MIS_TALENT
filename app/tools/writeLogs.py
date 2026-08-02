@@ -610,8 +610,17 @@ def persist_agent_stage_log(
     )
     if stage == "decision":
         try:
-            from app.Agent.state_store import read_approval_state_snapshot
+            from app.Agent.state_store import (
+                active_scenario_approval_scope,
+                read_approval_state_snapshot,
+            )
 
+            # The log row is keyed by session id alone, while a Crisis scenario
+            # owns DecisionChange + scenario-scoped approval state. Writing any
+            # scenario Decision response here would overwrite the baseline's
+            # recovery copy, so scenario persistence stops at DecisionChange.
+            if active_scenario_approval_scope() is not None:
+                return payload
             payload["approval_state"] = read_approval_state_snapshot(session_id)
         except FileNotFoundError:
             # Standalone/legacy Decision logs may not have application state.

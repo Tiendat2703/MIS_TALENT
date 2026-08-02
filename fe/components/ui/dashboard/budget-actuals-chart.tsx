@@ -1,113 +1,50 @@
-"use client";
+import type { MonthlyBudgetPoint } from "./dashboard-insight-adapters";
 
-import { useState } from "react";
-import { scaleSeries, smoothPath } from "./chart-utils";
-
-const WIDTH = 680;
-const HEIGHT = 230;
-const PADDING = { left: 46, right: 18, top: 16, bottom: 34 };
-const categories = ["Land", "Construction", "Labor", "Materials", "Permits"];
-const series = [
-  { id: "budget", label: "Budget", values: [8, 7, 10, 9, 11], color: "#71717a", dash: "7 6" },
-  { id: "actual", label: "Actual", values: [6, 9, 8, 12, 10], color: "#34d399", dash: undefined },
-] as const;
-
-interface HoveredPoint {
-  x: number;
-  y: number;
-  label: string;
-  value: number;
-  color: string;
+function compact(value: number | null): string {
+  if (value === null) return "—";
+  const abs = Math.abs(value);
+  const sign = value < 0 ? "-" : "";
+  if (abs >= 1_000_000_000) return `${sign}${(abs / 1_000_000_000).toFixed(2)} tỷ`;
+  return `${sign}${Math.round(abs / 1_000_000)} tr`;
 }
 
-export function BudgetActualsChart() {
-  const [hoveredPoint, setHoveredPoint] = useState<HoveredPoint | null>(null);
-
+/** Planned outflow versus what direct cost plus opex actually consumes. */
+export function BudgetActualsChart({ points }: { points: MonthlyBudgetPoint[] }) {
+  const peak = Math.max(
+    ...points.flatMap((point) => [point.planned ?? 0, point.actual ?? 0]),
+    1,
+  );
   return (
-    <div className="relative group/chart w-full">
-      <div className="mb-4 flex items-center justify-start gap-4 text-xs text-zinc-400 sm:justify-end">
-        {series.map((item) => (
-          <span key={item.id} className="inline-flex items-center gap-1.5">
-            <span className="size-2 rounded-full" style={{ backgroundColor: item.color }} />
-            {item.label}
-          </span>
-        ))}
-      </div>
-      <svg viewBox={`0 0 ${WIDTH} ${HEIGHT}`} className="h-auto w-full" role="img" aria-label="Budget versus actuals by category">
-        {[6, 7, 8, 9, 10, 11, 12].map((value) => {
-          const y = PADDING.top + ((12 - value) / 6) * (HEIGHT - PADDING.top - PADDING.bottom);
-          return (
-            <g key={value}>
-              <line x1={PADDING.left} x2={WIDTH - PADDING.right} y1={y} y2={y} stroke="rgba(255,255,255,.07)" />
-              <text x={PADDING.left - 12} y={y + 4} textAnchor="end" fill="#71717a" fontSize="11">{value}M</text>
-            </g>
-          );
-        })}
-
-        {categories.map((category, index) => {
-          const x = PADDING.left + (index / (categories.length - 1)) * (WIDTH - PADDING.left - PADDING.right);
-          return <text key={category} x={x} y={HEIGHT - 8} textAnchor="middle" fill="#71717a" fontSize="11">{category}</text>;
-        })}
-
-        {series.map((item) => {
-          const points = scaleSeries(item.values, WIDTH, HEIGHT, PADDING, 6, 12);
-          return (
-            <g key={item.id}>
-              <path
-                d={smoothPath(points)}
-                fill="none"
-                stroke={item.color}
-                strokeWidth="3"
-                strokeDasharray={item.dash}
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-              {points.map((point, index) => {
-                const isHovered = hoveredPoint && hoveredPoint.x === point.x && hoveredPoint.y === point.y;
-                return (
-                  <circle
-                    key={categories[index]}
-                    cx={point.x}
-                    cy={point.y}
-                    r={isHovered ? 5.5 : 3.5}
-                    fill={isHovered ? item.color : "var(--fin-surface)"}
-                    stroke={item.color}
-                    strokeWidth={isHovered ? 1.5 : 2}
-                    className="cursor-pointer transition-all duration-150"
-                    onMouseEnter={() =>
-                      setHoveredPoint({
-                        x: point.x,
-                        y: point.y,
-                        label: `${item.label} (${categories[index]})`,
-                        value: item.values[index],
-                        color: item.color,
-                      })
-                    }
-                    onMouseLeave={() => setHoveredPoint(null)}
-                  />
-                );
-              })}
-            </g>
-          );
-        })}
-      </svg>
-
-      {hoveredPoint && (
-        <div
-          className="pointer-events-none absolute z-30 rounded-md border border-[var(--fin-soft-border)] bg-[var(--fin-surface)]/95 px-2.5 py-1.5 text-[10px] font-semibold text-[var(--fin-text)] shadow-lg backdrop-blur-xs transition-all duration-150"
-          style={{
-            left: `${(hoveredPoint.x / WIDTH) * 100}%`,
-            top: `${(hoveredPoint.y / HEIGHT) * 100}%`,
-            transform: "translate(-50%, -130%)",
-          }}
-        >
-          <div className="flex items-center gap-1.5 whitespace-nowrap">
-            <span className="size-1.5 rounded-full" style={{ backgroundColor: hoveredPoint.color }} />
-            <span>{hoveredPoint.label}:</span>
-            <span className="font-mono text-emerald-300 font-bold">${hoveredPoint.value}M</span>
-          </div>
+    <section className="rounded-xl border border-[var(--fin-soft-border)] bg-[var(--fin-surface)] p-4 sm:p-5">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h3 className="text-sm font-semibold text-[var(--fin-text)]">Kế hoạch chi so với thực chi</h3>
+          <p className="mt-1 text-[11px] text-[var(--fin-muted)]">Dòng tiền ra dự kiến so với chi phí trực tiếp cộng vận hành.</p>
         </div>
+        <div className="flex gap-3 text-[10px] text-[var(--fin-muted)]">
+          <span className="inline-flex items-center gap-1.5"><span className="size-2 rounded-sm bg-zinc-500" />Kế hoạch</span>
+          <span className="inline-flex items-center gap-1.5"><span className="size-2 rounded-sm bg-emerald-400" />Thực chi</span>
+        </div>
+      </div>
+
+      {points.length === 0 ? (
+        <p className="mt-6 text-xs text-[var(--fin-muted)]">Baseline không có chuỗi dòng tiền theo tháng.</p>
+      ) : (
+        <>
+          <div className="mt-5 grid h-44 items-end gap-2" style={{ gridTemplateColumns: `repeat(${points.length}, minmax(0, 1fr))` }}>
+            {points.map((point) => (
+              <div key={point.month} className="flex h-full items-end justify-center gap-1">
+                <span className="w-1/3 rounded-t-[3px] bg-zinc-500" style={{ height: `${((point.planned ?? 0) / peak) * 100}%` }} title={`Kế hoạch ${compact(point.planned)}`} />
+                <span className={`w-1/3 rounded-t-[3px] ${(point.variance ?? 0) > 0 ? "bg-rose-400" : "bg-emerald-400"}`} style={{ height: `${((point.actual ?? 0) / peak) * 100}%` }} title={`Thực chi ${compact(point.actual)}`} />
+              </div>
+            ))}
+          </div>
+          <div className="mt-1 grid font-mono text-[9px] text-[var(--fin-muted)]" style={{ gridTemplateColumns: `repeat(${points.length}, minmax(0, 1fr))` }}>
+            {points.map((point) => <span key={point.month} className="truncate text-center">{point.month.slice(2)}</span>)}
+          </div>
+          <p className="mt-3 text-[10px] leading-4 text-[var(--fin-muted)]">Cột đỏ là tháng thực chi vượt kế hoạch.</p>
+        </>
       )}
-    </div>
+    </section>
   );
 }

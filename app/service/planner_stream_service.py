@@ -201,7 +201,15 @@ async def stream_confirm_events(draft_id: str) -> AsyncIterator[dict[str, Any]]:
 
     queue = event_bus.subscribe(normalized)
     try:
-        snapshot = event_bus.get_snapshot(normalized) or {}
+        snapshot = event_bus.get_snapshot(normalized)
+        if snapshot is None:
+            # A run whose log outlived the process can still be reopened: the
+            # bus keeps every event on disk, it just does not load it on read.
+            try:
+                event_bus.restore_snapshot(normalized)
+            except Exception:  # noqa: BLE001 - an unreadable log is not fatal
+                pass
+            snapshot = event_bus.get_snapshot(normalized) or {}
         replayed = 0
         for event in snapshot.get("events", []):
             replayed = max(replayed, int(event.get("seq") or 0))

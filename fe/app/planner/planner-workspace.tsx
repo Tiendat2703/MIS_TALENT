@@ -3,17 +3,30 @@
 import {
   Bot,
   Check,
+  ChevronDown,
   CircleAlert,
+  History,
   LoaderCircle,
   RotateCcw,
+  ScrollText,
   Send,
   UserRound,
 } from "lucide-react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { FormEvent, KeyboardEvent, useMemo, useState } from "react";
+import { FormEvent, KeyboardEvent, useEffect, useMemo, useState } from "react";
 
 import { GraphExplorer } from "@/app/graph/graph-explorer";
 import { API_REQUEST_HEADERS, apiUrl } from "@/lib/api";
+import {
+  createPlannerSessionId,
+  forgetPlannerSession,
+  plannerSessionTitle,
+  readPlannerSessions,
+  setActivePlannerSession,
+  upsertPlannerSession,
+  type PlannerSessionRecord,
+} from "@/lib/planner-session";
 import {
   CATEGORY_LABELS,
   crisisGraphHighlights,
@@ -53,6 +66,29 @@ type ApiError = {
   detail?: string;
 };
 
+const SESSION_STATUS_LABELS: Record<string, string> = {
+  COLLECTING: "Đang thu thập",
+  NEEDS_CLARIFICATION: "Cần làm rõ",
+  READY_FOR_CONFIRMATION: "Chờ xác nhận",
+  CONFIRMED: "Đã xác nhận",
+};
+
+function sessionStatusLabel(status: string | null): string {
+  if (!status) return "Chưa có mapping";
+  return SESSION_STATUS_LABELS[status] ?? status;
+}
+
+function formatSessionTime(isoTime: string): string {
+  const when = new Date(isoTime);
+  if (Number.isNaN(when.getTime())) return "";
+  return new Intl.DateTimeFormat("vi-VN", {
+    day: "2-digit",
+    month: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(when);
+}
+
 async function readJson<T>(response: Response): Promise<T> {
   const payload = await response.json().catch(() => ({})) as T & ApiError;
   if (!response.ok) {
@@ -74,6 +110,111 @@ export function PlannerWorkspace() {
   const [redirecting, setRedirecting] = useState(false);
   const [error, setError] = useState("");
 
+  // Restoring is asynchronous, so the first paint is the empty state either
+  // way; this only keeps the composer from looking ready before it is.
+  const [restoring, setRestoring] = useState(false);
+  // Which stored session the page is showing. Created on the first turn, kept
+  // across reloads, and swapped when an archived session is reopened.
+  const [sessionId, setSessionId] = useState<string | null>(null);
+  const [pastSessions, setPastSessions] = useState<PlannerSessionRecord[]>([]);
+  const [historyOpen, setHistoryOpen] = useState(false);
+
+  /** Reload one archived session's draft; the transcript comes from storage. */
+  const loadSessionDraft = async (
+    record: PlannerSessionRecord,
+    signal?: AbortSignal,
+  ): Promise<{ draft: PlannerOutput | null; failure: string; gone: boolean }> => {
+    if (!record.draftId) return { draft: null, failure: "", gone: false };
+    try {
+      const response = await fetch(
+        apiUrl(`/planner/drafts/${encodeURIComponent(record.draftId)}`),
+        {
+          signal,
+          headers: { Accept: "application/json", ...API_REQUEST_HEADERS },
+        },
+      );
+      if (response.status === 404) return { draft: null, failure: "", gone: true };
+      return { draft: await readJson<PlannerOutput>(response), failure: "", gone: false };
+    } catch (loadError) {
+      // The transcript is still worth showing; the stored draft id stays put so
+      // a later attempt can pick the mapping back up.
+      return {
+        draft: null,
+        gone: false,
+        failure: loadError instanceof Error
+          ? loadError.message
+          : "Không khôi phục được mapping của phiên này.",
+      };
+    }
+  };
+
+  // The transcript is client state, the mapping is a server draft. Reload the
+  // draft from the API rather than from storage: it is the authoritative copy
+  // and may have moved on (confirmed by the run this page handed off to).
+  useEffect(() => {
+    const store = readPlannerSessions();
+    if (store.sessions.length === 0) return;
+    // An active id with no record is a session started but never used: keep the
+    // page blank rather than pulling the previous conversation back in.
+    const active = store.activeSessionId
+      ? store.sessions.find((session) => session.sessionId === store.activeSessionId) ?? null
+      : store.sessions[0] ?? null;
+    const controller = new AbortController();
+
+    const restore = async () => {
+      setRestoring(true);
+      try {
+        if (!active) {
+          // Keep the setState below off the effect's synchronous path.
+          await Promise.resolve();
+          if (controller.signal.aborted) return;
+          setSessionId(store.activeSessionId);
+          setPastSessions(store.sessions);
+          return;
+        }
+        const { draft: restored, failure, gone } = await loadSessionDraft(
+          active,
+          controller.signal,
+        );
+        if (controller.signal.aborted) return;
+        if (gone) {
+          // The draft was reset or expired server-side; stop resurrecting it.
+          const remaining = forgetPlannerSession(active.sessionId);
+          setPastSessions(remaining.sessions);
+          return;
+        }
+        setSessionId(active.sessionId);
+        setPastSessions(
+          store.sessions.filter((session) => session.sessionId !== active.sessionId),
+        );
+        if (restored) setDraft(restored);
+        if (active.messages.length > 0) setMessages(active.messages);
+        if (failure) setError(failure);
+      } finally {
+        if (!controller.signal.aborted) setRestoring(false);
+      }
+    };
+
+    void restore();
+    return () => controller.abort();
+  }, []);
+
+  // Written on every change so a reload lands on the latest turn, not the one
+  // that happened to precede a navigation.
+  useEffect(() => {
+    if (!sessionId) return;
+    if (!draft && messages.length === 0) return;
+    upsertPlannerSession({
+      sessionId,
+      draftId: draft?.draft_id ?? null,
+      contractId: draft?.contract_id ?? null,
+      status: draft?.status ?? null,
+      title: plannerSessionTitle(messages, draft?.contract_id ?? null),
+      updatedAt: new Date().toISOString(),
+      messages,
+    });
+  }, [sessionId, draft, messages]);
+
   const isConfirmed = draft?.status === "CONFIRMED";
   const canConfirm = Boolean(
     draft?.status === "READY_FOR_CONFIRMATION" && draft.requires_confirmation,
@@ -94,11 +235,14 @@ export function PlannerWorkspace() {
   const sendMessage = async (event?: FormEvent) => {
     event?.preventDefault();
     const content = input.trim();
-    if (!content || submitting || isConfirmed) return;
+    // Sending mid-restore would race the restored transcript over the new turn.
+    if (!content || submitting || restoring || isConfirmed) return;
 
     setSubmitting(true);
     setError("");
     setInput("");
+    // The first turn of a fresh page is what creates the stored session.
+    if (!sessionId) setSessionId(createPlannerSessionId());
     const userMessage: ChatMessage = {
       id: crypto.randomUUID(),
       role: "user",
@@ -200,32 +344,60 @@ export function PlannerWorkspace() {
     }
   };
 
-  const resetDraft = async () => {
-    if (submitting) return;
-    setSubmitting(true);
+  /**
+   * Start a fresh Crisis Card. The previous session is archived, not deleted:
+   * its draft stays on the server and its transcript stays in storage, so it
+   * can be reopened from the history list.
+   */
+  const startNewSession = () => {
+    if (submitting || restoring) return;
+    // Storage already holds the current session; read it back as the archive.
+    const store = readPlannerSessions();
+    const nextSessionId = createPlannerSessionId();
+    setActivePlannerSession(nextSessionId);
+    setPastSessions(
+      store.sessions.filter((session) => session.sessionId !== nextSessionId),
+    );
+    setSessionId(nextSessionId);
+    setHistoryOpen(false);
+    setDraft(null);
+    setMessages([]);
+    setInput("");
     setError("");
+  };
+
+  /** Reopen an archived session with its transcript, mapping and graph. */
+  const openSession = async (record: PlannerSessionRecord) => {
+    if (submitting || restoring || record.sessionId === sessionId) {
+      setHistoryOpen(false);
+      return;
+    }
+    setHistoryOpen(false);
+    setError("");
+    setInput("");
+    setDraft(null);
+    setMessages(record.messages);
+    setSessionId(record.sessionId);
+    setActivePlannerSession(record.sessionId);
+    setPastSessions(
+      readPlannerSessions().sessions.filter(
+        (session) => session.sessionId !== record.sessionId,
+      ),
+    );
+
+    setRestoring(true);
     try {
-      if (draft) {
-        const response = await fetch(
-          apiUrl(`/planner/drafts/${encodeURIComponent(draft.draft_id)}/reset`),
-          {
-            method: "POST",
-            headers: { Accept: "application/json", ...API_REQUEST_HEADERS },
-          },
+      const { draft: restored, failure, gone } = await loadSessionDraft(record);
+      if (gone) {
+        setError(
+          "Bản nháp của phiên này không còn trên server; chỉ xem lại được hội thoại.",
         );
-        await readJson<{ reset: true }>(response);
+        return;
       }
-      setDraft(null);
-      setMessages([]);
-      setInput("");
-    } catch (resetError) {
-      setError(
-        resetError instanceof Error
-          ? resetError.message
-          : "Không thể tạo lại bản nháp.",
-      );
+      if (restored) setDraft(restored);
+      if (failure) setError(failure);
     } finally {
-      setSubmitting(false);
+      setRestoring(false);
     }
   };
 
@@ -254,23 +426,95 @@ export function PlannerWorkspace() {
                   tự nhận diện và lập mapping; chưa cập nhật dữ liệu hoặc chạy pipeline.
                 </p>
               </div>
-              {draft && (
-                <button
-                  type="button"
-                  onClick={() => void resetDraft()}
-                  disabled={submitting}
-                  className="inline-flex items-center gap-2 rounded-xl border border-[var(--fin-soft-border)] px-3 py-2 text-sm font-medium text-[var(--fin-muted)] transition hover:border-emerald-500/40 hover:text-emerald-500 disabled:opacity-50"
-                >
-                  <RotateCcw className="size-4" />
-                  Bản nháp mới
-                </button>
-              )}
+              <div className="flex flex-wrap items-center gap-2">
+                {draft && isConfirmed && (
+                  <Link
+                    href={`/agent?draft=${encodeURIComponent(draft.draft_id)}`
+                      + `&contract=${encodeURIComponent(draft.contract_id)}`}
+                    className="inline-flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-sm font-medium text-emerald-400 transition hover:bg-emerald-500/15"
+                  >
+                    <ScrollText className="size-4" />
+                    Mở lại nhật ký scenario
+                  </Link>
+                )}
+
+                {pastSessions.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setHistoryOpen((open) => !open)}
+                    aria-expanded={historyOpen}
+                    aria-controls="planner-history"
+                    className={`inline-flex items-center gap-2 rounded-xl border px-3 py-2 text-sm font-medium transition ${
+                      historyOpen
+                        ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-400"
+                        : "border-[var(--fin-soft-border)] text-[var(--fin-muted)] hover:border-emerald-500/40 hover:text-emerald-500"
+                    }`}
+                  >
+                    <History className="size-4" />
+                    Phiên trước ({pastSessions.length})
+                    <ChevronDown
+                      className={`size-4 transition-transform ${historyOpen ? "rotate-180" : ""}`}
+                    />
+                  </button>
+                )}
+
+                {(draft || messages.length > 0) && (
+                  <button
+                    type="button"
+                    onClick={startNewSession}
+                    disabled={submitting || restoring}
+                    title="Lưu phiên hiện tại vào lịch sử và bắt đầu Crisis Card mới"
+                    className="inline-flex items-center gap-2 rounded-xl border border-[var(--fin-soft-border)] px-3 py-2 text-sm font-medium text-[var(--fin-muted)] transition hover:border-emerald-500/40 hover:text-emerald-500 disabled:opacity-50"
+                  >
+                    <RotateCcw className="size-4" />
+                    Bản nháp mới
+                  </button>
+                )}
+              </div>
             </div>
+
+            {/* In flow, not a dropdown: the card clips overflow, so an absolute
+                panel would be cut off on the left. */}
+            {historyOpen && pastSessions.length > 0 && (
+              <div
+                id="planner-history"
+                className="mt-4 max-h-80 overflow-y-auto rounded-2xl border border-[var(--fin-soft-border)] bg-[var(--fin-surface-raised)] p-2"
+              >
+                <ul className="space-y-1">
+                  {pastSessions.map((session) => (
+                    <li key={session.sessionId}>
+                      <button
+                        type="button"
+                        onClick={() => void openSession(session)}
+                        className="w-full rounded-xl px-3 py-2.5 text-left transition hover:bg-white/5"
+                      >
+                        <p className="line-clamp-2 text-sm leading-5">
+                          {session.title}
+                        </p>
+                        <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--fin-muted)]">
+                          {session.contractId && (
+                            <span className="font-mono">{session.contractId}</span>
+                          )}
+                          <span>{sessionStatusLabel(session.status)}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>{formatSessionTime(session.updatedAt)}</span>
+                        </p>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
           </div>
 
           <div className="flex min-h-[420px] flex-col">
             <div className="flex-1 space-y-4 overflow-y-auto px-5 py-6 sm:px-7">
-              {messages.length === 0 ? (
+              {messages.length === 0 && restoring ? (
+                <div className="flex min-h-64 items-center justify-center gap-3 text-sm text-[var(--fin-muted)]">
+                  <LoaderCircle className="size-4 animate-spin text-emerald-500" />
+                  Đang khôi phục phiên Planner trước đó...
+                </div>
+              ) : messages.length === 0 ? (
                 <div className="flex min-h-64 flex-col items-center justify-center text-center">
                   <div className="grid size-12 place-items-center rounded-2xl bg-emerald-500/10 text-emerald-500">
                     <Bot className="size-6" />
@@ -332,7 +576,7 @@ export function PlannerWorkspace() {
                   value={input}
                   onChange={(event) => setInput(event.target.value)}
                   onKeyDown={handleComposerKeyDown}
-                  disabled={submitting || isConfirmed}
+                  disabled={submitting || restoring || isConfirmed}
                   rows={2}
                   maxLength={4000}
                   placeholder={
@@ -346,7 +590,7 @@ export function PlannerWorkspace() {
                 />
                 <button
                   type="submit"
-                  disabled={!input.trim() || submitting || isConfirmed}
+                  disabled={!input.trim() || submitting || restoring || isConfirmed}
                   aria-label="Gửi cho Planner"
                   className="grid size-12 shrink-0 place-items-center rounded-2xl bg-emerald-500 text-emerald-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-40"
                 >

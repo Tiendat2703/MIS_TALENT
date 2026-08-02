@@ -69,7 +69,13 @@
       "Bash(git stash *)",
       "Bash(.venv/bin/python -m pytest tests/test_end_to_end_contract_to_dashboard.py::test_crisis_moves_the_numbers_the_dashboard_charts -q)",
       "Bash(./node_modules/.bin/eslint app/graph lib/graph-impact.ts)",
-      "Bash(DIST=.next-verify ./node_modules/.bin/next build)"
+      "Bash(DIST=.next-verify ./node_modules/.bin/next build)",
+      "Bash(npx eslint *)",
+      "Bash(npx tsc *)",
+      "Bash(.venv/bin/python -c \"import app.service.planner_stream_service as m; print\\('import ok'\\)\")",
+      "Bash(.venv/bin/python -m pytest tests/test_planner_execution_api.py tests/test_run_event_stream_termination.py -q)",
+      "Bash(git rev-list *)",
+      "Bash(git commit *)"
     ]
   }
 }

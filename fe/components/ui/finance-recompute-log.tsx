@@ -10,7 +10,7 @@ import {
   SkipForward,
   Wrench,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { API_REQUEST_HEADERS, apiUrl } from "@/lib/api";
 
@@ -201,9 +201,12 @@ export function FinanceRecomputeLog({
   scenarioId,
   /** Off when the caller already watched these steps arrive live. */
   autoReplay = true,
+  /** Reports the calculators this scenario ran, so callers can show the same count. */
+  onCalculatorsRun,
 }: {
   scenarioId: string;
   autoReplay?: boolean;
+  onCalculatorsRun?: (calculators: string[]) => void;
 }) {
   const [trace, setTrace] = useState<PlannerScenarioTrace | null>(null);
   const [error, setError] = useState("");
@@ -221,12 +224,19 @@ export function FinanceRecomputeLog({
     setRevealed(0);
   }
 
+  // Held in a ref so a new callback identity never refetches the trace.
+  const onCalculatorsRunRef = useRef(onCalculatorsRun);
+  useEffect(() => {
+    onCalculatorsRunRef.current = onCalculatorsRun;
+  }, [onCalculatorsRun]);
+
   useEffect(() => {
     const controller = new AbortController();
     fetchTrace(scenarioId, controller.signal)
       .then((payload) => {
         setTrace(payload);
         setRevealed(autoReplay ? 0 : payload.steps.length);
+        onCalculatorsRunRef.current?.(payload.savings.calculators_run);
       })
       .catch((caught) => {
         if (caught instanceof DOMException && caught.name === "AbortError") return;

@@ -13,7 +13,8 @@ import { useEffect, useRef, useState } from "react";
 import { API_REQUEST_HEADERS, apiUrl } from "@/lib/api";
 import { FinanceRecomputeLog } from "@/components/ui/finance-recompute-log";
 
-type CrisisEvent = {
+export type CrisisEvent = {
+  run_id?: string;
   seq?: number;
   ts?: string;
   type?: string;
@@ -36,7 +37,7 @@ type LiveStep = {
   receivedAt: number;
 };
 
-const STAGE_LABELS: Record<string, string> = {
+export const CRISIS_STAGE_LABELS: Record<string, string> = {
   LOAD_CONTEXT: "Nạp context baseline",
   APPLY_FINANCE_CONDITIONS: "Áp điều kiện tài trợ",
   VERIFY_BASELINE: "Xác minh baseline snapshot",
@@ -48,6 +49,9 @@ const STAGE_LABELS: Record<string, string> = {
   BUILD_FINANCE_PACK: "Dựng Finance Pack cho scenario",
   PERSIST_SCENARIO: "Ghi scenario vào context",
 };
+
+/** The recompute stage after which the Finance side of the run is complete. */
+export const CRISIS_FINANCE_LAST_STAGE = "PERSIST_SCENARIO";
 
 /** Read one SSE body, invoking `onEvent` per `data:` block. */
 async function readEventStream(
@@ -91,10 +95,16 @@ export function CrisisRunStream({
   contractId,
   /** Receives the Risk/Decision/Validator events the scenario's agents emit. */
   onPipelineEvent,
+  /** Receives the deterministic engine's own lifecycle events (start, stages, end). */
+  onCrisisEvent,
+  /** Receives the calculators the finished run reports, for the Finance tool count. */
+  onCalculatorsRun,
 }: {
   draftId: string;
   contractId?: string | null;
   onPipelineEvent?: (event: Record<string, unknown>) => void;
+  onCrisisEvent?: (event: CrisisEvent) => void;
+  onCalculatorsRun?: (calculators: string[]) => void;
 }) {
   const [steps, setSteps] = useState<LiveStep[]>([]);
   const [scenarioId, setScenarioId] = useState<string | null>(null);
@@ -104,9 +114,11 @@ export function CrisisRunStream({
   const startedAtRef = useRef<number>(0);
   // Held in a ref so a new callback identity never reopens the stream.
   const onPipelineEventRef = useRef(onPipelineEvent);
+  const onCrisisEventRef = useRef(onCrisisEvent);
   useEffect(() => {
     onPipelineEventRef.current = onPipelineEvent;
-  }, [onPipelineEvent]);
+    onCrisisEventRef.current = onCrisisEvent;
+  }, [onPipelineEvent, onCrisisEvent]);
 
   // Reset during render when pointed at a different run.
   const [watchedDraftId, setWatchedDraftId] = useState(draftId);
@@ -141,6 +153,9 @@ export function CrisisRunStream({
             onPipelineEventRef.current?.(event.event);
             return;
           }
+          // The Finance card upstream is driven off these: the deterministic
+          // engine stands in for the Finance Agent on a crisis run.
+          if (event.type !== "heartbeat") onCrisisEventRef.current?.(event);
           if (event.type === "crisis_step" && event.stage) {
             setSteps((current) => [
               ...current,
@@ -217,7 +232,11 @@ export function CrisisRunStream({
             <ArrowUpRight className="size-3.5" aria-hidden="true" />
           </Link>
         )}
-        <FinanceRecomputeLog scenarioId={scenarioId} autoReplay={false} />
+        <FinanceRecomputeLog
+          scenarioId={scenarioId}
+          autoReplay={false}
+          onCalculatorsRun={onCalculatorsRun}
+        />
       </div>
     );
   }
@@ -246,7 +265,7 @@ export function CrisisRunStream({
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-baseline justify-between gap-x-3">
                 <p className="text-sm font-medium">
-                  {STAGE_LABELS[step.stage] ?? step.stage}
+                  {CRISIS_STAGE_LABELS[step.stage] ?? step.stage}
                 </p>
                 <span className="shrink-0 font-mono text-[10px] tabular-nums text-[var(--fin-muted)]">
                   +{(step.receivedAt / 1000).toFixed(2)}s

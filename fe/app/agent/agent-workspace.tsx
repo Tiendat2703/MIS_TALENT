@@ -4,7 +4,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import Bar from "@/components/ui/about/Bar";
-import { CrisisRunStream } from "@/components/ui/crisis-run-stream";
+import {
+  CRISIS_FINANCE_LAST_STAGE,
+  CRISIS_STAGE_LABELS,
+  CrisisRunStream,
+  type CrisisEvent,
+} from "@/components/ui/crisis-run-stream";
 import { FinanceRecomputeLog } from "@/components/ui/finance-recompute-log";
 import { API_REQUEST_HEADERS, apiUrl } from "@/lib/api";
 import {
@@ -57,6 +62,12 @@ type ToolDataSource = {
 type PipelineEvent = {
   run_id?: string;
   seq?: number;
+  /**
+   * Set only on events this page synthesizes. They carry no `seq`, so without
+   * an explicit id they would fall back to a positional one and collide with
+   * the streamed events whose `seq` happens to match that position.
+   */
+  client_id?: string;
   ts?: string;
   type: string;
   agent?: string;
@@ -175,6 +186,14 @@ function createInitialAgentStates(): Record<AgentId, AgentRuntimeState> {
   };
 }
 
+/** A crisis scenario reached from its stored envelope: Finance already ran. */
+function createFinishedCrisisAgentStates(): Record<AgentId, AgentRuntimeState> {
+  return {
+    ...createInitialAgentStates(),
+    Finance: { status: "Done", task: "Đã tính lại Finance Pack cho scenario" },
+  };
+}
+
 function resolveAgentId(name?: string): AgentId | null {
   if (!name) return null;
   const normalized = name.toLowerCase().replaceAll("_", " ");
@@ -251,6 +270,46 @@ function describeEvent(event: PipelineEvent): string {
   return agentId ? agents[agentId].summary : "Pipeline vừa cập nhật trạng thái.";
 }
 
+/**
+ * A crisis run never invokes the Finance Agent: a deterministic engine
+ * recomputes the Finance Pack in its place. Its stages are replayed onto the
+ * Finance card under this name so the reader still watches Finance run and
+ * finish before Risk and Decision pick the scenario up.
+ */
+const CRISIS_FINANCE_AGENT = "Finance_Agent";
+
+function crisisEventAsFinanceEvent(event: CrisisEvent): PipelineEvent | null {
+  const base = {
+    run_id: event.run_id,
+    seq: event.seq,
+    ts: event.ts,
+    agent: CRISIS_FINANCE_AGENT,
+  };
+
+  if (event.type === "crisis_started") {
+    return { ...base, type: "agent_started", status: "running", task: "Tính lại Finance Pack cho scenario" };
+  }
+  // A stage is recorded once it is over, so each one lands as a finished task
+  // while the agent itself stays Working until the last stage.
+  if (event.type === "crisis_step" && event.stage) {
+    return {
+      ...base,
+      type: "crisis_step",
+      status: "done",
+      task: CRISIS_STAGE_LABELS[event.stage] ?? String(event.stage),
+    };
+  }
+  if (event.type === "crisis_error") {
+    return {
+      ...base,
+      type: "crisis_error",
+      status: "error",
+      task: event.message || "Tính lại Finance dừng trước khi hoàn tất",
+    };
+  }
+  return null;
+}
+
 function logStatusForEvent(event: PipelineEvent): LogStatus {
   if (event.type === "run_started" || event.type === "agent_started") return "Started";
   if (event.type === "agent_handoff") return "Handoff";
@@ -288,7 +347,8 @@ function buildActivityItems(events: PipelineEvent[]): ActivityItem[] {
 
   for (const event of ordered) {
     const agentId = resolveAgentId(event.agent);
-    const eventId = `${event.run_id || "run"}-${event.seq || items.length}`;
+    const eventId = event.client_id
+      || `${event.run_id || "run"}-${event.seq || items.length}`;
 
     if (event.type === "tool_started") {
       const item: ActivityItem = {
@@ -802,11 +862,16 @@ export function AgentWorkspace() {
   const crisisDraftId = searchParams.get("draft")?.trim() || null;
   const crisisScenarioId = searchParams.get("scenario")?.trim() || null;
   const crisisRunId = crisisDraftId || crisisScenarioId;
+  // A scenario without a draft is a run that already ended: its recompute is
+  // history, so Finance opens as Done rather than as never-started.
+  const showsFinishedCrisis = Boolean(crisisScenarioId) && !crisisDraftId;
   // `selected` is the only tab state: clicking a card and an agent starting work
   // both move the log and tool panel to that agent.
   const [selected, setSelected] = useState<AgentId>("Finance");
   const [activeAgent, setActiveAgent] = useState<AgentId | null>(null);
-  const [agentStates, setAgentStates] = useState<Record<AgentId, AgentRuntimeState>>(createInitialAgentStates);
+  const [agentStates, setAgentStates] = useState<Record<AgentId, AgentRuntimeState>>(
+    () => showsFinishedCrisis ? createFinishedCrisisAgentStates() : createInitialAgentStates(),
+  );
   const [activity, setActivity] = useState<PipelineEvent[]>([]);
   const [sessionId, setSessionId] = useState<number | null>(null);
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>("idle");
@@ -983,6 +1048,103 @@ export function AgentWorkspace() {
       eventStreamRef.current = null;
     }
   }, [router]);
+
+  // The engine's closing stage, the first Risk event and the run's end can each
+  // be the first proof that Finance is done; only the earliest one counts. A
+  // scenario opened after the fact starts out already done.
+  const crisisFinanceDoneRef = useRef(showsFinishedCrisis);
+  // Calculators already logged as Finance tool calls, so the live stage and the
+  // stored trace cannot report the same work twice.
+  const crisisFinanceToolsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    crisisFinanceDoneRef.current = false;
+    crisisFinanceToolsRef.current = new Set();
+  }, [crisisDraftId]);
+
+  /**
+   * The recompute panel counts the calculators the engine ran; the Finance card
+   * counts tool calls in the activity log. That is the same work seen twice, so
+   * each calculator is logged as a finished Finance tool call to keep the two
+   * numbers in step. These bypass `handlePipelineEvent`: they are a record of
+   * work already done, not a signal that Finance is running now.
+   */
+  const appendCrisisFinanceTools = useCallback((
+    tools: unknown,
+    meta?: { run_id?: string; ts?: string },
+  ) => {
+    if (!Array.isArray(tools)) return;
+    const fresh = tools
+      .map((tool) => String(tool ?? "").trim())
+      .filter((tool) => tool && !crisisFinanceToolsRef.current.has(tool));
+    if (fresh.length === 0) return;
+    for (const tool of fresh) crisisFinanceToolsRef.current.add(tool);
+
+    setActivity((current) => {
+      // `activity` is newest first, so each pair goes in reverse order.
+      const events: PipelineEvent[] = [];
+      for (const tool of [...fresh].reverse()) {
+        events.push(
+          { ...meta, client_id: `crisis-tool-end:${tool}`, type: "tool_finished", agent: CRISIS_FINANCE_AGENT, tool_name: tool, task: `Run tool ${tool} completed` },
+          { ...meta, client_id: `crisis-tool:${tool}`, type: "tool_started", agent: CRISIS_FINANCE_AGENT, tool_name: tool, task: `Run tool ${tool}` },
+        );
+      }
+      return [...events, ...current].slice(0, 80);
+    });
+  }, []);
+
+  const finishCrisisFinance = useCallback(() => {
+    if (crisisFinanceDoneRef.current) return;
+    crisisFinanceDoneRef.current = true;
+    handlePipelineEvent({
+      client_id: "crisis-finance-done",
+      type: "agent_finished",
+      agent: CRISIS_FINANCE_AGENT,
+      status: "done",
+      task: "Finance Pack cho scenario đã sẵn sàng",
+    });
+  }, [handlePipelineEvent]);
+
+  const handleCrisisEvent = useCallback((event: CrisisEvent) => {
+    // An error raised after the recompute belongs to Risk or Decision; leaving
+    // Finance Done there is what actually happened.
+    if (event.type === "crisis_error" && crisisFinanceDoneRef.current) return;
+
+    const financeEvent = crisisEventAsFinanceEvent(event);
+    if (financeEvent) handlePipelineEvent(financeEvent);
+
+    // The recompute stage names the calculators it ran; log them as the Finance
+    // tool calls they stand for.
+    if (event.type === "crisis_step" && event.details) {
+      appendCrisisFinanceTools(event.details.calculators_run, {
+        run_id: event.run_id,
+        ts: event.ts,
+      });
+    }
+
+    if (event.type === "crisis_error") {
+      crisisFinanceDoneRef.current = true;
+      return;
+    }
+    if (
+      event.type === "crisis_finished"
+      || (event.type === "crisis_step" && event.stage === CRISIS_FINANCE_LAST_STAGE)
+    ) {
+      finishCrisisFinance();
+    }
+  }, [appendCrisisFinanceTools, finishCrisisFinance, handlePipelineEvent]);
+
+  const handleCrisisCalculators = useCallback((calculators: string[]) => {
+    appendCrisisFinanceTools(calculators, { run_id: crisisRunId ?? undefined });
+  }, [appendCrisisFinanceTools, crisisRunId]);
+
+  const handleCrisisPipelineEvent = useCallback((raw: Record<string, unknown>) => {
+    const event = raw as PipelineEvent;
+    // Risk only runs on a scenario package that already exists, so any relayed
+    // event from another agent proves the recompute finished — even if this tab
+    // opened too late to see the closing stage.
+    if (resolveAgentId(event.agent) !== "Finance") finishCrisisFinance();
+    handlePipelineEvent(event);
+  }, [finishCrisisFinance, handlePipelineEvent]);
 
   const startPipeline = useCallback(async () => {
     startRequestRef.current?.abort();
@@ -1209,9 +1371,10 @@ export function AgentWorkspace() {
                   Nhật ký tính lại sau Crisis Card
                 </h2>
                 <p className="mt-2 max-w-2xl text-sm leading-6 text-zinc-500">
-                  Finance Agent không tham gia: engine tất định tính lại thay
-                  nó, nên thẻ Finance bên dưới đứng yên. Risk, Decision và
-                  Validator vẫn là agent thật và sẽ chạy như pipeline thường.
+                  Finance Agent không gọi LLM ở đây: engine tất định tính lại
+                  thay nó, nhưng thẻ Finance bên dưới vẫn chạy theo từng bước
+                  tính lại và chuyển sang hoàn tất trước khi Risk, Decision và
+                  Validator — vốn là agent thật — bắt đầu.
                 </p>
                 <p className="mt-2 font-mono text-[11px] text-zinc-600">
                   {crisisRunId}
@@ -1228,12 +1391,15 @@ export function AgentWorkspace() {
               <CrisisRunStream
                 draftId={crisisDraftId}
                 contractId={searchParams.get("contract")?.trim() || null}
-                onPipelineEvent={(event) =>
-                  handlePipelineEvent(event as PipelineEvent)
-                }
+                onPipelineEvent={handleCrisisPipelineEvent}
+                onCrisisEvent={handleCrisisEvent}
+                onCalculatorsRun={handleCrisisCalculators}
               />
             ) : (
-              <FinanceRecomputeLog scenarioId={crisisScenarioId!} />
+              <FinanceRecomputeLog
+                scenarioId={crisisScenarioId!}
+                onCalculatorsRun={handleCrisisCalculators}
+              />
             )}
           </section>
         )}

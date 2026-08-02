@@ -18,11 +18,7 @@ from app.schema.crisis_scenario import (
 )
 from app.schema.pipeline_input import ContractUploadPackage
 from app.service.approval import ApprovalExecutionError
-from app.service.pipeline_service import (
-    start_pipeline_run, stream_run_events, get_run_result,
-    list_pending_approvals, submit_approval, list_processed_contracts,
-    list_contract_overviews, get_decision_cards,
-)
+from app.service.pipeline_service import submit_approval
 
 app = FastAPI(title="MIS Talent — Agent Pipeline API")
 app.include_router(planner_router)
@@ -258,10 +254,10 @@ async def crisis_impact(request: CrisisImpactRequest):
 
 @app.post("/runs/{session_id}/calculation-graph")
 async def build_calculation_graph(session_id: int):
-    """Parse the completed public.context baseline and publish it to Neo4j."""
+    """Publish one graph per contract from a completed baseline context."""
     try:
         return await asyncio.to_thread(
-            _calculation_graph_service().write_calculation_graph,
+            _calculation_graph_service().write_contract_calculation_graphs,
             session_id,
         )
     except LookupError as exc:

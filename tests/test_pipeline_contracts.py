@@ -273,6 +273,36 @@ def test_dashboard_and_detail_http_routes(monkeypatch) -> None:
     assert detail_response.json() == {"session_id": 42, "found": True}
 
 
+@pytest.mark.asyncio
+async def test_api_baseline_run_requests_graph_publication_after_agents(
+    monkeypatch,
+) -> None:
+    from app.Agent import validated_pipeline
+
+    captured: dict = {}
+
+    async def fake_run_validated_pipeline(*args, **kwargs):
+        captured.update(kwargs)
+        return {"status": "COMPLETE"}
+
+    monkeypatch.setattr(
+        validated_pipeline,
+        "run_validated_pipeline",
+        fake_run_validated_pipeline,
+    )
+    monkeypatch.setattr(pipeline_service, "validate_pipeline_schema", lambda: None)
+    monkeypatch.setattr(pipeline_service, "allocate_session_id", lambda: 4242)
+
+    started = await pipeline_service.start_validated_pipeline_run(
+        existing_contract_id="CON-005",
+    )
+    await pipeline_service._RUNS[started["session_id"]]
+
+    assert captured["existing_contract_id"] == "CON-005"
+    assert captured["publish_contract_graphs"] is True
+    pipeline_service._RUNS.pop(started["session_id"], None)
+
+
 def test_database_pool_defaults_to_twenty_connections(monkeypatch) -> None:
     monkeypatch.delenv("DB_POOL_MIN", raising=False)
     monkeypatch.delenv("DB_POOL_MAX", raising=False)

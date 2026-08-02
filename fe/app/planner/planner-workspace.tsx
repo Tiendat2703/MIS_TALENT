@@ -502,23 +502,33 @@ export function PlannerWorkspace() {
             </h2>
             <p className="mt-2 max-w-2xl text-sm leading-6 text-[var(--fin-muted)]">
               {graphContractId
-                ? "Scenario chạy trên state cục bộ nên graph vẫn giữ giá trị baseline; phần tô sáng cho biết change sẽ làm lệch node nào."
-                : "Đang xem graph baseline. Khi Planner khóa được mã hợp đồng, graph sẽ chuyển sang hợp đồng đó và tô sáng node bị Crisis Card tác động."}
+                ? "Graph này thuộc đúng hợp đồng đang có trên Crisis Card và chỉ được dựng sau khi Finance, Risk, Decision đã hoàn tất vào database. Phần tô sáng cho biết change sẽ làm lệch node nào."
+                : "Planner cần xác định mã hợp đồng trước khi tải graph. Hệ thống không tự lấy graph mới nhất của một hợp đồng khác."}
             </p>
           </div>
           <span className="shrink-0 rounded-full bg-white/5 px-3 py-1 font-mono text-xs font-semibold text-[var(--fin-muted)]">
-            Graph baseline gần nhất
+            Graph theo hợp đồng
           </span>
         </div>
 
-        {/* Rendered even without a draft: the baseline graph is worth reading on
-            its own, and the contract picker stays live until Planner pins one. */}
-        <GraphExplorer
-          graphId={graphId}
-          contractId={graphContractId}
-          lockContract={Boolean(graphContractId)}
-          highlights={graphHighlights}
-        />
+        {graphContractId ? (
+          <GraphExplorer
+            graphId={graphId}
+            contractId={graphContractId}
+            lockContract
+            highlights={graphHighlights}
+          />
+        ) : (
+          <div className="flex min-h-52 items-center justify-center rounded-2xl border border-dashed border-[var(--fin-soft-border)] bg-[var(--fin-surface)] px-6 text-center">
+            <div>
+              <CircleAlert className="mx-auto size-5 text-amber-300" aria-hidden="true" />
+              <p className="mt-3 text-sm font-semibold">Chưa có hợp đồng để tải graph</p>
+              <p className="mt-1 text-xs leading-5 text-[var(--fin-muted)]">
+                Nhập Crisis Card có mã hợp đồng; graph tương ứng sẽ xuất hiện khi hợp đồng đã chạy đủ ba agent.
+              </p>
+            </div>
+          </div>
+        )}
       </section>
     </div>
   );

@@ -13,9 +13,7 @@ import {
   AlertTriangle,
   ChevronDown,
   Crosshair,
-  Database,
   Focus,
-  GitBranch,
   RefreshCw,
   Search,
   Sigma,
@@ -23,6 +21,12 @@ import {
   Zap,
 } from "lucide-react";
 
+import {
+  impactDepthLabel,
+  impactDepths as computeImpactDepths,
+  impactFlowLinkIds as computeImpactFlowLinkIds,
+  impactRingColor,
+} from "@/lib/graph-impact";
 import type { GraphCanvasHandle } from "./graph-canvas";
 import {
   formulaDefinition,
@@ -306,28 +310,43 @@ function useContainerSize() {
   const ref = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ width: 900, height: 650 });
 
+  const measure = useCallback((rect: { width: number; height: number }) => {
+    const width = Math.max(320, Math.floor(rect.width));
+    const height = Math.max(500, Math.floor(rect.height));
+    setSize((current) =>
+      current.width === width && current.height === height
+        ? current
+        : { width, height },
+    );
+  }, []);
+
   useEffect(() => {
     const element = ref.current;
     if (!element) return;
-    const observer = new ResizeObserver(([entry]) => {
-      const width = Math.max(320, Math.floor(entry.contentRect.width));
-      const height = Math.max(500, Math.floor(entry.contentRect.height));
-      setSize((current) =>
-        current.width === width && current.height === height
-          ? current
-          : { width, height },
-      );
-    });
+    const observer = new ResizeObserver(([entry]) => measure(entry.contentRect));
     observer.observe(element);
     return () => observer.disconnect();
-  }, []);
+  }, [measure]);
 
-  return { ref, size };
+  /**
+   * Read the box now instead of waiting to be told.
+   *
+   * Opening or closing the detail sidebar changes the grid from two columns to
+   * one. The canvas is already painted at the old width by the time the observer
+   * reports, so the drawing stays boxed into the left half with dead space and
+   * clipped labels beside it. Callers hand us the reason the box moved.
+   */
+  const remeasure = useCallback(() => {
+    const element = ref.current;
+    if (element) measure(element.getBoundingClientRect());
+  }, [measure]);
+
+  return { ref, size, remeasure };
 }
 
 function LoadingState() {
   return (
-    <div className="grid min-h-[650px] animate-pulse lg:grid-cols-[minmax(0,1fr)_340px]">
+    <div className="grid min-h-[650px] animate-pulse">
       <div className="relative overflow-hidden bg-[var(--fin-surface)]">
         <div className="absolute inset-0 bg-[linear-gradient(115deg,transparent_25%,rgba(52,211,153,.055)_45%,transparent_65%)] bg-[length:220%_100%]" />
         <div className="absolute left-8 top-8 h-9 w-56 rounded-lg bg-white/[0.06]" />
@@ -761,7 +780,29 @@ export function GraphExplorer({
     getThemeSnapshot,
     () => "dark",
   );
-  const { ref: containerRef, size } = useContainerSize();
+  const { ref: containerRef, size, remeasure } = useContainerSize();
+
+  /**
+   * Re-measure across the sidebar toggle, then refit.
+   *
+   * Two frames: the first lets the grid reflow to its new column count, the
+   * second reads the settled box. Without the refit the graph keeps the old
+   * zoom and sits off-centre in the wider canvas.
+   */
+  const sidebarOpen = Boolean(selection);
+  useEffect(() => {
+    let second = 0;
+    const first = window.requestAnimationFrame(() => {
+      second = window.requestAnimationFrame(() => {
+        remeasure();
+        graphHandleRef.current?.zoomToFit(400, GRAPH_FIT_PADDING);
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(first);
+      window.cancelAnimationFrame(second);
+    };
+  }, [remeasure, sidebarOpen]);
   const handleCanvasReady = useCallback((handle: GraphCanvasHandle | null) => {
     graphHandleRef.current = handle;
   }, []);
@@ -812,6 +853,27 @@ export function GraphExplorer({
     () => new Set(highlightIndex.keys()),
     [highlightIndex],
   );
+
+  /** The changed fields plus everything the change reaches downstream. */
+  const impactDepths = useMemo(
+    () => computeImpactDepths(highlightedNodeIds, data?.links || []),
+    [data, highlightedNodeIds],
+  );
+
+  /** Edges carrying the impact, so the zone shows a path not a scatter. */
+  const impactFlowLinkIds = useMemo(
+    () => computeImpactFlowLinkIds(impactDepths, data?.links || []),
+    [data, impactDepths],
+  );
+
+  /** Node count per hop, for the zone legend. */
+  const impactByDepth = useMemo(() => {
+    const counts = new Map<number, number>();
+    for (const depth of impactDepths.values()) {
+      counts.set(depth, (counts.get(depth) || 0) + 1);
+    }
+    return [...counts.entries()].sort((a, b) => a[0] - b[0]);
+  }, [impactDepths]);
 
   /** How many nodes each highlight lands on, so the sidebar can be specific. */
   const highlightMatchCounts = useMemo(() => {
@@ -895,16 +957,16 @@ export function GraphExplorer({
         (linkedNodeIds.has(node.id) || (!search && preset === "all")),
     );
 
-    if (focusHighlights && highlightedNodeIds.size > 0) {
+    if (focusHighlights && impactDepths.size > 0) {
       const keep = new Set<string>();
       for (const node of nodes) {
-        if (highlightedNodeIds.has(node.id)) keep.add(node.id);
+        if (impactDepths.has(node.id)) keep.add(node.id);
       }
       for (const link of links) {
         const source = endpointId(link.source);
         const target = endpointId(link.target);
-        if (highlightedNodeIds.has(source)) keep.add(target);
-        if (highlightedNodeIds.has(target)) keep.add(source);
+        if (impactDepths.has(source)) keep.add(target);
+        if (impactDepths.has(target)) keep.add(source);
       }
       nodes = nodes.filter((node) => keep.has(node.id));
       links = links.filter(
@@ -917,7 +979,7 @@ export function GraphExplorer({
       nodes: nodes.map((node) => ({ ...node })),
       links: links.map((link) => ({ ...link })),
     };
-  }, [data, focusHighlights, highlightedNodeIds, preset, search, visibleTypes]);
+  }, [data, focusHighlights, impactDepths, preset, search, visibleTypes]);
 
   const toggleType = (type: CalculationNodeType) => {
     setVisibleTypes((current) => {
@@ -1065,7 +1127,7 @@ export function GraphExplorer({
             ))}
           </div>
 
-          {highlightedNodeIds.size > 0 && (
+          {impactDepths.size > 0 && (
             <button
               type="button"
               onClick={() => {
@@ -1080,7 +1142,7 @@ export function GraphExplorer({
               }`}
             >
               <Crosshair className="size-4" aria-hidden="true" />
-              Vùng bị tác động ({highlightedNodeIds.size})
+              Vùng bị tác động ({impactDepths.size})
             </button>
           )}
         </div>
@@ -1148,11 +1210,79 @@ export function GraphExplorer({
         </div>
       )}
 
-      <div className="grid lg:grid-cols-[minmax(0,1fr)_340px]">
+      {/* The sidebar is a detail inspector. With nothing selected it has no
+          job, so the canvas takes the full width instead of sitting beside an
+          empty column; the Crisis Card summary moves onto the canvas legend. */}
+      <div
+        className={`grid ${
+          selection ? "lg:grid-cols-[minmax(0,1fr)_340px]" : "lg:grid-cols-1"
+        }`}
+      >
         <div
           ref={containerRef}
           className="relative min-h-[560px] overflow-hidden bg-[#f7faf8] dark:bg-[#080b0a] lg:min-h-[650px]"
         >
+          {impactByDepth.length > 0 ? (
+            <div className="pointer-events-none absolute left-4 top-4 z-10 rounded-xl border border-[var(--fin-soft-border)] bg-[var(--fin-surface)]/92 px-3 py-2.5 backdrop-blur">
+              <p className="text-[10px] font-semibold uppercase tracking-[0.11em] text-amber-300">
+                Vùng bị tác động
+              </p>
+              {focusHighlights ? (
+              <>
+              <ul className="mt-2 space-y-1">
+                {impactByDepth.map(([depth, count]) => (
+                  <li key={depth} className="flex items-center gap-2 text-[11px]">
+                    <span
+                      aria-hidden="true"
+                      className="size-2.5 shrink-0 rounded-full"
+                      style={{
+                        backgroundColor: impactRingColor(depth),
+                        opacity: depth === 0 ? 1 : 0.75,
+                      }}
+                    />
+                    <span className="text-[var(--fin-text)]">{impactDepthLabel(depth)}</span>
+                    <span className="font-mono text-[var(--fin-muted)]">{count}</span>
+                  </li>
+                ))}
+              </ul>
+              <p className="mt-2 max-w-[15rem] text-[10px] leading-4 text-[var(--fin-muted)]">
+                Viền liền là trường Crisis Card đổi trực tiếp; viền đứt là các node
+                nhận ảnh hưởng theo luồng tính.
+              </p>
+              </>
+              ) : (
+                <p className="mt-2 max-w-[15rem] text-[10px] leading-4 text-[var(--fin-muted)]">
+                  Bấm <span className="font-semibold text-amber-200">Vùng bị tác động</span> trên
+                  thanh công cụ để thu hẹp graph còn {impactDepths.size} node mà thay
+                  đổi này chạm tới.
+                </p>
+              )}
+
+              {/* Moved off the sidebar: this is the only thing tying the card's
+                  wording to the picture, and the node counts are what catch a
+                  wrong mapping before the scenario runs. */}
+              {highlights.length > 0 ? (
+                <ul className="mt-3 max-w-[15rem] space-y-1.5 border-t border-[var(--fin-soft-border)] pt-2.5">
+                  {highlights.map((highlight) => (
+                    <li key={highlight.id}>
+                      <div className="flex items-baseline justify-between gap-2">
+                        <span className="font-mono text-[10px] text-amber-200/90">
+                          {highlight.title}
+                        </span>
+                        <span className="shrink-0 font-mono text-[10px] text-[var(--fin-muted)]">
+                          {highlightMatchCounts.get(highlight.id) || 0} node
+                        </span>
+                      </div>
+                      <p className="text-[11px] font-semibold text-[var(--fin-text)]">
+                        {highlight.detail}
+                      </p>
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+            </div>
+          ) : null}
+
           <GraphCanvas
             nodes={filteredData.nodes}
             links={filteredData.links}
@@ -1166,7 +1296,9 @@ export function GraphExplorer({
             selectedLinkId={
               selection?.kind === "link" ? selection.item.id : null
             }
-            highlightedNodeIds={highlightedNodeIds}
+            impactDepths={impactDepths}
+            impactFlowLinkIds={impactFlowLinkIds}
+            zoneFocused={focusHighlights}
             onNodeSelect={(node) => setSelection({ kind: "node", item: node })}
             onLinkSelect={(link) => setSelection({ kind: "link", item: link })}
             onClearSelection={() => setSelection(null)}
@@ -1273,7 +1405,8 @@ export function GraphExplorer({
           </div>
         </div>
 
-        <aside className="min-h-[360px] border-t border-[var(--fin-soft-border)] bg-[var(--fin-surface-raised)]/45 p-5 sm:p-6 lg:min-h-0 lg:border-l lg:border-t-0">
+        {selection ? (
+          <aside className="min-h-[360px] border-t border-[var(--fin-soft-border)] bg-[var(--fin-surface-raised)]/45 p-5 sm:p-6 lg:min-h-0 lg:border-l lg:border-t-0">
           {selection?.kind === "node" ? (
             <NodeDetails
               node={selection.item}
@@ -1288,87 +1421,9 @@ export function GraphExplorer({
               nodesById={nodesById}
               onClose={() => setSelection(null)}
             />
-          ) : (
-            <div>
-              <div className="flex items-center gap-2 text-xs font-semibold text-emerald-400">
-                <Database className="size-4" aria-hidden="true" />
-                Neo4j live graph
-              </div>
-              <h2 className="mt-4 text-xl font-semibold tracking-tight text-[var(--fin-text)]">
-                {data.graph.id}
-              </h2>
-              <p className="mt-2 text-sm leading-6 text-[var(--fin-muted)]">
-                Chọn một node hoặc relationship để xem giá trị baseline và nguồn
-                log.
-              </p>
-
-              <dl className="mt-7 divide-y divide-white/[0.07]">
-                <PropertyRow
-                  label="Hợp đồng đang xem"
-                  value={selectedContractId || "Không có"}
-                  mono
-                />
-                <PropertyRow
-                  label="Pipeline session"
-                  value={String(data.graph.baselineSessionId)}
-                  mono
-                />
-                <PropertyRow label="Trạng thái" value={data.graph.status} />
-                <PropertyRow
-                  label="Node nghiệp vụ"
-                  value={String(data.nodes.length)}
-                />
-                <PropertyRow
-                  label="Relationship"
-                  value={String(data.links.length)}
-                />
-              </dl>
-
-              {highlights.length > 0 && (
-                <div className="mt-7 overflow-hidden rounded-xl border border-amber-400/25 bg-amber-400/[0.07]">
-                  <div className="flex items-center gap-2 border-b border-amber-400/15 px-4 py-3 text-xs font-semibold text-amber-300">
-                    <Zap className="size-4" aria-hidden="true" />
-                    Crisis Card chạm vào graph
-                  </div>
-                  <ul className="divide-y divide-amber-400/10">
-                    {highlights.map((highlight) => {
-                      const matches = highlightMatchCounts.get(highlight.id) || 0;
-                      return (
-                        <li key={highlight.id} className="px-4 py-3">
-                          <div className="flex items-baseline justify-between gap-3">
-                            <p className="font-mono text-[11px] font-semibold text-amber-200">
-                              {highlight.title}
-                            </p>
-                            <span className="shrink-0 text-[11px] font-semibold tabular-nums text-[var(--fin-muted)]">
-                              {matches > 0 ? `${matches} node` : "không có node"}
-                            </span>
-                          </div>
-                          <p className="mt-1 text-sm font-semibold text-[var(--fin-text)]">
-                            {highlight.detail}
-                          </p>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                </div>
-              )}
-
-              <div className="mt-7 rounded-xl border border-emerald-400/15 bg-emerald-400/[0.055] p-4">
-                <div className="flex items-start gap-3">
-                  <GitBranch
-                    className="mt-0.5 size-4 shrink-0 text-emerald-400"
-                    aria-hidden="true"
-                  />
-                  <p className="text-xs leading-5 text-[var(--fin-muted)]">
-                    Graph chỉ hiển thị dữ liệu thuộc hợp đồng đã chọn. Chế độ Ra
-                    quyết định cho thấy metric hoặc lý do làm bằng chứng cho
-                    từng risk rule.
-                  </p>
-                </div>
-              </div>
-            </div>
-          )}
-        </aside>
+          ) : null}
+          </aside>
+        ) : null}
       </div>
 
       <p className="sr-only">

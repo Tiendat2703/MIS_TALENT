@@ -17,11 +17,14 @@ import ForceGraph2D, {
 import {
   formulaDefinition,
   graphNodeCaption,
-  HIGHLIGHT_COLOR,
   RISK_STATUS_META,
   riskRuleStatus,
   structuredNodeValue,
 } from "@/lib/graph-presentation";
+import {
+  impactRingAlpha,
+  impactRingColor,
+} from "@/lib/graph-impact";
 import type {
   CalculationGraphLink,
   CalculationGraphNode,
@@ -46,7 +49,14 @@ type GraphCanvasProps = {
   viewPreset: GraphViewPreset;
   selectedNodeId: string | null;
   selectedLinkId: string | null;
-  highlightedNodeIds?: Set<string>;
+  /** Dataflow hops from the changed fields; drives the impact shading.
+   *  Seeds are depth 0, so this supersedes the old highlighted-id set. */
+  impactDepths?: Map<string, number>;
+  /** Edges that carry the impact, so the zone reads as a path not a scatter. */
+  impactFlowLinkIds?: Set<string>;
+  /** Whether the reader asked to focus the zone. Off by default: a Crisis Card
+   *  existing is not a reason to fade two thirds of the graph unprompted. */
+  zoneFocused?: boolean;
   onNodeSelect: (node: CalculationGraphNode) => void;
   onLinkSelect: (link: CalculationGraphLink) => void;
   onClearSelection: () => void;
@@ -290,7 +300,9 @@ export default function GraphCanvas({
   viewPreset,
   selectedNodeId,
   selectedLinkId,
-  highlightedNodeIds,
+  impactDepths,
+  impactFlowLinkIds,
+  zoneFocused = false,
   onNodeSelect,
   onLinkSelect,
   onClearSelection,
@@ -370,7 +382,15 @@ export default function GraphCanvas({
       const related =
         connectedNodeIds.has(node.id) || selectedLinkNodeIds.has(node.id);
       const hasSelection = Boolean(selectedNodeId || selectedLinkId);
-      const dimmed = hasSelection && !selected && !related;
+      const depth = impactDepths?.get(node.id);
+      const inImpactZone = depth !== undefined;
+      const zoneActive =
+        zoneFocused && Boolean(impactDepths && impactDepths.size > 0);
+      // Two independent reasons to fade: the reader picked a node, or they
+      // switched the zone on and this node is outside everything it touches.
+      const dimmed =
+        (hasSelection && !selected && !related) ||
+        (zoneActive && !hasSelection && !inImpactZone);
       const labelLines = splitCaption(graphNodeCaption(node));
       const formula =
         viewPreset === "formula" ? formulaDefinition(node.formulaId) : null;
@@ -380,18 +400,31 @@ export default function GraphCanvas({
       context.save();
       context.globalAlpha = dimmed ? 0.2 : 1;
 
-      if (highlightedNodeIds?.has(node.id)) {
+      if (inImpactZone && (zoneActive || depth === 0)) {
+        const ring = impactRingColor(depth as number);
+        const alpha = impactRingAlpha(depth as number);
+        // A filled halo makes the affected nodes read as one region rather than
+        // as unrelated dots; the ring on top keeps each one individually legible.
         context.beginPath();
-        context.arc(node.x, node.y, style.radius + 7, 0, Math.PI * 2);
-        context.fillStyle = "rgba(251,191,36,.18)";
+        context.arc(node.x, node.y, style.radius + 9, 0, Math.PI * 2);
+        context.fillStyle = ring;
+        context.globalAlpha = (dimmed ? 0.06 : 0.14) * alpha;
         context.fill();
+        context.globalAlpha = dimmed ? 0.2 : 1;
+
         context.beginPath();
         context.arc(node.x, node.y, style.radius + 5, 0, Math.PI * 2);
-        context.strokeStyle = HIGHLIGHT_COLOR;
-        context.lineWidth = 2 / globalScale;
-        context.setLineDash([4 / globalScale, 3 / globalScale]);
+        context.strokeStyle = ring;
+        context.globalAlpha = dimmed ? 0.2 : alpha;
+        // Only the origin gets a solid ring. Everything downstream is dashed, so
+        // "what the card changed" never blurs into "what the change reached".
+        context.lineWidth = (depth === 0 ? 2.6 : 1.6) / globalScale;
+        if (depth !== 0) {
+          context.setLineDash([4 / globalScale, 3 / globalScale]);
+        }
         context.stroke();
         context.setLineDash([]);
+        context.globalAlpha = dimmed ? 0.2 : 1;
       }
 
       if (selected) {
@@ -424,6 +457,26 @@ export default function GraphCanvas({
       context.fillStyle = "#07110d";
       context.fillText(style.short, node.x, node.y + 0.25);
 
+      // Which captions survive depends on how much room the zoom gives them.
+      // Anchors and anything the reader is pointing at are always named; the
+      // long tail of inputs and metrics only appears once you lean in.
+      const anchorType =
+        node.type === "CONTRACT" ||
+        node.type === "DECISION" ||
+        node.type === "RISK_RULE" ||
+        node.type === "PORTFOLIO";
+      const showLabel =
+        selected ||
+        related ||
+        depth === 0 ||
+        globalScale >= 1.6 ||
+        (anchorType && globalScale >= 0.7) ||
+        (inImpactZone && globalScale >= 1.1);
+      if (!showLabel) {
+        context.restore();
+        return;
+      }
+
       context.font = `650 ${fontSize}px var(--font-geist-sans), sans-serif`;
       const maxWidth = Math.max(
         ...labelLines.map((line) => context.measureText(line).width),
@@ -445,6 +498,12 @@ export default function GraphCanvas({
         4 / globalScale,
       );
       context.fill();
+
+      if (depth === 0) {
+        context.strokeStyle = impactRingColor(0);
+        context.lineWidth = 1 / globalScale;
+        context.stroke();
+      }
 
       context.fillStyle = theme === "dark" ? "#f4f4f5" : "#17211b";
       context.textBaseline = "top";
@@ -515,7 +574,8 @@ export default function GraphCanvas({
     },
     [
       connectedNodeIds,
-      highlightedNodeIds,
+      impactDepths,
+      zoneFocused,
       selectedLinkId,
       selectedLinkNodeIds,
       selectedNodeId,
@@ -630,11 +690,17 @@ export default function GraphCanvas({
           selectedNodeId &&
           (endpointId(link.source) === selectedNodeId ||
             endpointId(link.target) === selectedNodeId);
+        const faded =
+          theme === "dark" ? "rgba(113,113,122,.12)" : "rgba(82,97,88,.14)";
         if (selected) return LINK_STYLE[link.type].color;
-        if (selectedNodeId && !related) {
-          return theme === "dark"
-            ? "rgba(113,113,122,.12)"
-            : "rgba(82,97,88,.14)";
+        if (selectedNodeId) return related ? LINK_STYLE[link.type].color : faded;
+        // With a Crisis Card showing, the mesh is the loudest thing on screen.
+        // Keep only the hops the change travels along; fade the rest so the
+        // path is visible instead of drowning in seventy-five bright edges.
+        if (zoneFocused && impactFlowLinkIds && impactFlowLinkIds.size > 0) {
+          return impactFlowLinkIds.has(link.id)
+            ? impactRingColor(1)
+            : faded;
         }
         return LINK_STYLE[link.type].color;
       }}
@@ -645,7 +711,9 @@ export default function GraphCanvas({
           (endpointId(link.source) === selectedNodeId ||
             endpointId(link.target) === selectedNodeId))
           ? 2.2
-          : 1.1
+          : !selectedNodeId && zoneFocused && impactFlowLinkIds?.has(link.id)
+            ? 2
+            : 1.1
       }
       linkDirectionalArrowLength={4.5}
       linkDirectionalArrowRelPos={0.88}

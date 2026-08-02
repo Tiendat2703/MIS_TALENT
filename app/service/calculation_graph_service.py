@@ -106,6 +106,9 @@ def _stage_payload(
 
 def parse_calculation_graph_from_context(
     context: PipelineContextRecord | Mapping[str, Any],
+    *,
+    contract_id: str | None = None,
+    graph_id: str | None = None,
 ) -> CalculationGraphPack:
     """Build a graph from the durable ``public.context`` handoff record.
 
@@ -140,6 +143,45 @@ def parse_calculation_graph_from_context(
     risk_pack = _pack_payload(raw_packs["risk_pack"], "risk_pack")
     decision_pack = _pack_payload(raw_packs["decision_pack"], "decision_pack")
 
+    normalized_contract_id = (contract_id or "").strip()
+    if normalized_contract_id:
+        def contract_items(
+            payload: dict[str, Any],
+            collection: str,
+            stage: str,
+        ) -> list[dict[str, Any]]:
+            items = payload.get(collection)
+            if not isinstance(items, list):
+                raise ValueError(f"{stage} pack is missing {collection}")
+            selected = [
+                deepcopy(item)
+                for item in items
+                if isinstance(item, Mapping)
+                and str(item.get("contract_id") or "")
+                == normalized_contract_id
+            ]
+            if len(selected) != 1:
+                raise LookupError(
+                    f"{stage} pack does not contain contract "
+                    f"{normalized_contract_id}"
+                )
+            return selected
+
+        finance_pack["contract_ids"] = [normalized_contract_id]
+        finance_pack["packs"] = contract_items(
+            finance_pack,
+            "packs",
+            "Finance",
+        )
+        risk_pack["contract_ids"] = [normalized_contract_id]
+        risk_pack["packs"] = contract_items(risk_pack, "packs", "Risk")
+        decision_pack["decisions"] = contract_items(
+            decision_pack,
+            "decisions",
+            "Decision",
+        )
+        graph_id = graph_id or f"CALC-CONTRACT-{normalized_contract_id}"
+
     return CalculationGraphParser().parse(
         session_id,
         finance_log=_stage_payload(
@@ -151,6 +193,7 @@ def parse_calculation_graph_from_context(
         ),
         risk_log=_stage_payload(session_id, "risk", risk_pack),
         decision_log=_stage_payload(session_id, "decision", decision_pack),
+        graph_id=graph_id,
     )
 
 
@@ -206,7 +249,6 @@ def get_impacted_nodes_from_pack(
         )
 
     seed = seeds[0]
-    nodes_by_id = {node.node_id: node for node in pack.nodes}
     adjacency: dict[str, list[str]] = {}
     for edge in pack.edges:
         if edge.relation_type not in _IMPACT_RELATIONS:
@@ -325,12 +367,86 @@ def write_calculation_graph(
         return repository.write_graph(pack)
 
 
+def write_contract_calculation_graphs(
+    session_id: int,
+    *,
+    settings: Neo4jSettings | None = None,
+) -> dict[str, Any]:
+    """Publish one stable Neo4j graph per contract after all packs exist."""
+
+    context = load_pipeline_context(session_id)
+    if context.risk_pack is None or context.decision_pack is None:
+        raise LookupError(
+            f"Baseline context {session_id} is not complete; graph publication "
+            "requires Finance, Risk and Decision packs"
+        )
+    contract_ids = list(context.finance_pack.contract_ids)
+    if not contract_ids:
+        raise ValueError(f"Baseline context {session_id} has no contracts")
+
+    packs = [
+        parse_calculation_graph_from_context(
+            context,
+            contract_id=contract_id,
+        )
+        for contract_id in contract_ids
+    ]
+    results: list[dict[str, Any]] = []
+    with Neo4jCalculationGraphRepository(
+        settings or Neo4jSettings.from_env()
+    ) as repository:
+        repository.verify_connectivity()
+        repository.ensure_schema()
+        for contract_id, pack in zip(contract_ids, packs, strict=True):
+            result = repository.write_graph(pack)
+            result["contract_id"] = contract_id
+            results.append(result)
+    publication = {
+        "session_id": session_id,
+        "status": "ACTIVE",
+        "graphs": results,
+    }
+    if len(results) == 1:
+        publication.update(results[0])
+    return publication
+
+
+def clear_calculation_graphs(
+    *,
+    settings: Neo4jSettings | None = None,
+) -> dict[str, Any]:
+    """Remove all app-owned calculation graphs from Neo4j."""
+
+    with Neo4jCalculationGraphRepository(
+        settings or Neo4jSettings.from_env()
+    ) as repository:
+        repository.verify_connectivity()
+        deleted = repository.delete_all_graphs()
+    return {"status": "CLEARED", **deleted}
+
+
+def summarize_calculation_graphs(
+    *,
+    settings: Neo4jSettings | None = None,
+) -> dict[str, Any]:
+    """List app-owned graph roots without mutating Neo4j."""
+
+    with Neo4jCalculationGraphRepository(
+        settings or Neo4jSettings.from_env()
+    ) as repository:
+        repository.verify_connectivity()
+        return repository.summarize_graphs()
+
+
 __all__ = [
     "get_impacted_nodes_from_pack",
     "parse_calculation_graph",
     "parse_calculation_graph_from_context",
     "query_calculation_graph",
+    "clear_calculation_graphs",
+    "summarize_calculation_graphs",
     "write_calculation_graph",
+    "write_contract_calculation_graphs",
 ]
 
 
@@ -340,7 +456,7 @@ def _main() -> None:
     parser = argparse.ArgumentParser(
         description="Parse three baseline agent logs into a calculation graph"
     )
-    parser.add_argument("session_id", type=int)
+    parser.add_argument("session_id", type=int, nargs="?")
     parser.add_argument(
         "--write-neo4j",
         action="store_true",
@@ -351,8 +467,26 @@ def _main() -> None:
         action="store_true",
         help="Print the complete CalculationGraphPack instead of a summary",
     )
+    parser.add_argument(
+        "--clear-neo4j",
+        action="store_true",
+        help="Delete all app-owned CalculationGraph/CalculationNode data",
+    )
+    parser.add_argument(
+        "--inspect-neo4j",
+        action="store_true",
+        help="List app-owned calculation graphs without changing them",
+    )
     args = parser.parse_args()
 
+    if args.inspect_neo4j:
+        print(summarize_calculation_graphs())
+        return
+    if args.clear_neo4j:
+        print(clear_calculation_graphs())
+        return
+    if args.session_id is None:
+        parser.error("session_id is required unless --clear-neo4j is used")
     pack = parse_calculation_graph(args.session_id)
     if args.write_neo4j:
         print(write_calculation_graph(args.session_id))

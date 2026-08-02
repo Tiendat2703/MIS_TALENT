@@ -171,6 +171,49 @@ class Neo4jCalculationGraphRepository:
             for statement in statements:
                 session.run(statement).consume()
 
+    def delete_all_graphs(self) -> dict[str, int]:
+        """Delete only calculation-graph roots and nodes managed by this app."""
+
+        def delete(tx: Any) -> dict[str, int]:
+            counts = tx.run(
+                """
+                MATCH (graph:CalculationGraph)
+                OPTIONAL MATCH (graph)-[:CONTAINS]->(node:CalculationNode)
+                RETURN count(DISTINCT graph) AS graphs,
+                       count(DISTINCT node) AS nodes
+                """
+            ).single()
+            graph_count = int(counts["graphs"]) if counts is not None else 0
+            node_count = int(counts["nodes"]) if counts is not None else 0
+            tx.run("MATCH (node:CalculationNode) DETACH DELETE node").consume()
+            tx.run("MATCH (graph:CalculationGraph) DETACH DELETE graph").consume()
+            return {"graphs": graph_count, "nodes": node_count}
+
+        with self.driver.session(database=self.settings.database) as session:
+            return session.execute_write(delete)
+
+    def summarize_graphs(self) -> dict[str, Any]:
+        """Return the exact app-owned graph roots targeted by bulk cleanup."""
+
+        query = """
+            MATCH (graph:CalculationGraph)
+            OPTIONAL MATCH (graph)-[:CONTAINS]->(node:CalculationNode)
+            RETURN graph.graph_id AS graph_id,
+                   graph.baseline_session_id AS baseline_session_id,
+                   graph.status AS status,
+                   count(DISTINCT node) AS nodes
+            ORDER BY graph.graph_id
+        """
+        with self.driver.session(database=self.settings.database) as session:
+            rows = session.execute_read(
+                lambda tx: [record.data() for record in tx.run(query)]
+            )
+        return {
+            "graph_count": len(rows),
+            "node_count": sum(int(row.get("nodes") or 0) for row in rows),
+            "graphs": rows,
+        }
+
     def write_graph(self, pack: CalculationGraphPack) -> dict[str, Any]:
         grouped_edges: dict[CalculationRelationType, list[dict[str, Any]]] = defaultdict(list)
         for edge in pack.edges:

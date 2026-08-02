@@ -218,3 +218,52 @@ def test_neo4j_impact_query_uses_payment_product_relation() -> None:
         "scope_id": "CON-005",
         "changed_key": "contract:CON-005:payment_terms",
     }
+
+
+def test_neo4j_cleanup_only_targets_calculation_graph_labels() -> None:
+    captured: list[str] = []
+
+    class CountRecord(dict):
+        pass
+
+    class CountResult:
+        def single(self):
+            return CountRecord(graphs=3, nodes=17)
+
+    class ConsumeResult:
+        def consume(self):
+            return None
+
+    class FakeTransaction:
+        def run(self, query: str, **_parameters):
+            normalized = " ".join(query.split())
+            captured.append(normalized)
+            if "RETURN count(DISTINCT graph)" in normalized:
+                return CountResult()
+            return ConsumeResult()
+
+    class FakeSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def execute_write(self, callback):
+            return callback(FakeTransaction())
+
+    class FakeDriver:
+        def session(self, *, database: str):
+            assert database == "neo4j"
+            return FakeSession()
+
+    repository = object.__new__(Neo4jCalculationGraphRepository)
+    repository.settings = SimpleNamespace(database="neo4j")
+    repository.driver = FakeDriver()
+
+    result = repository.delete_all_graphs()
+
+    assert result == {"graphs": 3, "nodes": 17}
+    assert any("MATCH (node:CalculationNode) DETACH DELETE node" == q for q in captured)
+    assert any("MATCH (graph:CalculationGraph) DETACH DELETE graph" == q for q in captured)
+    assert all("MATCH (n) DETACH DELETE n" not in q for q in captured)

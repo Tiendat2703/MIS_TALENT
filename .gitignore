@@ -64,3 +64,6 @@ htmlcov/
 
 # Runtime state (HITL StateStore) — khong commit
 data/pending_states/
+
+# Machine-local tool permissions; contains absolute scratchpad paths.
+.claude/settings.local.json

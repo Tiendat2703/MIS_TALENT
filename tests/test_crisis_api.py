@@ -180,9 +180,9 @@ def test_crisis_batch_scenario_endpoint_combines_changes(monkeypatch) -> None:
 def test_calculation_graph_publish_endpoint(monkeypatch) -> None:
     class GraphService:
         @staticmethod
-        def write_calculation_graph(session_id):
+        def write_contract_calculation_graphs(session_id):
             return {
-                "graph_id": f"CALC-RUN-{session_id}",
+                "graph_id": "CALC-CONTRACT-CON-005",
                 "status": "ACTIVE",
                 "nodes": 12,
                 "edges": 15,
@@ -197,7 +197,7 @@ def test_calculation_graph_publish_endpoint(monkeypatch) -> None:
     response = client.post("/runs/82/calculation-graph")
 
     assert response.status_code == 200
-    assert response.json()["graph_id"] == "CALC-RUN-82"
+    assert response.json()["graph_id"] == "CALC-CONTRACT-CON-005"
 
 
 def test_scenario_approval_endpoints_use_scenario_namespace(monkeypatch) -> None:

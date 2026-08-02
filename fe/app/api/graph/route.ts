@@ -40,7 +40,14 @@ const RELATION_TYPES = new Set<CalculationRelationType>([
 
 const GRAPH_QUERY = `
   MATCH (graph:CalculationGraph)
-  WHERE $graph_id IS NULL OR graph.graph_id = $graph_id
+  WHERE ($graph_id IS NULL OR graph.graph_id = $graph_id)
+    AND (
+      $contract_id IS NULL OR EXISTS {
+        MATCH (graph)-[:CONTAINS]->(contract:CalculationNode)
+        WHERE contract.node_type = 'CONTRACT'
+          AND contract.scope_id = $contract_id
+      }
+    )
   WITH graph
   ORDER BY graph.updated_at DESC
   LIMIT 1
@@ -261,12 +268,19 @@ export async function GET(request: Request): Promise<Response> {
 
     try {
       const result = await session.executeRead((transaction) =>
-        transaction.run(GRAPH_QUERY, { graph_id: graphId }),
+        transaction.run(GRAPH_QUERY, {
+          graph_id: graphId,
+          contract_id: requestedContractId,
+        }),
       );
 
       if (result.records.length === 0) {
         return Response.json(
-          { error: "Không tìm thấy calculation graph trong Neo4j." },
+          {
+            error: requestedContractId
+              ? `Chưa có calculation graph cho hợp đồng ${requestedContractId}. Hãy chạy đủ Finance, Risk và Decision trước.`
+              : "Không tìm thấy calculation graph trong Neo4j.",
+          },
           { status: 404 },
         );
       }
@@ -303,10 +317,19 @@ export async function GET(request: Request): Promise<Response> {
         .filter((node) => node.type === "CONTRACT")
         .map((node) => ({ id: node.scopeId, label: node.displayLabel }))
         .sort((left, right) => left.id.localeCompare(right.id));
-      const selectedContractId =
-        contracts.some((contract) => contract.id === requestedContractId)
+      const selectedContractId = requestedContractId
+        ? contracts.some((contract) => contract.id === requestedContractId)
           ? requestedContractId
-          : contracts[0]?.id || null;
+          : null
+        : contracts[0]?.id || null;
+      if (requestedContractId && !selectedContractId) {
+        return Response.json(
+          {
+            error: `Không tìm thấy calculation graph cho hợp đồng ${requestedContractId}. Hãy chạy đủ Finance, Risk và Decision trước.`,
+          },
+          { status: 404 },
+        );
+      }
       const visibleNodes = selectedContractId
         ? allNodes.filter(
             (node) =>

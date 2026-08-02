@@ -153,6 +153,136 @@ def test_context_adapter_accepts_raw_pack_dicts(
     ] == "ORD-007"
 
 
+def test_context_adapter_builds_a_stable_contract_owned_graph(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    context = _context()
+    captured: dict = {}
+
+    def fake_parse(
+        _self,
+        baseline_session_id: int,
+        finance_log: dict,
+        risk_log: dict,
+        decision_log: dict,
+        *,
+        graph_id: str | None = None,
+    ):
+        captured.update(
+            baseline_session_id=baseline_session_id,
+            finance=finance_log["response"],
+            risk=risk_log["response"],
+            decision=decision_log["response"],
+            graph_id=graph_id,
+        )
+        return graph_id
+
+    monkeypatch.setattr(
+        calculation_graph_service.CalculationGraphParser,
+        "parse",
+        fake_parse,
+    )
+
+    result = calculation_graph_service.parse_calculation_graph_from_context(
+        context,
+        contract_id="CON-005",
+    )
+
+    assert result == "CALC-CONTRACT-CON-005"
+    assert captured["baseline_session_id"] == 82
+    assert captured["finance"]["contract_ids"] == ["CON-005"]
+    assert [item["contract_id"] for item in captured["finance"]["packs"]] == [
+        "CON-005"
+    ]
+    assert [item["contract_id"] for item in captured["risk"]["packs"]] == [
+        "CON-005"
+    ]
+    assert [
+        item["contract_id"] for item in captured["decision"]["decisions"]
+    ] == ["CON-005"]
+
+
+def test_contract_graph_rejects_a_contract_outside_the_completed_context() -> None:
+    with pytest.raises(LookupError, match="Finance pack does not contain"):
+        calculation_graph_service.parse_calculation_graph_from_context(
+            _context(),
+            contract_id="CON-999",
+        )
+
+
+def test_writer_publishes_one_stable_graph_per_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    context = SimpleNamespace(
+        session_id=82,
+        finance_pack=SimpleNamespace(contract_ids=["CON-004", "CON-005"]),
+        risk_pack=object(),
+        decision_pack=object(),
+    )
+    parsed_contracts: list[str] = []
+    written_graphs: list[str] = []
+
+    def fake_parse(_context, *, contract_id: str):
+        parsed_contracts.append(contract_id)
+        return SimpleNamespace(graph_id=f"CALC-CONTRACT-{contract_id}")
+
+    class FakeRepository:
+        def __init__(self, _settings):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def verify_connectivity(self):
+            return None
+
+        def ensure_schema(self):
+            return None
+
+        def write_graph(self, pack):
+            written_graphs.append(pack.graph_id)
+            return {
+                "graph_id": pack.graph_id,
+                "status": "ACTIVE",
+                "nodes": 10,
+                "edges": 12,
+            }
+
+    monkeypatch.setattr(
+        calculation_graph_service,
+        "load_pipeline_context",
+        lambda _session_id: context,
+    )
+    monkeypatch.setattr(
+        calculation_graph_service,
+        "parse_calculation_graph_from_context",
+        fake_parse,
+    )
+    monkeypatch.setattr(
+        calculation_graph_service,
+        "Neo4jCalculationGraphRepository",
+        FakeRepository,
+    )
+
+    result = calculation_graph_service.write_contract_calculation_graphs(
+        82,
+        settings=SimpleNamespace(),
+    )
+
+    assert parsed_contracts == ["CON-004", "CON-005"]
+    assert written_graphs == [
+        "CALC-CONTRACT-CON-004",
+        "CALC-CONTRACT-CON-005",
+    ]
+    assert [item["contract_id"] for item in result["graphs"]] == [
+        "CON-004",
+        "CON-005",
+    ]
+
+
 def test_context_adapter_requires_completed_pipeline_packs() -> None:
     context = _context()
     context.decision_pack = None

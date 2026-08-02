@@ -127,6 +127,7 @@ async def start_validated_pipeline_run(
             reference_date=reference,
             scenario=scenario,
             submission=submission,
+            publish_contract_graphs=scenario is None,
         )
 
     task = asyncio.create_task(_runner(), name=f"validated-pipeline-{session_id}")

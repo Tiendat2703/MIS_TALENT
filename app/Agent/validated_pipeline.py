@@ -82,6 +82,7 @@ class ValidatedPipelineResult(StrictModel):
     pending_approvals: list[dict[str, Any]] = Field(default_factory=list)
     validation_reports: list[ValidationReport] = Field(default_factory=list)
     challenge_tickets: list[ChallengeTicket] = Field(default_factory=list)
+    calculation_graphs: list[dict[str, Any]] = Field(default_factory=list)
 
 
 async def _gate(
@@ -513,6 +514,7 @@ async def run_validated_pipeline(
     finance_max_turns: int = 16,
     decision_max_turns: int = 20,
     stage_max_attempts: int = DEFAULT_STAGE_MAX_ATTEMPTS,
+    publish_contract_graphs: bool = False,
 ) -> ValidatedPipelineResult:
     """Run Finance → Risk → Decision, with optional Validator gates."""
     from app.Agent.state_store import get_approval_state, initialize_approval_state
@@ -683,6 +685,41 @@ async def run_validated_pipeline(
         if decision_report is not None and not decision_report.passed:
             return await _emit_blocked(session_id, "decision", reports)
 
+        # Graphs are derived artifacts. Publish them only after all three agent
+        # packs have reached the durable context row and the final validator has
+        # accepted Decision. A failed/partial run must never become a Crisis
+        # baseline graph.
+        graph_publication: dict[str, Any] | None = None
+        if publish_contract_graphs and scenario is None:
+            await event_bus.emit(
+                session_id,
+                {
+                    "type": "calculation_graph_building",
+                    "agent": "Pipeline",
+                    "task": "Dựng calculation graph theo từng hợp đồng",
+                    "status": "running",
+                    "data": {"contract_ids": contract_ids},
+                },
+            )
+            from app.service.calculation_graph_service import (
+                write_contract_calculation_graphs,
+            )
+
+            graph_publication = await asyncio.to_thread(
+                write_contract_calculation_graphs,
+                session_id,
+            )
+            await event_bus.emit(
+                session_id,
+                {
+                    "type": "calculation_graph_published",
+                    "agent": "Pipeline",
+                    "task": "Calculation graph đã sẵn sàng cho Crisis Card",
+                    "status": "running",
+                    "data": graph_publication,
+                },
+            )
+
         # ---- Tất cả cổng PASS → Final Decision Dashboard ----
         state = await get_approval_state(session_id)
         pending = [
@@ -710,6 +747,11 @@ async def run_validated_pipeline(
                     "pending_approvals": pending,
                     "validation_reports": [r.model_dump(mode="json") for r in reports],
                     "validator_skipped": skip_validator,
+                    "calculation_graphs": (
+                        graph_publication.get("graphs", [])
+                        if graph_publication is not None
+                        else []
+                    ),
                 },
             },
         )
@@ -719,6 +761,11 @@ async def run_validated_pipeline(
             decisions=decision_output.decisions,
             pending_approvals=pending,
             validation_reports=reports,
+            calculation_graphs=(
+                graph_publication.get("graphs", [])
+                if graph_publication is not None
+                else []
+            ),
         )
     except asyncio.CancelledError:
         await asyncio.shield(

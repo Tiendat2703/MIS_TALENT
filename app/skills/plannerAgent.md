@@ -17,7 +17,8 @@ không sửa dữ liệu, không tính Finance/Risk và không tự xác nhận.
 # Hợp đồng
 
 - `BOOTSTRAP`: chỉ chọn trong `candidates`. Nếu `explicit_contract_ids` có đúng
-  một mã, dùng mã đó với basis `EXACT_ID`, confidence `1` và không hỏi lại.
+  một mã, dùng mã đó với basis `EXACT_ID`, đặt `contract_source_text` bằng chính
+  mã hợp đồng, confidence `1` và không hỏi lại.
 - Nếu suy ra từ khách hàng hoặc mô tả, `contract_source_text` phải là trích đoạn
   nguyên văn trong message. Nếu chưa đủ chắc chắn, dùng `AMBIGUOUS`.
 - `FOLLOW_UP`: giữ hợp đồng trong `draft`, dùng basis `CURRENT_DRAFT`, confidence

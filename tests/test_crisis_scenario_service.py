@@ -12,6 +12,7 @@ from app.schema.crisis_scenario import (
     CrisisImpactRequest,
     CrisisScenarioCreateRequest,
 )
+from app.schema.crisis_scope import ScopeCrisisChange
 from app.schema.decisionAgent import DecisionBatchOutput, DecisionCardOutput
 from app.schema.finance_crisis import FinanceCrisisChange
 from app.schema.handoff_packs import (
@@ -208,6 +209,39 @@ def _batch_scenario_request(
             ),
         ],
     )
+
+
+def test_scope_only_batch_reaches_all_downstream_context_without_fake_rows() -> None:
+    context = _context_record()
+    scenario = crisis_scenario_service.create_crisis_batch_scenario(
+        CrisisBatchScenarioCreateRequest(
+            scenario_id="CRISIS-SCOPE-001",
+            baseline_session_id=82,
+            graph_id="CALC-RUN-82",
+            scope_changes=[ScopeCrisisChange(
+                change_id="change-1::scope:number_of_provinces",
+                planner_change_id="change-1",
+                contract_id="CON-005",
+                target_metric="number_of_provinces",
+                operation=ChangeOperation.SET,
+                before_value=20,
+                after_value=24,
+                unit="QUANTITY",
+                source_text="Scope expands to 24 provinces",
+                parse_confidence=1,
+            )],
+            input_source="MANUAL_FORM",
+        ),
+        context_record=context,
+        persist=False,
+    )
+
+    assert scenario.input_source == "MANUAL_FORM"
+    assert scenario.scope_outcomes[0].delta == 4
+    assert scenario.finance_pack.baseline_inputs["scope_changes"][0][
+        "after_value"
+    ] == 24
+    assert scenario.changes == []
 
 
 def test_preview_reads_context_and_returns_dependencies_without_calculation() -> None:

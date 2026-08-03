@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import Field, field_validator, model_validator
 
@@ -25,7 +25,14 @@ ContractMatchBasis = Literal[
     "CURRENT_DRAFT",
     "AMBIGUOUS",
 ]
-ChangeCategory = Literal["deadline", "cost", "payment", "finance_condition"]
+ChangeCategory = Literal[
+    "deadline",
+    "cost",
+    "payment",
+    "finance_condition",
+    "scope",
+]
+PlannerInputSource = Literal["PLANNER_AGENT", "MANUAL_FORM"]
 ChangeOperation = Literal[
     "SET",
     "INCREASE_BY",
@@ -43,6 +50,7 @@ ChangeUnit = Literal[
     "SCHEDULE",
     "MONTHS",
     "TEXT",
+    "QUANTITY",
 ]
 ChangeScope = Literal[
     "CONTRACT",
@@ -79,12 +87,39 @@ ConditionField = Literal[
     "eligibility_score",
     "collateral_or_basis",
 ]
+TargetPath = Literal[
+    "contract.end_date",
+    "orders.due_date",
+    "orders.estimated_cost",
+    "cashflow.direct_cost",
+    "contract.payment_terms",
+    "invoice.due_date",
+    "bank_product.annual_rate_or_fee",
+    "bank_product.processing_fee_rate",
+    "bank_product.collateral_ratio",
+    "credit_profile.collateral_or_basis",
+    "scope.number_of_provinces",
+    "scope.number_of_orders",
+]
 _BANK_PRODUCT_FIELDS: frozenset[str] = frozenset(
     ("collateral_ratio", "annual_rate_or_fee", "processing_fee_rate", "minimum_amount")
 )
 _CREDIT_PROFILE_FIELDS: frozenset[str] = frozenset(
     ("requested_amount", "tenor", "eligibility_score", "collateral_or_basis")
 )
+
+
+class PaymentScheduleItem(StrictModel):
+    label: str = Field(min_length=1, max_length=200)
+    percentage: float = Field(gt=0, le=100)
+    due_date: date | None = None
+    due_rule: str | None = Field(default=None, min_length=1, max_length=300)
+
+    @model_validator(mode="after")
+    def validate_due(self) -> "PaymentScheduleItem":
+        if self.due_date is None and not self.due_rule:
+            raise ValueError("payment schedule requires due_date or due_rule")
+        return self
 
 
 class CrisisChange(StrictModel):
@@ -95,9 +130,14 @@ class CrisisChange(StrictModel):
     unit: ChangeUnit
     scope: ChangeScope
     target_record_ids: list[str] = Field(default_factory=list)
+    # Manual input names the exact business field. Legacy Planner drafts may
+    # omit this and continue to use category + scope mapping.
+    target_path: TargetPath | None = None
     # Only finance_condition names an exact commercial column; the other three
     # categories derive their column from category + scope.
     target_field: ConditionField | None = None
+    before_value: str | float | None = None
+    payment_schedule: list[PaymentScheduleItem] = Field(default_factory=list)
     source_text: str = Field(min_length=1, max_length=1_000)
     confidence: float = Field(ge=0, le=1)
 
@@ -146,6 +186,11 @@ class CrisisChange(StrictModel):
                 {"VND", "PERCENT", "PERCENTAGE_POINTS", "MONTHS", "TEXT"},
                 {"BANK_PRODUCT", "CREDIT_PROFILE"},
             ),
+            "scope": (
+                {"SET", "INCREASE_BY", "DECREASE_BY"},
+                {"TEXT", "QUANTITY"},
+                {"CONTRACT"},
+            ),
         }
         operations, units, scopes = allowed[self.category]
         if self.operation not in operations:
@@ -176,6 +221,27 @@ class CrisisChange(StrictModel):
             raise ValueError(
                 "target_record_ids are only valid for specific scopes"
             )
+        allowed_paths: dict[str, set[str]] = {
+            "deadline": {"contract.end_date", "orders.due_date"},
+            "cost": {"orders.estimated_cost", "cashflow.direct_cost"},
+            "payment": {"contract.payment_terms", "invoice.due_date"},
+            "finance_condition": {
+                "bank_product.annual_rate_or_fee",
+                "bank_product.processing_fee_rate",
+                "bank_product.collateral_ratio",
+                "credit_profile.collateral_or_basis",
+            },
+            "scope": {
+                "scope.number_of_provinces",
+                "scope.number_of_orders",
+            },
+        }
+        if self.target_path is not None and self.target_path not in allowed_paths[
+            self.category
+        ]:
+            raise ValueError(
+                f"target_path {self.target_path!r} is invalid for {self.category}"
+            )
         if self.category == "finance_condition":
             if self.target_field is None:
                 raise ValueError(
@@ -204,6 +270,16 @@ class CrisisChange(StrictModel):
             raise ValueError(
                 "target_field is only valid for finance_condition"
             )
+        if self.category == "scope" and self.before_value is None:
+            raise ValueError("scope change requires before_value")
+        if self.payment_schedule:
+            if self.target_path != "contract.payment_terms":
+                raise ValueError(
+                    "payment_schedule only applies to contract.payment_terms"
+                )
+            total = sum(item.percentage for item in self.payment_schedule)
+            if abs(total - 100.0) > 0.001:
+                raise ValueError("payment schedule percentages must total 100")
         return self
 
 
@@ -239,7 +315,7 @@ class PlannerContractPayload(StrictModel):
                 raise ValueError("missing contract selection must include contract_id")
         elif self.contract_match_basis == "AMBIGUOUS":
             raise ValueError("selected contract cannot be AMBIGUOUS")
-        elif self.contract_match_basis != "CURRENT_DRAFT":
+        elif self.contract_match_basis not in {"EXACT_ID", "CURRENT_DRAFT"}:
             if not self.contract_source_text or not self.contract_source_text.strip():
                 raise ValueError("selected contract requires source text")
         return self
@@ -269,6 +345,7 @@ class CrisisPlannerOutput(StrictModel):
     changes: list[CrisisChange] = Field(default_factory=list)
     missing_fields: list[str] = Field(default_factory=list, max_length=8)
     requires_confirmation: bool = False
+    input_source: PlannerInputSource = "PLANNER_AGENT"
 
     @model_validator(mode="after")
     def validate_state(self) -> "CrisisPlannerOutput":
@@ -335,6 +412,11 @@ class PlannerContractBaseline(StrictModel):
     funding_requests: list[PlannerFundingBaseline] = Field(default_factory=list)
     execution_baseline_session_id: int | None = Field(default=None, gt=0)
     execution_baseline_hash: str | None = Field(default=None, min_length=1)
+    checked_baseline_session_id: int | None = Field(default=None, gt=0)
+    checked_baseline_hash: str | None = Field(default=None, min_length=1)
+    # Persist the intake path inside the existing baseline JSONB so both the
+    # Planner and manual form continue to use the original draft table schema.
+    input_source: PlannerInputSource = "PLANNER_AGENT"
 
 
 class CrisisDraft(StrictModel):
@@ -364,6 +446,46 @@ class PlannerChatResponse(StrictModel):
     intent: PlannerIntent
     assistant_message: str = Field(min_length=1, max_length=500)
     draft: CrisisPlannerOutput | None = None
+
+
+class ManualCrisisChangeInput(StrictModel):
+    category: ChangeCategory
+    target_path: TargetPath
+    operation: ChangeOperation
+    value: str | float
+    unit: ChangeUnit
+    scope: ChangeScope
+    target_record_ids: list[str] = Field(default_factory=list)
+    before_value: str | float | None = None
+    baseline_confirmed: bool = False
+    payment_schedule: list[PaymentScheduleItem] = Field(default_factory=list)
+    source_text: str = Field(min_length=1, max_length=1_000)
+
+
+class ManualDraftCheckRequest(StrictModel):
+    contract_id: str = Field(min_length=1, max_length=100)
+    changes: list[ManualCrisisChangeInput] = Field(min_length=1)
+    draft_id: str | None = Field(default=None, min_length=1, max_length=100)
+    expected_version: int | None = Field(default=None, ge=0)
+
+
+class ManualDraftCheckResponse(StrictModel):
+    draft: CrisisPlannerOutput
+    version: int = Field(ge=0)
+    baseline_session_id: int = Field(gt=0)
+    baseline_hash: str = Field(min_length=1)
+
+
+class ManualPlannerOptions(StrictModel):
+    contract: PlannerContractCandidate
+    baseline_session_id: int = Field(gt=0)
+    baseline_hash: str = Field(min_length=1)
+    contract_baseline: PlannerContractBaseline
+    cashflow_months: list[str] = Field(default_factory=list)
+    cashflow_rows: list[dict[str, Any]] = Field(default_factory=list)
+    bank_products: list[dict[str, Any]] = Field(default_factory=list)
+    credit_profiles: list[dict[str, Any]] = Field(default_factory=list)
+    province_count_suggestion: int | None = Field(default=None, ge=0)
 
 
 class PlannerResetResponse(StrictModel):
@@ -416,6 +538,7 @@ class CrisisChangeAuditRecord(StrictModel):
     error_message: str | None = None
     created_at: datetime
     updated_at: datetime
+    input_source: PlannerInputSource = "PLANNER_AGENT"
 
 
 __all__ = [
@@ -431,6 +554,11 @@ __all__ = [
     "CrisisChange",
     "CrisisDraft",
     "CrisisPlannerOutput",
+    "ManualCrisisChangeInput",
+    "ManualDraftCheckRequest",
+    "ManualDraftCheckResponse",
+    "ManualPlannerOptions",
+    "PaymentScheduleItem",
     "PlannerChatRequest",
     "PlannerChatResponse",
     "PlannerExecuteRequest",
@@ -444,8 +572,10 @@ __all__ = [
     "PlannerInvoiceBaseline",
     "PlannerMessageRequest",
     "PlannerIntent",
+    "PlannerInputSource",
     "PlannerOrderBaseline",
     "PlannerResetResponse",
     "PlannerStatus",
     "RoutedPlannerOutput",
+    "TargetPath",
 ]

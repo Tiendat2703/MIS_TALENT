@@ -3,15 +3,25 @@ import type {
   GraphHighlightMatcher,
 } from "@/lib/graph-types";
 
+export type PaymentScheduleItem = {
+  label: string;
+  percentage: number;
+  due_date: string | null;
+  due_rule: string | null;
+};
+
 export type CrisisChange = {
   change_id: string;
-  category: "deadline" | "cost" | "payment" | "finance_condition";
+  category: "deadline" | "cost" | "payment" | "finance_condition" | "scope";
   operation: string;
   value: string | number;
   unit: string;
   scope: string;
   target_record_ids: string[];
+  target_path: string | null;
   target_field: string | null;
+  before_value: string | number | null;
+  payment_schedule: PaymentScheduleItem[];
   source_text: string;
   confidence: number;
 };
@@ -26,6 +36,39 @@ export const CATEGORY_LABELS: Record<CrisisChange["category"], string> = {
   cost: "Chi phí",
   payment: "Thanh toán",
   finance_condition: "Điều kiện tài trợ",
+  scope: "Phạm vi",
+};
+
+export const CRISIS_TEMPLATE_METADATA: Record<CrisisChange["category"], {
+  affectedAgent: string;
+  dashboardUpdate: string;
+  teamAction: string;
+}> = {
+  deadline: {
+    affectedAgent: "Risk & Compliance Agent",
+    dashboardUpdate: "Delivery risk, penalty exposure",
+    teamAction: "Recalculate risk and approval condition",
+  },
+  cost: {
+    affectedAgent: "Data & Finance Agent",
+    dashboardUpdate: "Funding gap, gross margin",
+    teamAction: "Recalculate cashflow and margin",
+  },
+  payment: {
+    affectedAgent: "Data & Finance Agent",
+    dashboardUpdate: "Projected closing cash",
+    teamAction: "Update cashflow scenario",
+  },
+  finance_condition: {
+    affectedAgent: "Decision & Partner Agent",
+    dashboardUpdate: "Recommended partner/option",
+    teamAction: "Re-rank options and Decision Card",
+  },
+  scope: {
+    affectedAgent: "All core agents",
+    dashboardUpdate: "Risk level and final decision",
+    teamAction: "Create before/after decision diff",
+  },
 };
 
 export const OPERATION_LABELS: Record<string, string> = {
@@ -57,6 +100,7 @@ export const UNIT_LABELS: Record<string, string> = {
   SCHEDULE: "",
   MONTHS: "tháng",
   TEXT: "",
+  QUANTITY: "",
 };
 
 export const CONDITION_FIELD_LABELS: Record<string, string> = {
@@ -71,6 +115,26 @@ export const CONDITION_FIELD_LABELS: Record<string, string> = {
 };
 
 export function getAffectedFields(change: CrisisChange): AffectedField[] {
+  if (change.target_path) {
+    const labels: Record<string, string> = {
+      "contract.end_date": "Ngày kết thúc hợp đồng",
+      "orders.due_date": "Ngày đến hạn của đơn hàng",
+      "orders.estimated_cost": "Chi phí ước tính của đơn hàng",
+      "cashflow.direct_cost": "Chi phí trực tiếp theo tháng",
+      "contract.payment_terms": "Điều khoản/lịch thanh toán",
+      "invoice.due_date": "Ngày đến hạn hóa đơn",
+      "bank_product.annual_rate_or_fee": "Lãi suất hoặc phí năm",
+      "bank_product.processing_fee_rate": "Phí xử lý",
+      "bank_product.collateral_ratio": "Tỷ lệ tài sản bảo đảm",
+      "credit_profile.collateral_or_basis": "Cơ sở bảo đảm",
+      "scope.number_of_provinces": "Số tỉnh trong phạm vi",
+      "scope.number_of_orders": "Số đơn hàng trong phạm vi",
+    };
+    return [{
+      path: change.target_path,
+      label: labels[change.target_path] ?? change.target_path,
+    }];
+  }
   switch (change.category) {
     case "deadline":
       return change.scope === "CONTRACT"
@@ -108,6 +172,8 @@ export function getAffectedFields(change: CrisisChange): AffectedField[] {
         label: CONDITION_FIELD_LABELS[field] ?? field,
       }];
     }
+    case "scope":
+      return [{ path: "scope", label: "Phạm vi hợp đồng" }];
   }
 }
 
@@ -116,6 +182,21 @@ export function formatChangeValue(change: CrisisChange): string {
     ? new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 2 }).format(change.value)
     : change.value;
   const unit = UNIT_LABELS[change.unit] ?? change.unit;
+  if (
+    change.category === "scope" &&
+    change.before_value != null &&
+    typeof change.before_value === "number" &&
+    typeof change.value === "number" &&
+    ["INCREASE_BY", "DECREASE_BY"].includes(change.operation)
+  ) {
+    const after = change.operation === "INCREASE_BY"
+      ? change.before_value + change.value
+      : change.before_value - change.value;
+    return `${change.before_value} → ${after} (${change.operation === "INCREASE_BY" ? "+" : "-"}${change.value})`;
+  }
+  if (change.before_value != null) {
+    return `${change.before_value} → ${value}${unit === "%" ? unit : unit ? ` ${unit}` : ""}`;
+  }
   return `${OPERATION_LABELS[change.operation] ?? change.operation} ${value}${unit === "%" ? unit : ` ${unit}`}`.trim();
 }
 
@@ -297,6 +378,8 @@ function resolveTarget(
           "node riêng; thay đổi rơi vào quyết định cuối.",
       };
     }
+    case "scope":
+      return null;
   }
 }
 

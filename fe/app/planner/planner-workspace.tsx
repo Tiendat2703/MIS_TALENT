@@ -17,6 +17,7 @@ import { useRouter } from "next/navigation";
 import { FormEvent, KeyboardEvent, useEffect, useMemo, useState } from "react";
 
 import { GraphExplorer } from "@/app/graph/graph-explorer";
+import { ManualCrisisForm, type ManualPlannerOutput } from "./manual-crisis-form";
 import { API_REQUEST_HEADERS, apiUrl } from "@/lib/api";
 import {
   createPlannerSessionId,
@@ -109,6 +110,8 @@ export function PlannerWorkspace() {
   const [submitting, setSubmitting] = useState(false);
   const [redirecting, setRedirecting] = useState(false);
   const [error, setError] = useState("");
+  const [inputMode, setInputMode] = useState<"planner" | "manual">("planner");
+  const [manualResetKey, setManualResetKey] = useState(0);
 
   // Restoring is asynchronous, so the first paint is the empty state either
   // way; this only keeps the composer from looking ready before it is.
@@ -202,6 +205,7 @@ export function PlannerWorkspace() {
   // Written on every change so a reload lands on the latest turn, not the one
   // that happened to precede a navigation.
   useEffect(() => {
+    if (inputMode !== "planner") return;
     if (!sessionId) return;
     if (!draft && messages.length === 0) return;
     upsertPlannerSession({
@@ -213,7 +217,7 @@ export function PlannerWorkspace() {
       updatedAt: new Date().toISOString(),
       messages,
     });
-  }, [sessionId, draft, messages]);
+  }, [inputMode, sessionId, draft, messages]);
 
   const isConfirmed = draft?.status === "CONFIRMED";
   const canConfirm = Boolean(
@@ -364,6 +368,15 @@ export function PlannerWorkspace() {
     setMessages([]);
     setInput("");
     setError("");
+    setManualResetKey((current) => current + 1);
+  };
+
+  const selectInputMode = (mode: "planner" | "manual") => {
+    if (mode === inputMode || submitting || restoring || redirecting) return;
+    if (draft || messages.length > 0) startNewSession();
+    setInputMode(mode);
+    setHistoryOpen(false);
+    setError("");
   };
 
   /** Reopen an archived session with its transcript, mapping and graph. */
@@ -419,11 +432,14 @@ export function PlannerWorkspace() {
                   Crisis Planner
                 </p>
                 <h1 className="mt-2 text-2xl font-semibold tracking-tight sm:text-3xl">
-                  Mô tả khủng hoảng, kiểm tra rồi xác nhận
+                  {inputMode === "planner"
+                    ? "Mô tả khủng hoảng, kiểm tra rồi xác nhận"
+                    : "Nhập trực tiếp các thay đổi từ Crisis Card"}
                 </h1>
                 <p className="mt-2 max-w-2xl text-sm leading-6 text-[var(--fin-muted)]">
-                  Mô tả hợp đồng bằng mã, tên khách hàng hoặc nội dung nghiệp vụ. Planner sẽ
-                  tự nhận diện và lập mapping; chưa cập nhật dữ liệu hoặc chạy pipeline.
+                  {inputMode === "planner"
+                    ? "Mô tả hợp đồng bằng mã, tên khách hàng hoặc nội dung nghiệp vụ. Planner sẽ tự nhận diện và lập mapping; chưa cập nhật dữ liệu hoặc chạy pipeline."
+                    : "Chọn hợp đồng và trường bị ảnh hưởng mà không qua bước Planner; Finance–Risk–Decision phía sau được giữ nguyên."}
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -458,7 +474,7 @@ export function PlannerWorkspace() {
                   </button>
                 )}
 
-                {(draft || messages.length > 0) && (
+                {(inputMode === "manual" || draft || messages.length > 0) && (
                   <button
                     type="button"
                     onClick={startNewSession}
@@ -505,8 +521,46 @@ export function PlannerWorkspace() {
                 </ul>
               </div>
             )}
+
+            <div className="mt-5 inline-flex rounded-xl border border-[var(--fin-soft-border)] bg-[var(--fin-surface-raised)] p-1">
+              <button
+                type="button"
+                onClick={() => selectInputMode("planner")}
+                disabled={submitting || restoring || redirecting}
+                className={`rounded-lg px-4 py-2 text-sm font-medium transition disabled:opacity-50 ${
+                  inputMode === "planner"
+                    ? "bg-emerald-500 text-emerald-950"
+                    : "text-[var(--fin-muted)] hover:text-emerald-400"
+                }`}
+              >
+                Nhập bằng Planner
+              </button>
+              <button
+                type="button"
+                onClick={() => selectInputMode("manual")}
+                disabled={submitting || restoring || redirecting}
+                className={`rounded-lg px-4 py-2 text-sm font-medium transition disabled:opacity-50 ${
+                  inputMode === "manual"
+                    ? "bg-emerald-500 text-emerald-950"
+                    : "text-[var(--fin-muted)] hover:text-emerald-400"
+                }`}
+              >
+                Nhập thủ công
+              </button>
+            </div>
           </div>
 
+          {inputMode === "manual" ? (
+            <ManualCrisisForm
+              key={manualResetKey}
+              confirming={submitting || redirecting}
+              onChecked={(manualDraft: ManualPlannerOutput) => {
+                setDraft(manualDraft);
+                setError("");
+              }}
+              onConfirm={() => void confirmDraft()}
+            />
+          ) : (
           <div className="flex min-h-[420px] flex-col">
             <div className="flex-1 space-y-4 overflow-y-auto px-5 py-6 sm:px-7">
               {messages.length === 0 && restoring ? (
@@ -602,6 +656,7 @@ export function PlannerWorkspace() {
               </p>
             </form>
           </div>
+          )}
         </div>
 
         <aside className="self-start rounded-3xl border border-[var(--fin-border)] bg-[var(--fin-surface)] p-5 shadow-2xl shadow-black/20 sm:p-6 lg:sticky lg:top-28">
@@ -611,7 +666,10 @@ export function PlannerWorkspace() {
                 Mapping đề xuất
               </p>
               <p className="mt-2 font-mono text-sm text-[var(--fin-muted)]">
-                {draft?.contract_id ?? "Hợp đồng sẽ được nhận diện từ nội dung chat"}
+                {draft?.contract_id
+                  ?? (inputMode === "planner"
+                    ? "Hợp đồng sẽ được nhận diện từ nội dung chat"
+                    : "Chọn hợp đồng trong form thủ công")}
               </p>
             </div>
             {draft && (
@@ -742,7 +800,7 @@ export function PlannerWorkspace() {
               Bản đồ tính toán
             </p>
             <h2 className="mt-2 text-xl font-semibold tracking-tight sm:text-2xl">
-              Crisis Card chạm vào đâu trong graph
+              Những trường bị ảnh hưởng từ Crisis Card
             </h2>
             <p className="mt-2 max-w-2xl text-sm leading-6 text-[var(--fin-muted)]">
               {graphContractId

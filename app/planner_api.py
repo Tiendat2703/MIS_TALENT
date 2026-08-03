@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import asyncio
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Response, status
@@ -18,6 +19,10 @@ from app.schema.plannerAgent import (
     PlannerMessageRequest,
     PlannerResetResponse,
     PlannerScenarioExecutionResult,
+    ManualDraftCheckRequest,
+    ManualDraftCheckResponse,
+    ManualPlannerOptions,
+    PlannerContractCandidate,
 )
 from app.schema.planner_trace import PlannerScenarioTrace
 
@@ -87,6 +92,49 @@ async def create_draft(payload: CreatePlannerDraftRequest) -> CrisisPlannerOutpu
     service = _planner_service()
     try:
         return await service.create_planner_draft(payload.message)
+    except Exception as exc:
+        _raise_service_error(service, exc)
+        raise
+
+
+@router.get("/manual/contracts", response_model=list[PlannerContractCandidate])
+async def manual_contracts() -> list[PlannerContractCandidate]:
+    service = _planner_service()
+    try:
+        return await asyncio.to_thread(
+            service.load_planner_contract_candidates
+        )
+    except Exception as exc:
+        _raise_service_error(service, exc)
+        raise
+
+
+@router.get(
+    "/manual/contracts/{contract_id}/options",
+    response_model=ManualPlannerOptions,
+)
+async def manual_options(contract_id: str) -> ManualPlannerOptions:
+    service = _planner_service()
+    try:
+        return await asyncio.to_thread(
+            service.get_manual_planner_options,
+            contract_id,
+        )
+    except Exception as exc:
+        _raise_service_error(service, exc)
+        raise
+
+
+@router.post(
+    "/manual/drafts/check",
+    response_model=ManualDraftCheckResponse,
+)
+async def manual_check(
+    payload: ManualDraftCheckRequest,
+) -> ManualDraftCheckResponse:
+    service = _planner_service()
+    try:
+        return await service.check_manual_planner_draft(payload)
     except Exception as exc:
         _raise_service_error(service, exc)
         raise
@@ -203,8 +251,6 @@ async def read_scenario_trace(scenario_id: str) -> PlannerScenarioTrace:
     Finance's SDK agent is never called by a Crisis run, so this is how the UI
     shows which recalculation the graph actually required.
     """
-
-    import asyncio
 
     service = _planner_service()
     try:

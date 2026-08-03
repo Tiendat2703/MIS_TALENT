@@ -275,6 +275,19 @@ def _ready_output(
     )
 
 
+def test_exact_contract_id_allows_missing_model_source_text() -> None:
+    payload = PlannerContractPayload(
+        contract_id="CON-004",
+        contract_match_basis="EXACT_ID",
+        contract_source_text=None,
+        contract_confidence=1,
+        changes=[_change("cost")],
+        missing_fields=[],
+    )
+
+    assert payload.contract_id == "CON-004"
+
+
 def _baseline(contract_id: str = "CON-025") -> PlannerContractBaseline:
     return PlannerContractBaseline(
         contract_id=contract_id,

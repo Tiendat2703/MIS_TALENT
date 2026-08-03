@@ -29,6 +29,7 @@ class PlannerStoreConflictError(RuntimeError):
 
 
 def _row_to_draft(row: dict[str, Any]) -> CrisisDraft:
+    baseline = PlannerContractBaseline.model_validate(row["baseline"])
     output = CrisisPlannerOutput(
         draft_id=str(row["draft_id"]),
         contract_id=str(row["contract_id"]),
@@ -37,10 +38,11 @@ def _row_to_draft(row: dict[str, Any]) -> CrisisDraft:
         changes=row["changes"],
         missing_fields=row["missing_fields"],
         requires_confirmation=bool(row["requires_confirmation"]),
+        input_source=baseline.input_source,
     )
     return CrisisDraft(
         output=output,
-        baseline=PlannerContractBaseline.model_validate(row["baseline"]),
+        baseline=baseline,
         version=int(row["version"]),
         created_at=row["created_at"],
         updated_at=row["updated_at"],

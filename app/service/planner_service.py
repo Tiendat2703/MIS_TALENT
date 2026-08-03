@@ -23,6 +23,9 @@ from app.schema.plannerAgent import (
     PlannerChatResponse,
     PlannerContractCandidate,
     PlannerScenarioExecutionResult,
+    ManualDraftCheckRequest,
+    ManualDraftCheckResponse,
+    ManualPlannerOptions,
 )
 from app.service.credit_profile import load_contract_credit_profiles
 from app.service.planner.baseline import load_contract_baseline
@@ -253,6 +256,30 @@ async def process_planner_message(
     return response.draft
 
 
+def get_manual_planner_options(contract_id: str) -> ManualPlannerOptions:
+    from app.service.planner.manual import build_manual_options
+
+    return build_manual_options(
+        contract_id,
+        candidates=load_planner_contract_candidates(),
+        baseline_loader=load_planner_baseline,
+        baseline_session_resolver=resolve_planner_baseline_session_id,
+    )
+
+
+async def check_manual_planner_draft(
+    payload: ManualDraftCheckRequest,
+) -> ManualDraftCheckResponse:
+    from app.service.planner.manual import check_manual_draft
+
+    return await check_manual_draft(
+        payload,
+        candidates=load_planner_contract_candidates(),
+        baseline_loader=load_planner_baseline,
+        baseline_session_resolver=resolve_planner_baseline_session_id,
+    )
+
+
 async def confirm_planner_draft(
     draft_id: str,
     *,
@@ -290,6 +317,13 @@ async def confirm_planner_draft(
         draft,
         baseline_session_id=baseline_session_id,
     )
+    if current.input_source == "MANUAL_FORM":
+        checked_session_id = draft.baseline.checked_baseline_session_id
+        checked_hash = draft.baseline.checked_baseline_hash
+        if checked_session_id != baseline_session_id or checked_hash != baseline_hash:
+            raise PlannerDraftConflictError(
+                "Finance baseline changed after manual check; check the form again"
+            )
     bound_baseline = draft.baseline.model_copy(
         update={
             "execution_baseline_session_id": baseline_session_id,
@@ -308,6 +342,7 @@ async def confirm_planner_draft(
         changes=current.changes,
         missing_fields=[],
         requires_confirmation=False,
+        input_source=current.input_source,
     )
     await workflow.save_output(
         confirmed,
@@ -373,6 +408,8 @@ __all__ = [
     "execute_planner_draft",
     "get_cached_planner_contract_catalog",
     "get_planner_draft",
+    "get_manual_planner_options",
+    "check_manual_planner_draft",
     "load_planner_baseline",
     "load_planner_contract_candidates",
     "process_planner_chat",

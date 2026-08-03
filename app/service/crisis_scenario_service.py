@@ -23,6 +23,7 @@ from app.database.crisis_scenario_store import (
     save_crisis_scenario,
 )
 from app.schema.crisis_condition import CrisisConditionOutcome
+from app.schema.crisis_scope import ScopeCrisisOutcome
 from app.schema.crisis_scenario import (
     CrisisBatchScenarioCreateRequest,
     CrisisBatchScenarioEnvelope,
@@ -506,6 +507,7 @@ def create_crisis_batch_scenario(
             "baseline_hash does not match the selected Finance baseline"
         )
     condition_outcomes: list[CrisisConditionOutcome] = []
+    scope_outcomes: list[ScopeCrisisOutcome] = []
     if request.condition_changes:
         sections = resolve_condition_sections(
             baseline_inputs,
@@ -540,6 +542,47 @@ def create_crisis_batch_scenario(
                     outcome.model_dump(mode="json")
                     for outcome in condition_outcomes
                 ],
+            },
+        )
+    if request.scope_changes:
+        for change in request.scope_changes:
+            if change.contract_id not in record.finance_pack.contract_ids:
+                raise ValueError(
+                    "scope change contract is outside the selected baseline"
+                )
+            before = change.before_value
+            after = change.after_value
+            delta = (
+                float(after) - float(before)
+                if change.unit == "QUANTITY"
+                else None
+            )
+            scope_outcomes.append(
+                ScopeCrisisOutcome(
+                    change_id=change.change_id,
+                    planner_change_id=change.planner_change_id,
+                    contract_id=change.contract_id,
+                    target_metric=change.target_metric,
+                    before_value=before,
+                    after_value=after,
+                    delta=delta,
+                )
+            )
+        # This is scenario context, not organizer master data. Keeping it in
+        # baseline_inputs makes the before/after fact available to every
+        # downstream agent without inventing province or order rows.
+        baseline_inputs["scope_changes"] = [
+            outcome.model_dump(mode="json") for outcome in scope_outcomes
+        ]
+        _append_trace(
+            execution_steps,
+            stage="APPLY_SCOPE_CHANGES",
+            component="app.service.crisis_scenario_service",
+            details={
+                "change_count": len(request.scope_changes),
+                "outcomes": baseline_inputs["scope_changes"],
+                "financial_rows_created": False,
+                "risk_rule_added": False,
             },
         )
     _append_trace(
@@ -753,10 +796,13 @@ def create_crisis_batch_scenario(
         baseline_session_id=request.baseline_session_id,
         graph_id=request.graph_id,
         created_at=datetime.now(UTC),
+        input_source=request.input_source,
         baseline_metadata=baseline_metadata,
         changes=request.changes,
         condition_changes=request.condition_changes,
         condition_outcomes=condition_outcomes,
+        scope_changes=request.scope_changes,
+        scope_outcomes=scope_outcomes,
         graph_impact=graph_impact,
         finance_result=finance_result,
         calculators_run=finance_result.calculators_run,

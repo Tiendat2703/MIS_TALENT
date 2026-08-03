@@ -9,6 +9,7 @@ from typing import Any
 from app.schema.calculation_graph import ChangeOperation, CrisisField
 from app.schema.crisis_condition import CrisisConditionChange
 from app.schema.crisis_scenario import CrisisBatchScenarioCreateRequest
+from app.schema.crisis_scope import ScopeCrisisChange
 from app.schema.finance_crisis import (
     FinanceCrisisChange,
 )
@@ -600,6 +601,53 @@ def _condition_change(change: CrisisChange) -> CrisisConditionChange:
     )
 
 
+def _scope_change(
+    change: CrisisChange,
+    *,
+    contract_id: str,
+) -> ScopeCrisisChange:
+    if change.target_path not in {
+        "scope.number_of_provinces",
+        "scope.number_of_orders",
+    }:
+        raise ValueError(f"{change.change_id} requires a scope target_path")
+    if change.before_value is None:
+        raise ValueError(f"{change.change_id} requires a scope before_value")
+    before: str | float = change.before_value
+    after: str | float = change.value
+    operation = ChangeOperation.SET
+    if change.unit == "QUANTITY":
+        before_number = _number(before, change_id=change.change_id)
+        value_number = _number(change.value, change_id=change.change_id)
+        if change.operation == "SET":
+            after = value_number
+        elif change.operation == "INCREASE_BY":
+            after = before_number + value_number
+            operation = ChangeOperation.ADD
+        elif change.operation == "DECREASE_BY":
+            after = before_number - value_number
+            operation = ChangeOperation.SUBTRACT
+        if float(after) < 0:
+            raise ValueError(f"{change.change_id} scope result cannot be negative")
+        before = before_number
+    elif change.operation != "SET":
+        raise ValueError("text scope changes only support SET")
+    if after == before:
+        raise ValueError(f"{change.change_id} does not change scope")
+    return ScopeCrisisChange(
+        change_id=f"{change.change_id}::scope:{change.target_path.rsplit('.', 1)[-1]}",
+        planner_change_id=change.change_id,
+        contract_id=contract_id,
+        target_metric=change.target_path.rsplit(".", 1)[-1],
+        operation=operation,
+        before_value=before,
+        after_value=after,
+        unit=change.unit,
+        source_text=change.source_text,
+        parse_confidence=change.confidence,
+    )
+
+
 def build_planner_crisis_request(
     draft: CrisisDraft,
     *,
@@ -619,6 +667,7 @@ def build_planner_crisis_request(
 
     resolved: list[FinanceCrisisChange] = []
     conditions: list[CrisisConditionChange] = []
+    scope_changes: list[ScopeCrisisChange] = []
     for change in draft.output.changes:
         if change.category == "cost":
             resolved.extend(
@@ -644,10 +693,14 @@ def build_planner_crisis_request(
                     finance_pack=finance_pack,
                 )
             )
-        else:
+        elif change.category == "finance_condition":
             conditions.append(_condition_change(change))
+        else:
+            scope_changes.append(
+                _scope_change(change, contract_id=contract_id)
+            )
 
-    if not resolved and not conditions:
+    if not resolved and not conditions and not scope_changes:
         raise ValueError("confirmed Planner draft has no supported changes")
     return CrisisBatchScenarioCreateRequest(
         scenario_id=scenario_id,
@@ -655,6 +708,7 @@ def build_planner_crisis_request(
         graph_id=graph_id,
         changes=resolved,
         condition_changes=conditions,
+        scope_changes=scope_changes,
         allow_stacked_cost_effects=(
             sum(
                 item.crisis_field == CrisisField.COST
@@ -665,6 +719,7 @@ def build_planner_crisis_request(
         draft_id=draft.output.draft_id,
         draft_version=draft.version,
         baseline_hash=baseline_hash,
+        input_source=draft.output.input_source,
     )
 
 

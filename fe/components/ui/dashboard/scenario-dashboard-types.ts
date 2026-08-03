@@ -38,6 +38,7 @@ export type CrisisChangeAudit = {
   after_value?: unknown;
   source_text?: string;
   execution_status?: string;
+  input_source?: "PLANNER_AGENT" | "MANUAL_FORM";
 };
 
 /** The exact bank precheck a state would need, derived from its Decision and

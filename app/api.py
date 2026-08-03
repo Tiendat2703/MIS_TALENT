@@ -345,7 +345,8 @@ def _build_scenario_comparison(scenario_id: str) -> dict:
 
         finance_result = payload.get("finance_result")
         if not isinstance(finance_result, dict):
-            return []
+            finance_result = {}
+        input_source = payload.get("input_source", "PLANNER_AGENT")
 
         # The applied result carries before/after; the request list carries how
         # it was asked for. Join them so the audit shows both.
@@ -372,6 +373,7 @@ def _build_scenario_comparison(scenario_id: str) -> dict:
                 "requested_value": ask.get("value"),
                 "before_value": item.get("baseline_before"),
                 "after_value": item.get("scenario_after", item.get("change_after")),
+                "input_source": input_source,
             })
 
         # finance_condition lines move Decision terms without touching a
@@ -399,6 +401,31 @@ def _build_scenario_comparison(scenario_id: str) -> dict:
                 "requested_value": meta.get("value"),
                 "before_value": item.get("before_value"),
                 "after_value": item.get("after_value"),
+                "input_source": input_source,
+            })
+        scope_meta = {
+            str(item.get("change_id")): item
+            for item in payload.get("scope_changes") or []
+            if isinstance(item, dict)
+        }
+        for item in payload.get("scope_outcomes") or []:
+            if not isinstance(item, dict):
+                continue
+            meta = scope_meta.get(str(item.get("change_id"))) or {}
+            rows.append({
+                "scenario_id": scenario_id,
+                "crisis_field": "scope_change",
+                "business_field": item.get("target_metric"),
+                "target_column": item.get("target_metric"),
+                "target_table": "scope",
+                "target_record_id": item.get("contract_id"),
+                "operation": meta.get("operation"),
+                "unit": meta.get("unit"),
+                "source_text": meta.get("source_text"),
+                "requested_value": meta.get("after_value"),
+                "before_value": item.get("before_value"),
+                "after_value": item.get("after_value"),
+                "input_source": input_source,
             })
         return rows
 

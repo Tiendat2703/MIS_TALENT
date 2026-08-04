@@ -312,10 +312,11 @@ async def test_a_rejected_report_is_repaired_on_the_second_try(
 
 
 @pytest.mark.asyncio
-async def test_two_rejected_reports_block_the_stage_instead_of_killing_the_run(
+async def test_two_rejected_reports_leave_the_stage_unverified(
     monkeypatch,
     tmp_path,
 ) -> None:
+    """No verdict means no gate — never a crash, and never an assumed PASS."""
     from agents.exceptions import ModelBehaviorError
 
     from app.Agent import validatorAgent
@@ -341,15 +342,74 @@ async def test_two_rejected_reports_block_the_stage_instead_of_killing_the_run(
         ),
     )
 
-    # A blocked stage, not a crash — and never an assumed PASS.
-    assert report.verdict == "NEED_CLARIFICATION"
-    assert not report.passed
-    assert report.validated_agent == "Risk_Agent"
-    assert [ticket.ticket_id for ticket in report.challenge_tickets] == ["QC-78-risk-01"]
-    assert "PASS verdict must not carry" in report.challenge_tickets[0].evidence
-    types = [event["type"] for event in bus.get_snapshot(78)["events"]]
-    assert types.count("validation_report_invalid") == 2
-    assert types[-1] == "validation_challenge"
+    assert report is None
+    events = bus.get_snapshot(78)["events"]
+    assert [event["type"] for event in events].count("validation_report_invalid") == 2
+    skipped = events[-1]
+    assert skipped["type"] == "validation_skipped"
+    assert skipped["data"]["reason"] == "invalid_report"
+    assert skipped["data"]["qc_verdict_missing"] is True
+    assert "PASS verdict must not carry" in skipped["data"]["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_crashed_validator_skips_its_gate_and_lets_the_run_continue(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    """Session 149 lost a finished Finance pack to a validator fault.
+
+    Whatever breaks inside the validator — the model, the network, the evidence
+    tool — the remaining agents must still get to run. The gate goes unverified and
+    says so in the log; it does not end the run.
+    """
+    from app.Agent import validatorAgent
+
+    bus = AgentEventBus(log_dir=tmp_path)
+    monkeypatch.setattr(validated_pipeline, "event_bus", bus)
+    monkeypatch.setattr(validatorAgent, "event_bus", bus)
+    reports: list[ValidationReport] = []
+    stage_calls: list[int] = []
+
+    async def exploding_validate_stage(*_args, **_kwargs):
+        raise RuntimeError("Connection reset by peer")
+
+    async def run_stage(attempt, feedback):
+        stage_calls.append(attempt)
+        return {"attempt": attempt}
+
+    monkeypatch.setattr(
+        validated_pipeline, "validate_stage", exploding_validate_stage
+    )
+    context = AppContext(
+        document_id="BATCH-80",
+        original_input="{}",
+        run_id=80,
+        contract_ids=["CON-005"],
+    )
+
+    output, report = await validated_pipeline._run_stage_with_rework(
+        80,
+        "finance",
+        context,
+        reports,
+        run_stage,
+        max_attempts=3,
+    )
+
+    # None is what every call site already reads as "no gate here, keep going".
+    assert report is None
+    assert output == {"attempt": 1}
+    assert stage_calls == [1], "a validator fault must not rerun the stage"
+    assert reports == [], "a stage with no verdict must not fake a report"
+    skipped = [
+        event
+        for event in bus.get_snapshot(80)["events"]
+        if event["type"] == "validation_skipped"
+    ]
+    assert len(skipped) == 1
+    assert skipped[0]["data"]["reason"] == "validator_crashed"
+    assert "Connection reset by peer" in skipped[0]["data"]["error"]
 
 
 def test_the_prompt_reserves_challenge_tickets_for_failed_items() -> None:

@@ -35,7 +35,11 @@ from app.Agent.financeAgent import build_finance_agent
 from app.Agent.hooks import AppContext
 from app.Agent.pipeline import _persist_available_stage_logs
 from app.Agent.risk_compliance_agent import main as run_risk_stage
-from app.Agent.validatorAgent import persist_validator_reports, validate_stage
+from app.Agent.validatorAgent import (
+    emit_validator_unavailable,
+    persist_validator_reports,
+    validate_stage,
+)
 from app.database.context_store import (
     allocate_session_id,
     load_pipeline_context,
@@ -95,16 +99,41 @@ async def _gate(
     context: AppContext,
     reports: list[ValidationReport],
     attempt: int,
-) -> ValidationReport:
-    """Chạy validator cho một stage, tích lũy + persist report, trả report."""
-    report = await validate_stage(
-        session_id,
-        stage,
-        context=context,
-        attempt=attempt,
-    )
+) -> ValidationReport | None:
+    """Chạy validator cho một stage, tích lũy + persist report, trả report.
+
+    Trả ``None`` khi validator không cho được verdict. Cổng QC hỏng không được kéo
+    theo cả lượt chạy: phiên 149 chết ở đây và mất trắng, dù Finance đã persist pack
+    xong và Risk với Decision vẫn chạy được. Bỏ trống cổng rồi đi tiếp là mất một
+    lớp kiểm soát; dừng đột ngột là mất toàn bộ kết quả. Cái mất ít hơn được chọn,
+    và luôn có sự kiện ``validation_skipped`` ghi rõ stage nào chưa qua QC.
+    """
+    try:
+        report = await validate_stage(
+            session_id,
+            stage,
+            context=context,
+            attempt=attempt,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"[:1500]
+        print(f"[pipeline] validator crashed on {stage}: {error}; skipping the gate")
+        await emit_validator_unavailable(
+            session_id, stage, attempt, "validator_crashed", error
+        )
+        return None
+    if report is None:
+        return None
+
     reports.append(report)
-    await asyncio.to_thread(persist_validator_reports, session_id, reports)
+    try:
+        await asyncio.to_thread(persist_validator_reports, session_id, reports)
+    except Exception as exc:
+        # Report đã có trong bộ nhớ và trong event log; không persist được là lỗi
+        # lưu trữ, không phải lý do huỷ một verdict hợp lệ.
+        print(f"[pipeline] could not persist validator reports: {exc}")
     return report
 
 
@@ -176,8 +205,13 @@ async def _run_stage_with_rework(
     ],
     *,
     max_attempts: int,
-) -> tuple[Any, ValidationReport]:
-    """Run one stage until PASS or the bounded rework budget is exhausted."""
+) -> tuple[Any, ValidationReport | None]:
+    """Run one stage until PASS or the bounded rework budget is exhausted.
+
+    A ``None`` report means the validator could not judge this stage. There is
+    nothing to rework and nothing to block on, so the stage is left unverified and
+    the caller carries on with the next agent.
+    """
     if max_attempts < 1:
         raise ValueError("max_attempts must be at least 1")
 
@@ -229,6 +263,8 @@ async def _run_stage_with_rework(
             reports,
             attempt,
         )
+        if report is None:
+            return output, None
         if report.passed:
             if attempt > 1:
                 await event_bus.emit(

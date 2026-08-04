@@ -23,13 +23,7 @@ from typing import Any
 from app.Agent.bus import event_bus
 from app.Agent.hooks import AppContext
 from app.Agent.prompt_loader import load_prompt
-from app.schema.validatorAgent import (
-    STAGE_AGENT,
-    ChallengeTicket,
-    ChecklistItemResult,
-    Stage,
-    ValidationReport,
-)
+from app.schema.validatorAgent import STAGE_AGENT, Stage, ValidationReport
 
 PROMPT_PATH = Path(__file__).resolve().parents[1] / "skills" / "validatorAgent.md"
 AGENT_NAME = "Validator_Agent"
@@ -130,60 +124,38 @@ _REPAIR_INSTRUCTION = (
 )
 
 
-def _unverified_report(
+async def emit_validator_unavailable(
     session_id: int,
     stage: Stage,
     attempt: int,
+    reason: str,
     error: str,
-) -> ValidationReport:
-    """Báo cáo thay thế khi validator không trả nổi một report hợp lệ.
+) -> None:
+    """Ghi vào audit trail rằng cổng QC của stage này bị bỏ trống, kèm lý do.
 
-    Phiên 149 chết vì validator ghi mười ticket "Đạt" kèm verdict PASS, schema từ
-    chối, và ngoại lệ đó thoát lên tận pipeline. Cổng QC được phép chặn, nhưng không
-    được làm sập cả lượt chạy: nhập liệu và pack của ba agent vẫn còn nguyên. Ở đây
-    ta chặn stage với NEED_CLARIFICATION và nói thẳng lỗi, thay vì giả vờ PASS.
+    Đây là đường thoát duy nhất khi validator không cho được verdict. Không suy ra
+    PASS và cũng không chặn: `None` thay cho report nghĩa là stage này chạy mà chưa
+    có QC, và pipeline đi tiếp để ba agent còn lại làm hết việc.
     """
-    return ValidationReport(
-        session_id=session_id,
-        stage=stage,
-        attempt=attempt,
-        validated_agent=STAGE_AGENT[stage],
-        verdict="NEED_CLARIFICATION",
-        checklist_results=[
-            ChecklistItemResult(
-                item_id="QC-00",
-                description="Validator trả được ValidationReport hợp lệ.",
-                category="PROCESS",
-                passed=False,
-                evidence=error,
-                note="Sinh bởi orchestrator, không phải phán quyết của validator.",
-            )
-        ],
-        challenge_tickets=[
-            ChallengeTicket(
-                ticket_id=f"QC-{session_id}-{stage}-01",
-                stage=stage,
-                target_agent=STAGE_AGENT[stage],
-                category="PROCESS",
-                checklist_item="Báo cáo QC hợp lệ",
-                severity="HIGH",
-                verdict="NEED_CLARIFICATION",
-                finding=(
-                    "Validator không trả được ValidationReport hợp lệ sau hai lần, "
-                    f"nên chưa có kết luận QC nào cho stage {stage}."
-                ),
-                evidence=error,
-                required_action=(
-                    f"Chạy lại QC cho stage {stage}. Pack của {STAGE_AGENT[stage]} vẫn "
-                    "còn trong context nên không cần chạy lại agent. Nếu lỗi lặp lại, "
-                    "kiểm prompt và schema của validator."
-                ),
-            )
-        ],
-        summary=(
-            f"Chưa kết luận được QC cho stage {stage}: validator trả báo cáo sai "
-            "schema hai lần. Chặn tại đây để người kiểm tra, không suy ra PASS."
-        ),
+    await event_bus.emit(
+        session_id,
+        {
+            "type": "validation_skipped",
+            "agent": "Pipeline",
+            "target_agent": AGENT_NAME,
+            "task": (
+                f"Bỏ qua Validator cho stage {stage}: validator không cho được verdict"
+            ),
+            "status": "warning",
+            "data": {
+                "stage": stage,
+                "attempt": attempt,
+                "reason": reason,
+                "error": error,
+                "validator_skipped": True,
+                "qc_verdict_missing": True,
+            },
+        },
     )
 
 
@@ -194,7 +166,7 @@ async def validate_stage(
     context: AppContext | None = None,
     max_turns: int = 6,
     attempt: int = 1,
-) -> ValidationReport:
+) -> ValidationReport | None:
     """Chạy Validate Agent cho đúng một stage và trả về ValidationReport (gate)."""
     from agents import Runner
     from agents.exceptions import ModelBehaviorError
@@ -278,7 +250,14 @@ async def validate_stage(
             payload["repair_instruction"] = _REPAIR_INSTRUCTION.format(error=last_error)
 
     if report is None:
-        report = _unverified_report(session_id, stage, attempt, last_error)
+        await emit_validator_unavailable(
+            session_id,
+            stage,
+            attempt,
+            "invalid_report",
+            last_error,
+        )
+        return None
 
     await event_bus.emit(
         session_id,
@@ -309,6 +288,8 @@ async def _main() -> None:
     session_id = int(sys.argv[1])
     stage = sys.argv[2]
     report = await validate_stage(session_id, stage)  # type: ignore[arg-type]
+    if report is None:
+        raise SystemExit(f"Validator could not judge stage {stage} for {session_id}")
     persist_validator_reports(session_id, [report])
     print(report.model_dump_json(indent=2))
 
@@ -316,6 +297,7 @@ async def _main() -> None:
 __all__ = [
     "AGENT_NAME",
     "build_validator_agent",
+    "emit_validator_unavailable",
     "get_validator_agent",
     "persist_validator_reports",
     "validate_stage",

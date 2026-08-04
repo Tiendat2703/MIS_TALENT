@@ -76,6 +76,14 @@ validator verdict is not `PASS`, the event log records `validation_challenge` an
 the run ends in `run_review` at that stage with the challenge tickets attached for
 a human to read. The next stage never starts.
 
+A verdict blocks; a broken validator does not. If the validator returns a report
+the schema rejects, it is shown the error and asked once more. If it raises at all —
+model, network, evidence tool — or if the second report is also malformed, the gate
+is left unverified: the event log records `validation_skipped` with the reason and
+error, and the pipeline runs the remaining agents through to the dashboard. Losing
+one QC gate beats losing a finished run, and no stage is ever assumed to have
+passed. Look for `qc_verdict_missing` in the log to see which gate was empty.
+
 The rework loop is kept but switched off by default. Pass
 `stage_max_attempts > 1` to `run_validated_pipeline` and a rejected pack is sent
 back to the agent that produced it through `validation_feedback`, together with

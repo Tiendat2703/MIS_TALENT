@@ -71,13 +71,16 @@ Finance -> Validate(finance) -> Risk -> Validate(risk)
         -> Decision -> Validate(decision) -> Dashboard
 ```
 
-When a validator verdict is not `PASS`, the event log records
-`validation_challenge` and `stage_rework_requested`. The challenge tickets are
-sent back to the agent that produced the rejected pack through
-`validation_feedback`; that agent reruns and the validator checks only the latest
-attempt. Each stage has three attempts by default. The next stage never starts
-until the current one passes; after the budget is exhausted, the run ends in
-`run_review` at the blocked stage.
+Each stage gets one attempt by default (`DEFAULT_STAGE_MAX_ATTEMPTS = 1`). When a
+validator verdict is not `PASS`, the event log records `validation_challenge` and
+the run ends in `run_review` at that stage with the challenge tickets attached for
+a human to read. The next stage never starts.
+
+The rework loop is kept but switched off by default. Pass
+`stage_max_attempts > 1` to `run_validated_pipeline` and a rejected pack is sent
+back to the agent that produced it through `validation_feedback`, together with
+`stage_rework_requested`; that agent reruns and the validator checks only the
+latest attempt. After the budget is exhausted the run blocks exactly as above.
 
 Business packs do not travel in handoff tool arguments. Finance inserts one
 `FinanceBatchPack` into `context.finance_pack`; Risk reads it by id and updates

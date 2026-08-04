@@ -65,7 +65,11 @@ _BLOCK_STATUS: dict[str, PipelineStatus] = {
     "decision": "BLOCKED_AT_DECISION",
 }
 
-DEFAULT_STAGE_MAX_ATTEMPTS = 3
+# Một lượt chấm cho mỗi stage. Verdict khác PASS là chặn pipeline ngay tại cổng đó,
+# đúng cơ chế ba cổng một chiều: phiếu phản biện là báo cáo cho người đọc, không
+# quay lại agent. Vòng làm lại vẫn còn nguyên trong _run_stage_with_rework; truyền
+# stage_max_attempts > 1 là bật lại mà không phải sửa mã.
+DEFAULT_STAGE_MAX_ATTEMPTS = 1
 _STAGE_AGENT = {
     "finance": "Finance_Agent",
     "risk": "Risk_Agent",

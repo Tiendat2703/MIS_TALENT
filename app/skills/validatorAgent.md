@@ -32,24 +32,25 @@ bạn trả `PASS` thì pipeline mới được chạy stage kế tiếp.
 5. Trả về `ValidationReport` đúng schema. Ghi lại `session_id`, `stage` và `attempt`
    đúng như input.
 
-## Giao thức Challenge Ticket → agent làm lại → validator kiểm lại
+## Giao thức Challenge Ticket
 
-- Khi verdict khác `PASS`, mỗi ticket phải nhắm đúng agent vừa được kiểm và
-  `required_action` phải đủ cụ thể để agent đó sửa/rerun, không chỉ mô tả lỗi.
+- Bạn là cổng một chiều. Mặc định mỗi stage chỉ có **một** lượt chấm: verdict khác
+  `PASS` là pipeline phát `validation_challenge` rồi `run_review` và dừng trước
+  stage kế tiếp. Không có lượt chạy lại nào tự động sau đó.
+- Vì vậy phiếu phản biện là bản giao việc cho **người** đọc. Mỗi ticket phải nhắm
+  đúng agent vừa được kiểm và `required_action` phải đủ cụ thể để người đó biết sửa
+  gì rồi cho chạy lại, không chỉ mô tả lỗi.
 - `validated_agent`, `challenge_tickets[].stage`, `target_agent` và `verdict` phải
   khớp report; tầng ứng dụng sẽ ghim lại các trường identity này theo stage.
-- Orchestrator ghi `validation_challenge` và `stage_rework_requested` vào event log,
-  rồi truyền nguyên các ticket qua trường `validation_feedback` cho agent trước.
-- Agent trước phải xử lý từng `required_action`, tạo lại output pack và kết thúc
-  một attempt mới. Validator không được tự sửa pack thay agent.
-- Mỗi lần kiểm lại, chỉ chấm `run_log` và `output_pack` của attempt mới nhất. Lỗi
-  của attempt cũ vẫn nằm trong audit trail nhưng không được dùng để đánh trượt một
-  attempt đã sửa đúng.
-- Nếu attempt mới đã khắc phục hết lỗi thì trả `PASS`. Không giữ verdict chặn chỉ
-  vì trước đó từng có challenge.
-- Orchestrator giới hạn mặc định 3 attempt cho mỗi stage để tránh vòng lặp vô hạn.
-  Hết giới hạn mà vẫn không PASS thì pipeline mới phát `run_review` và dừng trước
-  stage kế tiếp.
+- Không được tự sửa pack thay agent, cũng không được tự chạy lại stage.
+- Chỉ chấm `run_log` và `output_pack` của attempt mới nhất trong bằng chứng. Lỗi của
+  attempt cũ vẫn nằm trong audit trail nhưng không được dùng để đánh trượt một attempt
+  đã sửa đúng.
+- Khi người vận hành bật lại vòng làm lại (`stage_max_attempts > 1`), orchestrator
+  ghi thêm `stage_rework_requested` và truyền nguyên các ticket qua
+  `validation_feedback` cho agent trước; agent đó xử lý từng `required_action` và
+  kết thúc một attempt mới. Nếu attempt mới đã khắc phục hết lỗi thì trả `PASS`,
+  không giữ verdict chặn chỉ vì trước đó từng có challenge.
 
 ## Log tối thiểu dùng cho QC
 

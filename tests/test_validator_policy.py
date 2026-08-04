@@ -149,6 +149,69 @@ async def test_stage_rework_sends_tickets_back_then_revalidates(
     assert events[-1]["type"] == "stage_rework_completed"
 
 
+def test_both_pipelines_default_to_a_single_gated_attempt() -> None:
+    """The gate is one-way by default: a non-PASS verdict blocks, it never reruns.
+
+    The rework loop stays in the code for whoever wants it, but a run started from
+    the API must behave like the three-gate pipeline it is documented to be, so the
+    wiring — not just the constant — is what this pins.
+    """
+    import inspect
+
+    assert validated_pipeline.DEFAULT_STAGE_MAX_ATTEMPTS == 1
+    for pipeline in (
+        validated_pipeline.run_validated_pipeline,
+        validated_pipeline.run_validated_downstream_pipeline,
+    ):
+        parameter = inspect.signature(pipeline).parameters["stage_max_attempts"]
+        assert parameter.default == 1
+
+
+@pytest.mark.asyncio
+async def test_default_budget_blocks_at_the_first_failed_verdict(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    bus = AgentEventBus(log_dir=tmp_path)
+    monkeypatch.setattr(validated_pipeline, "event_bus", bus)
+    reports: list[ValidationReport] = []
+    stage_calls: list[int] = []
+
+    async def fake_gate(session_id, stage, context, report_list, attempt):
+        report = _validation_report("REWORK_REQUIRED", attempt)
+        report_list.append(report)
+        return report
+
+    async def run_stage(attempt, feedback):
+        stage_calls.append(attempt)
+        return {"attempt": attempt}
+
+    monkeypatch.setattr(validated_pipeline, "_gate", fake_gate)
+    context = AppContext(
+        document_id="BATCH-79",
+        original_input="{}",
+        run_id=79,
+        contract_ids=["CON-004"],
+    )
+
+    _, report = await validated_pipeline._run_stage_with_rework(
+        79,
+        "finance",
+        context,
+        reports,
+        run_stage,
+        max_attempts=validated_pipeline.DEFAULT_STAGE_MAX_ATTEMPTS,
+    )
+
+    assert not report.passed
+    assert stage_calls == [1]
+    event_types = [event["type"] for event in bus.get_snapshot(79)["events"]]
+    assert "stage_rework_requested" not in event_types
+    assert "stage_rework_completed" not in event_types
+    # The tickets still reach the caller, which turns them into one run_review.
+    assert [ticket.ticket_id for ticket in report.challenge_tickets] == ["FIN-1-01"]
+
+
 @pytest.mark.asyncio
 async def test_stage_skip_runs_once_without_calling_validator(
     monkeypatch,

@@ -7,7 +7,8 @@ import threading
 import time
 from pathlib import Path
 
-ROOT_DIR = Path(__file__).resolve().parents[1]
+APP_DIR = Path(__file__).resolve().parent
+ROOT_DIR = APP_DIR.parent
 
 
 def _wait_port(host: str, port: int, timeout: float = 15.0) -> bool:
@@ -25,17 +26,24 @@ def main() -> None:
     try:
         from dotenv import load_dotenv
 
-        load_dotenv(ROOT_DIR / ".env")
+        # Same precedence as app/Agent/config.py: shell variables win, then the
+        # project-local app/.env, then the workspace .env. Loading only the
+        # workspace file made a token stored in app/.env invisible here.
+        load_dotenv(APP_DIR / ".env", override=False)
+        load_dotenv(ROOT_DIR / ".env", override=False)
     except ImportError:
         pass
 
-    port = int(os.environ.get("PORT", "8080"))
+    port = int(os.environ.get("PORT", "8081"))
     token = os.environ.get("NGROK_AUTHTOKEN", "").strip()
     if not token:
+        searched = " hoặc ".join(
+            str(path / ".env") for path in (APP_DIR, ROOT_DIR)
+        )
         sys.exit(
             "Thiếu NGROK_AUTHTOKEN.\n"
             "  Lấy token: https://dashboard.ngrok.com/get-started/your-authtoken\n"
-            "  Thêm NGROK_AUTHTOKEN=<token> vào file .env"
+            f"  Thêm NGROK_AUTHTOKEN=<token> vào {searched}"
         )
 
     from pyngrok import conf, ngrok

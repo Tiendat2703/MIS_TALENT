@@ -11,6 +11,8 @@ from typing import Any, Callable, Literal
 from agents import function_tool
 
 from app.schema.handoff_packs import (
+    DELIVERY_ON_TIME_ASSUMPTION,
+    PENALTY_RATE_ONE_OFF_ASSUMPTION,
     FinanceFeaturePack,
     MaskedDataSummary,
     ProposedAlert,
@@ -20,11 +22,13 @@ from app.schema.handoff_packs import (
     RiskPackSummary,
     RuleEvaluation,
     Severity,
+    StatedAssumption,
 )
 from app.schema.risk_db_models import BankTransaction, OrderRecord, RiskRule
 from app.tools.RiskAgent.GetRiskControls import (
     get_alerts_impl,
     get_data_classes_impl,
+    get_late_delivery_penalty_rate_impl,
     get_risk_rules_impl,
     load_risk_source_evidence_impl,
 )
@@ -102,6 +106,9 @@ class _MetricEvidence:
     observed_metrics: dict[str, Any] = field(default_factory=dict)
     configuration_error: bool = False
     message: str = ""
+    # Assumptions this metric had to make to produce a value at all. They travel
+    # with the evidence so the pack can list exactly what its numbers rest on.
+    assumptions: list[StatedAssumption] = field(default_factory=list)
 
 
 def _masked_record_ids(
@@ -154,6 +161,35 @@ def _portfolio_metric(
     )
 
 
+def _recomputed_margin_rate(
+    details: dict[str, Any],
+    contract_finance: dict[str, Any],
+) -> float | None:
+    """The contract margin recalculated from current order revenue and cost.
+
+    ``contract_margin`` and ``order_allocation`` carry the same figure by
+    construction, but packs do not always ship both, so each is tried in turn
+    and a pack that carries neither simply yields ``None``.
+    """
+    def read(container: Any, *path: str) -> Any:
+        for key in path:
+            if not isinstance(container, dict):
+                return None
+            container = container.get(key)
+        return container
+
+    candidates = (
+        read(details, "contract_margin", "margin_pct"),
+        read(contract_finance, "order_allocation", "allocated_order_margin_rate"),
+        read(details, "order_allocation", "allocated_order_margin_rate"),
+    )
+    for candidate in candidates:
+        if isinstance(candidate, bool) or not isinstance(candidate, (int, float)):
+            continue
+        return float(candidate)
+    return None
+
+
 def _margin_metric(
     finance_pack: FinanceFeaturePack,
     metric: str,
@@ -176,8 +212,37 @@ def _margin_metric(
         or {}
     )
     if metric == "gross_margin":
-        # RR-003's workbook mapping is the contract baseline stored in
-        # 04_CONTRACTS.gross_margin, not allocated-order or actual margin.
+        # RR-003 asks whether the margin the company will actually earn sits
+        # below target. 04_CONTRACTS.gross_margin is the rate agreed at signing:
+        # a cost_change Crisis Card never moves it, so reading it alone would
+        # leave the rule reporting the same number while the recalculated margin
+        # collapses. Prefer the recomputed order margin and keep the agreed rate
+        # beside it, so the evaluation shows the move rather than hiding it.
+        recomputed = _recomputed_margin_rate(details, contract_finance)
+        if recomputed is not None:
+            agreed = contract_economics.get("expected_gross_margin_rate")
+            return _MetricEvidence(
+                value=recomputed,
+                sources=["06_ORDERS"],
+                paths=["finance_details.contract_margin.margin_pct"],
+                scope="CONTRACT_RECALCULATED",
+                record_ids=[
+                    record
+                    for record in finance_pack.source_record_ids
+                    if str(record).upper().startswith("ORD-")
+                ] or [finance_pack.contract_id],
+                observed_metrics={
+                    "recalculated_gross_margin_rate": recomputed,
+                    "expected_gross_margin_rate": agreed,
+                },
+                message=(
+                    "Resolved as the margin recalculated from current order "
+                    "revenue and cost, which is what a cost change moves. The "
+                    "rate agreed in 04_CONTRACTS is reported alongside it."
+                ),
+            )
+        # No order covers this contract yet, so the agreed rate is the only
+        # margin evidence that exists.
         metric = "expected_gross_margin_rate"
     if metric == "expected_gross_margin_rate":
         value = contract_economics.get("expected_gross_margin_rate")
@@ -273,17 +338,78 @@ def _transaction_risk_metric(
     )
 
 
-def _delivery_delay_metric(
-    orders: list[OrderRecord],
-    reference_date: date | None,
-) -> _MetricEvidence:
-    unfinished = {
-        "planned",
-        "pending",
-        "pending approval",
-        "in progress",
-        "at risk",
-    }
+def _collect_assumptions(
+    evaluations: list[RuleEvaluation],
+) -> list[StatedAssumption]:
+    """De-duplicate the assumptions the run actually relied on, in first-seen order."""
+    collected: dict[str, StatedAssumption] = {}
+    for evaluation in evaluations:
+        for assumption in evaluation.assumptions:
+            collected.setdefault(assumption.assumption_id, assumption)
+    return list(collected.values())
+
+
+def _penalty_base(
+    finance_pack: FinanceFeaturePack,
+    source_evidence: dict[str, Any],
+) -> tuple[float | None, str]:
+    """Value the penalty applies to, and the path that value came from.
+
+    A penalty clause bites on what was delivered late. When the Crisis Card moved
+    the contract's own end date the whole engagement is late, so the base is the
+    contract value. When it moved specific orders only those orders are late, and
+    charging the full contract would overstate the exposure — for CON-004 that is
+    4,2 tỷ instead of ORD-005's 1,6 tỷ. Falls back to the contract value only
+    when the scenario did not record which records slipped.
+    """
+    scope = getattr(finance_pack, "delivery_slip_scope", None)
+    record_ids = list(getattr(finance_pack, "delivery_slip_record_ids", []) or [])
+    if scope == "ORDER" and record_ids:
+        wanted = set(record_ids)
+        revenue = sum(
+            float(order.order_revenue)
+            for order in source_evidence.get("orders", [])
+            if order.order_id in wanted and order.order_revenue is not None
+        )
+        if revenue > 0:
+            return revenue, "06_ORDERS.order_revenue"
+    value = finance_pack.contract_value
+    return (
+        float(value) if value is not None else None,
+        "04_CONTRACTS.contract_value",
+    )
+
+
+def _penalty_exposure(
+    finance_pack: FinanceFeaturePack,
+    source_evidence: dict[str, Any],
+) -> tuple[float, str] | None:
+    """Price an announced delivery slip using the organizer's penalty rate.
+
+    02_OPC_PROFILE gives the rate but defines neither the base nor a time unit,
+    so the caller publishes ``PENALTY_RATE_ONE_OFF`` alongside the figure.
+    """
+    rate = source_evidence.get("late_delivery_penalty_rate")
+    if rate is None:
+        rate = get_late_delivery_penalty_rate_impl()
+    base, base_path = _penalty_base(finance_pack, source_evidence)
+    if rate is None or base is None:
+        return None
+    exposure = round(float(rate) * base, 2)
+    return (exposure, base_path) if exposure > 0 else None
+
+
+def _delivery_delay_metric(orders: list[OrderRecord]) -> _MetricEvidence:
+    """Return the baseline delivery delay: zero, under a stated assumption.
+
+    The rule is about penalty exposure, which arises from delivering later than
+    committed. 06_ORDERS records no actual delivery date, so a delay that already
+    happened is not observable. The only alternative — counting how far an open
+    order is past due *as of today* — measures a different quantity and drifts
+    with the wall clock: the same contract reads 0 days on 2026-08-03 and 82 days
+    on 2026-11-20 without any datum changing. A Crisis Card announces the slip,
+    and that announced value is handled by the caller before this fallback.
+    """
     if not orders:
         return _MetricEvidence(
             sources=["06_ORDERS"],
@@ -292,46 +418,18 @@ def _delivery_delay_metric(
             missing_fields=["contract_orders"],
             message="No order/progress row exists for this contract in 06_ORDERS.",
         )
-    if reference_date is None:
-        return _MetricEvidence(
-            sources=["06_ORDERS"],
-            paths=["06_ORDERS.due_date", "06_ORDERS.status"],
-            scope="CONTRACT_ORDERS",
-            record_ids=[item.order_id for item in orders],
-            missing_fields=["reference_date"],
-            message=(
-                "06_ORDERS provides due_date and status, but the governed data "
-                "does not provide a reference_date for calculating "
-                "delivery_delay_days. Runtime/generated timestamps are not "
-                "valid business evidence."
-            ),
-        )
-    delayed = [
-        (item, (reference_date - item.due_date).days)
-        for item in orders
-        if item.due_date is not None
-        and str(item.status or "").strip().casefold() in unfinished
-        and item.due_date < reference_date
-    ]
-    if delayed:
-        order, days = max(delayed, key=lambda item: item[1])
-        return _MetricEvidence(
-            value=days,
-            sources=["06_ORDERS"],
-            paths=["06_ORDERS.due_date", "06_ORDERS.status"],
-            scope="MAX_OPEN_ORDER_DELAY",
-            record_ids=[order.order_id],
-            message=(
-                f"Derived from due_date and unfinished status as of {reference_date.isoformat()}."
-            ),
-        )
     return _MetricEvidence(
         value=0,
         sources=["06_ORDERS"],
-        paths=["06_ORDERS.due_date", "06_ORDERS.status"],
-        scope="MAX_OPEN_ORDER_DELAY",
+        paths=["06_ORDERS.due_date"],
+        scope="ON_TIME_DELIVERY_ASSUMPTION",
         record_ids=[item.order_id for item in orders],
-        message=f"No unfinished order was overdue as of {reference_date.isoformat()}.",
+        message=(
+            "06_ORDERS records no actual delivery date, so the baseline assumes "
+            "every order meets its committed due date and the delay is 0. Any "
+            "delay comes only from an announced Crisis Card fact."
+        ),
+        assumptions=[DELIVERY_ON_TIME_ASSUMPTION],
     )
 
 
@@ -411,28 +509,60 @@ def _resolve_metric(
             ),
         )
     if metric == "delivery_delay_days":
-        # A Crisis Card announces a slip against the committed date. The
-        # derivation below only measures how far an order is past due *today*,
-        # so a future push-back reads 0 and a 10-day delay produces no delivery
-        # risk. When the scenario recorded the slip, that is the governed value
-        # the rule is about; baseline runs leave it null and fall through.
+        # A Crisis Card announces a slip against the committed date, which is
+        # what a late-delivery penalty is actually about. Baseline runs have no
+        # announced slip and fall through to the on-time assumption below.
         announced = getattr(finance_pack, "delivery_delay_days", None)
         if announced is not None:
+            priced = _penalty_exposure(finance_pack, source_evidence)
+            slipped = list(
+                getattr(finance_pack, "delivery_slip_record_ids", []) or []
+            ) or [finance_pack.contract_id]
+            # Name the column the Crisis Card actually moved. A contract end date
+            # lives in 04_CONTRACTS, so citing 06_ORDERS.due_date for it sends an
+            # auditor to a sheet where nothing changed.
+            moved_path = (
+                "04_CONTRACTS.end_date"
+                if getattr(finance_pack, "delivery_slip_scope", None) == "CONTRACT"
+                else "06_ORDERS.due_date"
+            )
+            moved_sheet = moved_path.split(".", 1)[0]
             return _MetricEvidence(
                 value=announced,
-                sources=["06_ORDERS"],
-                paths=["06_ORDERS.due_date"],
+                sources=(
+                    [moved_sheet, "02_OPC_PROFILE"] if priced else [moved_sheet]
+                ),
+                paths=(
+                    [
+                        moved_path,
+                        "02_OPC_PROFILE.late_delivery_penalty_rate",
+                        priced[1],
+                    ]
+                    if priced
+                    else [moved_path]
+                ),
                 scope="ANNOUNCED_DELIVERY_SLIP",
-                record_ids=[finance_pack.contract_id],
+                record_ids=slipped,
+                observed_metrics=(
+                    {"late_delivery_penalty_exposure": priced[0]} if priced else {}
+                ),
                 message=(
                     "Derived as the scenario's delivery date minus the baseline "
                     "commitment."
                 ),
+                # The announced slip is measured *from* the committed date, so
+                # calling it the total delay still rests on the order having
+                # been on schedule beforehand — 06_ORDERS records no actual
+                # delivery date either way. An order already running five days
+                # late would really be fifteen, not ten. The on-time assumption
+                # is therefore load-bearing here too, not only at baseline.
+                assumptions=(
+                    [DELIVERY_ON_TIME_ASSUMPTION, PENALTY_RATE_ONE_OFF_ASSUMPTION]
+                    if priced
+                    else [DELIVERY_ON_TIME_ASSUMPTION]
+                ),
             )
-        return _delivery_delay_metric(
-            source_evidence.get("orders", []),
-            source_evidence.get("reference_date"),
-        )
+        return _delivery_delay_metric(source_evidence.get("orders", []))
     details = finance_pack.finance_details or {}
     contract_finance = details.get("contract_finance") or {}
     execution = (
@@ -664,6 +794,7 @@ def _evaluate_finance_rule(
                 masker,
                 observed_evidence.observed_metrics,
             ),
+            assumptions=list(observed_evidence.assumptions),
             comparison_operator=comparison_operator,
             comparison_value=masked_target,
             message=observed_evidence.message,
@@ -689,6 +820,7 @@ def _evaluate_finance_rule(
                 masker,
                 observed_evidence.observed_metrics,
             ),
+            assumptions=list(observed_evidence.assumptions),
             comparison_operator=comparison_operator,
             comparison_value=masked_target,
             message="The observed and comparison values are not comparable.",
@@ -737,6 +869,7 @@ def _evaluate_finance_rule(
             masker,
             observed_evidence.observed_metrics,
         ),
+        assumptions=list(observed_evidence.assumptions),
         comparison_operator=comparison_operator,
         comparison_value=masked_target,
         message=(
@@ -1008,6 +1141,7 @@ def build_risk_pack_impl(
         manual_evidence_review_required=manual_evidence_review_required,
         human_approval_required=triggered_rule_approval_required,
         masked_data=masked_data,
+        assumptions=_collect_assumptions(evaluations),
         summary=summary,
         handoff_summary=(
             f"Risk assessment {risk_assessment_status}; "

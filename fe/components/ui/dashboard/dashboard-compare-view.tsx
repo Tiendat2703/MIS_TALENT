@@ -6,8 +6,10 @@ import {
   formatMetricValue,
   metricDelta,
 } from "./scenario-dashboard-adapters";
+import { ScenarioAnalysisPanel } from "./scenario-analysis-panel";
 import {
   ApprovalMethodMismatch,
+  AssumptionTransition,
   BankGateScenarioNote,
   CashflowChart,
   ScenarioSymbolicApproval,
@@ -34,6 +36,7 @@ export function DashboardCompareView({
   decisionInfoSlot,
   decisionActionsSlot,
   unavailableMessage,
+  runId,
 }: {
   before: ScenarioDashboardModel;
   after: ScenarioDashboardModel;
@@ -45,6 +48,8 @@ export function DashboardCompareView({
   decisionInfoSlot?: ReactNode;
   decisionActionsSlot?: ReactNode;
   unavailableMessage?: string | null;
+  /** Session the compared packs belong to; the analysis is fetched against it. */
+  runId?: number | null;
 }) {
   if (!before.available || !after.available) {
     return (
@@ -86,6 +91,9 @@ export function DashboardCompareView({
           tone="after"
           precheckSlot={scenarioBankGate ?? <BankGateScenarioNote approval={approvalChange} />}
         /></section>
+      {/* Immediately above the two Decision Cards: it states what those two
+          recommendations rest on, so it should be read just before them. */}
+      <AssumptionTransition before={before.risk} after={after.risk} />
       <section className="grid gap-4 xl:grid-cols-2">
         <DecisionCard
           decision={before.decision}
@@ -94,6 +102,7 @@ export function DashboardCompareView({
           identitySlot={decisionIdentitySlot}
           infoSlot={decisionInfoSlot}
           actionsSlot={decisionActionsSlot}
+          showAssumptions={false}
         />
         <DecisionCard
           decision={after.decision}
@@ -104,8 +113,13 @@ export function DashboardCompareView({
           identitySlot={decisionIdentitySlot}
           infoSlot={decisionInfoSlot}
           actionsSlot={<ScenarioSymbolicApproval key={after.contractId} />}
+          showAssumptions={false}
         />
       </section>
+      {/* Directly under the two Decision Cards and as wide as both, because it
+          explains the difference between them. Compare view only: there is no
+          before and after to reason about anywhere else. */}
+      <ScenarioAnalysisPanel runId={runId ?? null} contractId={after.contractId} />
       <section className="rounded-xl border border-[var(--fin-soft-border)] bg-[var(--fin-surface)] p-4 sm:p-5">
         <div className="flex items-center gap-2 text-emerald-300"><GitCompareArrows className="size-4" /><p className="text-[10px] font-semibold uppercase tracking-[0.11em]">Field-level audit</p></div>
         {changes.length ? (

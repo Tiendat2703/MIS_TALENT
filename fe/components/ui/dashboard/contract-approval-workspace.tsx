@@ -346,7 +346,20 @@ async function fetchJson<T>(path: string, signal: AbortSignal): Promise<T> {
     cache: "no-store",
     headers: API_REQUEST_HEADERS,
   });
-  if (!response.ok) throw new Error(`API returned ${response.status}`);
+  if (!response.ok) {
+    // Keep the server's own explanation. Callers branch on it — a comparison
+    // request before any Crisis Card is a normal empty state, not an error, and
+    // only FastAPI's `detail` can tell the two apart.
+    const detail = await response
+      .json()
+      .then((body: unknown) => (
+        body && typeof body === "object" && typeof (body as { detail?: unknown }).detail === "string"
+          ? (body as { detail: string }).detail
+          : null
+      ))
+      .catch(() => null);
+    throw new Error(detail ?? `API returned ${response.status}`);
+  }
   return response.json() as Promise<T>;
 }
 
@@ -2307,6 +2320,7 @@ export function ContractApprovalWorkspace() {
             decisionIdentitySlot={decisionIdentitySlot}
             decisionInfoSlot={decisionInfoSlot}
             decisionActionsSlot={decisionActionsSlot}
+            runId={selectedRunId}
           />
         ) : (
           <DashboardSingleView

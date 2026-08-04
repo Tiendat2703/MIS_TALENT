@@ -111,10 +111,12 @@ def test_triggered_rule_without_alert_becomes_proposed(monkeypatch) -> None:
             due_date=date(2026, 7, 1),
             status="In progress",
         )],
-        reference_date=date(2026, 7, 11),
     )
 
-    pack = BuildRiskReport.build_risk_pack_impl(_finance_pack())
+    # A delivery delay now only exists because a Crisis Card announced it.
+    pack = BuildRiskReport.build_risk_pack_impl(
+        _finance_pack(delivery_delay_days=10)
+    )
 
     assert pack.triggered_rule_ids == ["RR-007"]
     assert len(pack.proposed_alerts) == 1
@@ -168,7 +170,6 @@ def test_summary_counts_detected_and_proposed(monkeypatch) -> None:
             due_date=date(2026, 7, 1),
             status="In progress",
         )],
-        reference_date=date(2026, 7, 11),
     )
 
     pack = BuildRiskReport.build_risk_pack_impl(
@@ -177,6 +178,7 @@ def test_summary_counts_detected_and_proposed(monkeypatch) -> None:
             cash_reserve_minimum=550_000_000,
             requested_amount=400_000_000,
             source_record_ids=["CON-002"],
+            delivery_delay_days=10,
         )
     )
 
@@ -212,16 +214,19 @@ def test_rr007_does_not_use_generated_at_as_reference_date(monkeypatch) -> None:
         generated_at=datetime(2026, 7, 22, tzinfo=UTC),
     ))
 
+    # ORD-002 is 27 days past due when measured against ``generated_at``. The
+    # rule must not read that as a 27-day late delivery: the run clock is not
+    # business evidence, and 06_ORDERS never says the order was delivered late.
     evaluation = pack.rule_evaluations[0]
-    assert evaluation.status == "INSUFFICIENT_EVIDENCE"
-    assert evaluation.observed_value is None
-    assert evaluation.missing_fields == ["reference_date"]
-    assert "Runtime/generated timestamps are not valid business evidence" in (
-        evaluation.message
-    )
+    assert evaluation.status == "NOT_TRIGGERED"
+    assert evaluation.observed_value == "0"
+    assert evaluation.missing_fields == []
+    assert [item.assumption_id for item in evaluation.assumptions] == [
+        "DELIVERY_ON_TIME_BASELINE"
+    ]
     assert pack.triggered_rule_ids == []
     assert pack.proposed_alerts == []
-    assert pack.insufficient_evidence == ["RR-007:reference_date"]
+    assert pack.insufficient_evidence == []
     assert pack.risk_assessment_status == "COMPLETE"
     assert pack.review_priority == Severity.LOW
     assert pack.manual_evidence_review_required is False
@@ -264,25 +269,67 @@ def test_masking_confidential_value_and_identifiers(monkeypatch) -> None:
     assert all(rec.startswith("TOK-") for rec in pack.proposed_alerts[0].related_records)
 
 
-def test_rr003_maps_workbook_gross_margin_to_contract_baseline(
+_MARGIN_RULE = _rule(
+    "RR-003",
+    "Margin below target",
+    "gross_margin < 0.28",
+    Severity.MEDIUM,
+)
+
+
+def _margin_pack(margin_pct: float | None, agreed: float = 0.30):
+    """A contract whose orders recalculate to ``margin_pct``."""
+    details = {
+        "contract_lifecycle": "ACTIVE",
+        "contract_economics": {"expected_gross_margin_rate": agreed},
+        "execution_finance": {"current_margin_pct": None},
+    }
+    if margin_pct is not None:
+        details["contract_margin"] = {"contract_id": "CON-001", "margin_pct": margin_pct}
+    return _finance_pack(gross_margin=None, finance_details=details)
+
+
+def test_rr003_scores_the_margin_recalculated_from_orders(monkeypatch) -> None:
+    """A cost_change Crisis Card moves order cost, never 04_CONTRACTS.gross_margin.
+
+    Reading only the agreed rate would leave RR-003 reporting the same number
+    while the margin the company will actually earn collapses.
+    """
+    _patch(monkeypatch, rules=[_MARGIN_RULE], alerts=[])
+
+    before = BuildRiskReport.build_risk_pack_impl(_margin_pack(0.30))
+    after = BuildRiskReport.build_risk_pack_impl(_margin_pack(0.126))
+
+    assert before.rule_evaluations[0].status == "NOT_TRIGGERED"
+    assert after.rule_evaluations[0].status == "TRIGGERED"
+    for pack in (before, after):
+        evaluation = pack.rule_evaluations[0]
+        assert evaluation.evidence_scope == "CONTRACT_RECALCULATED"
+        assert evaluation.evidence_paths == ["finance_details.contract_margin.margin_pct"]
+        # The agreed rate stays on the evaluation so the audit can show the move
+        # away from it rather than replacing it silently.
+        assert [item.metric for item in evaluation.observed_metrics] == [
+            "recalculated_gross_margin_rate",
+            "expected_gross_margin_rate",
+        ]
+
+
+def test_rr003_recalculated_margin_is_masked_like_the_agreed_rate(monkeypatch) -> None:
+    _patch(monkeypatch, rules=[_MARGIN_RULE], alerts=[])
+
+    pack = BuildRiskReport.build_risk_pack_impl(_margin_pack(0.126))
+
+    evaluation = pack.rule_evaluations[0]
+    assert evaluation.observed_value == "[CONFIDENTIAL_VALUE]"
+    assert all(item.value == "[CONFIDENTIAL_VALUE]" for item in evaluation.observed_metrics)
+
+
+def test_rr003_falls_back_to_the_agreed_rate_when_no_order_covers_the_contract(
     monkeypatch,
 ) -> None:
-    rule = _rule(
-        "RR-003",
-        "Margin below target",
-        "gross_margin < 0.28",
-        Severity.MEDIUM,
-    )
-    _patch(monkeypatch, rules=[rule], alerts=[])
+    _patch(monkeypatch, rules=[_MARGIN_RULE], alerts=[])
 
-    pack = BuildRiskReport.build_risk_pack_impl(_finance_pack(
-        gross_margin=None,
-        finance_details={
-            "contract_lifecycle": "ACTIVE",
-            "contract_economics": {"expected_gross_margin_rate": 0.18},
-            "execution_finance": {"current_margin_pct": None},
-        },
-    ))
+    pack = BuildRiskReport.build_risk_pack_impl(_margin_pack(None, agreed=0.18))
 
     assert pack.rule_evaluations[0].status == "TRIGGERED"
     assert pack.rule_evaluations[0].evidence_scope == "CONTRACT_BASELINE"
@@ -596,10 +643,15 @@ def test_con002_rules_are_scoped_and_complete_with_nonblocking_rr007_gap(
     assert evaluations[("RR-004", "CONTRACT")].status == "NOT_APPLICABLE"
     assert evaluations[("RR-005", "CONTRACT")].status == "NOT_APPLICABLE"
     assert evaluations[("RR-006", "CONTRACT")].status == "NOT_APPLICABLE"
-    assert evaluations[("RR-007", "CONTRACT")].status == "INSUFFICIENT_EVIDENCE"
-    assert evaluations[("RR-007", "CONTRACT")].missing_fields == [
-        "reference_date"
-    ]
+    # No Crisis Card announced a slip, and 06_ORDERS carries no actual delivery
+    # date, so the baseline scores the rule at zero under a published assumption
+    # instead of leaving an evidence gap the founder cannot close.
+    assert evaluations[("RR-007", "CONTRACT")].status == "NOT_TRIGGERED"
+    assert evaluations[("RR-007", "CONTRACT")].observed_value == "0"
+    assert [
+        item.assumption_id
+        for item in evaluations[("RR-007", "CONTRACT")].assumptions
+    ] == ["DELIVERY_ON_TIME_BASELINE"]
     assert all(
         item.findings
         for item in pack.rule_evaluations

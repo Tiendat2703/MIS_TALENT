@@ -93,6 +93,27 @@ export type RiskRuleDetail = {
   description: string;
 };
 
+/**
+ * A fact the workbook does not record, which the run had to assume to produce a
+ * number at all. The exam asks the Decision Card to state the limits of its
+ * recommendation, and these are those limits.
+ */
+export type AssumptionDetail = {
+  id: string;
+  statement: string;
+  basis: string;
+  affects: string[];
+  sourceSheets: string[];
+};
+
+export type RuleRequiredAction = {
+  ruleId: string;
+  scope: "CONTRACT" | "PORTFOLIO";
+  /** Verbatim from 13_RISK_RULES; the panel translates for display only. */
+  action: string;
+  severity: string | null;
+};
+
 export type RiskViewModel = {
   available: boolean;
   level: string | null;
@@ -101,8 +122,19 @@ export type RiskViewModel = {
   evaluatedCount: number | null;
   humanReviewRequired: boolean | null;
   actions: string[];
+  /** Each triggered rule with the action 13_RISK_RULES attaches to it. */
+  ruleActions: RuleRequiredAction[];
   reasons: string[];
   triggeredRules: RiskRuleDetail[];
+  /**
+   * Contract-scope rules that could not be decided, kept apart from
+   * `triggeredRules` so an open question never raises the severity gauge or the
+   * triggered count. The Decision card cites these rules in its protective
+   * condition, so the rule table has to list them or the two disagree.
+   */
+  evidenceGapRules: RiskRuleDetail[];
+  /** Only the assumptions this run actually leaned on, never a fixed catalogue. */
+  assumptions: AssumptionDetail[];
   /** Severity of rules that fired on this contract's own evidence. */
   contractLevel: string | null;
   contractTriggeredCount: number;

@@ -550,6 +550,29 @@ async def run_comparison(session_id: int, contract_id: str | None = None):
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
+@app.get("/runs/{session_id}/analysis")
+async def run_analysis(
+    session_id: int,
+    contract_id: str | None = None,
+    refresh: bool = False,
+):
+    """Explain the before/after difference for this session's Crisis scenario.
+
+    Written on request rather than during the recompute: the Hidden Spark clock
+    is three minutes and this belongs to the reading of the result, not to
+    producing it. The first open pays for the write; later opens reuse it.
+    """
+
+    from app.service.scenario_analysis_service import build_scenario_analysis
+
+    comparison = await run_comparison(session_id, contract_id)
+    return await build_scenario_analysis(
+        comparison,
+        contract_id=contract_id,
+        refresh=refresh,
+    )
+
+
 @app.get(
     "/crisis/scenarios/{scenario_id}/changes",
     response_model=list[CrisisChangeAuditRecord],

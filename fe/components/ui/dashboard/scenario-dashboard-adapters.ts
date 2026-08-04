@@ -147,6 +147,20 @@ export function buildScenarioDashboardModel({
   const riskActions = Array.isArray(risk?.required_actions)
     ? risk.required_actions.map(text).filter((item): item is string => item !== null)
     : [];
+  // The pack's flat `required_actions` loses which rule asked for what, yet each
+  // evaluation carries its own. Sheet 17 asks a deadline card to recalculate the
+  // approval condition, so "who must do what because of which rule" has to be
+  // answerable by pointing at one line.
+  const ruleActions = triggered
+    .map((item) => ({
+      ruleId: firstText(item.rule_id) ?? "UNKNOWN_RULE",
+      scope: firstText(item.scope)?.toUpperCase() === "PORTFOLIO"
+        ? ("PORTFOLIO" as const)
+        : ("CONTRACT" as const),
+      action: firstText(item.required_action) ?? "",
+      severity: firstText(item.severity),
+    }))
+    .filter((item) => item.action !== "");
   const triggeredRules = triggered.map((item) => {
     const ruleId = firstText(item.rule_id) ?? "UNKNOWN_RULE";
     const message = firstText(item.message);
@@ -166,7 +180,49 @@ export function buildScenarioDashboardModel({
   });
   const contractRules = triggeredRules.filter((rule) => rule.scope === "CONTRACT");
   const portfolioRules = triggeredRules.filter((rule) => rule.scope === "PORTFOLIO");
+  // A rule the run could not decide is an open question, not a verdict. It stays
+  // out of `triggeredRules` so severity, counts and reasons keep meaning "what
+  // actually fired", and is surfaced separately. NOT_APPLICABLE is excluded on
+  // purpose: that answer is settled and leaves nothing for a human to do.
+  const evidenceGapRules = evaluations
+    .filter((item) => {
+      const status = text(item.status);
+      return (
+        (status === "INSUFFICIENT_EVIDENCE" || status === "RULE_CONFIGURATION_ERROR")
+        && firstText(item.scope)?.toUpperCase() !== "PORTFOLIO"
+      );
+    })
+    .map((item) => {
+      const ruleId = firstText(item.rule_id) ?? "UNKNOWN_RULE";
+      const missing = (Array.isArray(item.missing_fields) ? item.missing_fields : [])
+        .map((entry) => text(entry))
+        .filter((entry): entry is string => entry !== null)
+        .join(", ");
+      return {
+        scope: "CONTRACT" as const,
+        ruleId,
+        severity: firstText(item.severity),
+        status: firstText(item.status) ?? "INSUFFICIENT_EVIDENCE",
+        description: firstText(item.message)
+          ?? (missing
+            ? `Thiếu dữ liệu: ${missing}`
+            : `Rule ${ruleId} chưa đủ bằng chứng để kết luận`),
+      };
+    });
   const riskReasons = triggeredRules.map((item) => item.description);
+  const assumptions = records(risk?.assumptions)
+    .map((item) => ({
+      id: firstText(item.assumption_id) ?? "",
+      statement: firstText(item.statement) ?? "",
+      basis: firstText(item.basis) ?? "",
+      affects: (Array.isArray(item.affects) ? item.affects : [])
+        .map((entry) => text(entry))
+        .filter((entry): entry is string => entry !== null),
+      sourceSheets: (Array.isArray(item.source_sheets) ? item.source_sheets : [])
+        .map((entry) => text(entry))
+        .filter((entry): entry is string => entry !== null),
+    }))
+    .filter((item) => item.id !== "" && item.statement !== "");
   const reasons = Array.isArray(decision?.reasons)
     ? decision.reasons.map(text).filter((item): item is string => item !== null)
     : [];
@@ -262,8 +318,11 @@ export function buildScenarioDashboardModel({
         ?? boolean(risk?.triggered_rule_approval_required)
       ),
       actions: riskActions,
+      ruleActions,
       reasons: riskReasons,
       triggeredRules,
+      evidenceGapRules,
+      assumptions,
       // Scope-split severity: the gauge answers "how risky is this contract",
       // which a company-wide hit it merely inherits must not decide.
       contractLevel: firstText(

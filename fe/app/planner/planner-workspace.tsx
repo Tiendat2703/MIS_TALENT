@@ -18,6 +18,7 @@ import { FormEvent, KeyboardEvent, useEffect, useMemo, useState } from "react";
 
 import { GraphExplorer } from "@/app/graph/graph-explorer";
 import { API_REQUEST_HEADERS, apiUrl } from "@/lib/api";
+import { LAST_RUN_STORAGE_KEY } from "@/lib/run-session";
 import {
   createPlannerSessionId,
   forgetPlannerSession,
@@ -117,6 +118,11 @@ export function PlannerWorkspace() {
   // across reloads, and swapped when an archived session is reopened.
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [pastSessions, setPastSessions] = useState<PlannerSessionRecord[]>([]);
+  // The pipeline run the rest of the app is currently showing. /agent writes it
+  // when a run finishes; reading it here is how this tab notices that the
+  // baseline moved on while a transcript stayed open.
+  const [liveRunId, setLiveRunId] = useState<string | null>(null);
+  const [sessionBaselineRunId, setSessionBaselineRunId] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
 
   /** Reload one archived session's draft; the transcript comes from storage. */
@@ -199,6 +205,26 @@ export function PlannerWorkspace() {
     return () => controller.abort();
   }, []);
 
+  // localStorage does not fire `storage` in the tab that wrote it, and /agent
+  // may finish a run while this page is mounted, so poll rather than subscribe.
+  useEffect(() => {
+    const read = () => {
+      setLiveRunId(window.localStorage.getItem(LAST_RUN_STORAGE_KEY));
+      const store = readPlannerSessions();
+      const current = store.sessions.find(
+        (session) => session.sessionId === store.activeSessionId,
+      );
+      setSessionBaselineRunId(current?.baselineRunId ?? null);
+    };
+    read();
+    const timer = window.setInterval(read, 4000);
+    window.addEventListener("storage", read);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("storage", read);
+    };
+  }, [sessionId, draft]);
+
   // Written on every change so a reload lands on the latest turn, not the one
   // that happened to precede a navigation.
   useEffect(() => {
@@ -212,8 +238,11 @@ export function PlannerWorkspace() {
       title: plannerSessionTitle(messages, draft?.contract_id ?? null),
       updatedAt: new Date().toISOString(),
       messages,
+      // Stamped on first write and never overwritten, so a transcript keeps
+      // naming the baseline it was actually composed against.
+      baselineRunId: liveRunId,
     });
-  }, [sessionId, draft, messages]);
+  }, [sessionId, draft, messages, liveRunId]);
 
   const isConfirmed = draft?.status === "CONFIRMED";
   const canConfirm = Boolean(
@@ -472,6 +501,33 @@ export function PlannerWorkspace() {
                 )}
               </div>
             </div>
+
+            {/* A Crisis Card is measured against one Finance baseline, and the
+                server binds the draft to it on confirm. The transcript outlives
+                tab switches and new runs, so say plainly which baseline this
+                conversation belongs to — and warn, rather than silently wipe,
+                when a newer one exists. Wiping mid-demo would destroy a card the
+                operator was still typing. */}
+            {sessionBaselineRunId && liveRunId && sessionBaselineRunId !== liveRunId ? (
+              <div className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-amber-400/30 bg-amber-400/[0.07] px-4 py-3">
+                <span className="text-sm text-amber-100">
+                  Phiên này soạn trên baseline <span className="font-mono">#{sessionBaselineRunId}</span>,
+                  nhưng baseline đang chạy là <span className="font-mono">#{liveRunId}</span>.
+                </span>
+                <button
+                  type="button"
+                  onClick={startNewSession}
+                  disabled={submitting || restoring}
+                  className="rounded-lg border border-amber-400/40 px-2.5 py-1 text-xs font-medium text-amber-100 transition hover:bg-amber-400/10 disabled:opacity-50"
+                >
+                  Mở bản nháp mới cho #{liveRunId}
+                </button>
+              </div>
+            ) : sessionBaselineRunId ? (
+              <p className="mt-3 font-mono text-[11px] text-[var(--fin-muted)]">
+                Gắn với baseline #{sessionBaselineRunId}
+              </p>
+            ) : null}
 
             {/* In flow, not a dropdown: the card clips overflow, so an absolute
                 panel would be cut off on the left. */}

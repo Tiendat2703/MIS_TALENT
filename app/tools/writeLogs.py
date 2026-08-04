@@ -26,12 +26,31 @@ DB_LOG_COLUMNS = {
     "validatorlogs": "ValidatorLogs",
 }
 
-FINANCE_BASELINE_SCHEMA_VERSION = "finance-baseline-v2"
+# v3 adds ``bank_txn``. Risk scores RR-001 from portfolio transactions, and a
+# Crisis run rebuilds its evidence from this snapshot alone; without the section
+# the rule silently reads an empty list and a Critical finding disappears from
+# the scenario. v2 baselines stay readable so scenarios already stored against
+# them keep replaying.
+FINANCE_BASELINE_SCHEMA_VERSION = "finance-baseline-v3"
+FINANCE_BASELINE_V2_SCHEMA_VERSION = "finance-baseline-v2"
 FINANCE_BASELINE_LEGACY_SCHEMA_VERSION = "finance-baseline-v1"
 FINANCE_BASELINE_SUPPORTED_SCHEMA_VERSIONS = frozenset({
     FINANCE_BASELINE_LEGACY_SCHEMA_VERSION,
+    FINANCE_BASELINE_V2_SCHEMA_VERSION,
     FINANCE_BASELINE_SCHEMA_VERSION,
 })
+_FINANCE_BASELINE_V2_SECTIONS = frozenset({
+    "orders",
+    "cashflow",
+    "profile",
+    "contracts",
+    "invoices",
+    "invoice_reference_date",
+})
+FINANCE_BASELINE_REQUIRED_SECTIONS: dict[str, frozenset[str]] = {
+    FINANCE_BASELINE_V2_SCHEMA_VERSION: _FINANCE_BASELINE_V2_SECTIONS,
+    FINANCE_BASELINE_SCHEMA_VERSION: _FINANCE_BASELINE_V2_SECTIONS | {"bank_txn"},
+}
 FINANCE_FORMULA_VERSION = "finance-formulas-v1"
 
 _FINANCE_ORDER_BASELINE_FIELDS = (
@@ -69,6 +88,19 @@ _FINANCE_CONTRACT_BASELINE_FIELDS = (
     "end_date",
     "status",
     "payment_terms",
+)
+_FINANCE_BANK_TXN_BASELINE_FIELDS = (
+    "txn_id",
+    "txn_date",
+    "bank",
+    "account_id",
+    "direction",
+    "description",
+    "amount",
+    "counterparty_id",
+    "txn_status",
+    # RR-001 compares this against its published threshold.
+    "transaction_risk_score",
 )
 _FINANCE_INVOICE_BASELINE_FIELDS = (
     "invoice_id",
@@ -166,20 +198,13 @@ def verify_finance_baseline_snapshot(
         raise ValueError(
             "Finance baseline hash mismatch; the persisted baseline was modified"
         )
-    if schema_version == FINANCE_BASELINE_SCHEMA_VERSION:
-        required_sections = {
-            "orders",
-            "cashflow",
-            "profile",
-            "contracts",
-            "invoices",
-            "invoice_reference_date",
-        }
+    required_sections = FINANCE_BASELINE_REQUIRED_SECTIONS.get(schema_version)
+    if required_sections is not None:
         missing_sections = sorted(required_sections - set(baseline_inputs))
         if missing_sections:
             raise ValueError(
-                "Finance baseline v2 is incomplete; missing sections: "
-                + ", ".join(missing_sections)
+                f"Finance baseline {schema_version} is incomplete; "
+                "missing sections: " + ", ".join(missing_sections)
             )
         _normalize_invoice_reference_date(
             baseline_inputs.get("invoice_reference_date")
@@ -312,6 +337,13 @@ def build_finance_baseline_snapshot(
             "invoice_reference_date": _normalize_invoice_reference_date(
                 resolved_reference_date
             ),
+            # Portfolio transactions are Risk evidence, not a Finance calculator
+            # input, but a Crisis run rebuilds Risk from this snapshot alone.
+            "bank_txn": _project_finance_rows(
+                finance_data.get("bank_txn"),
+                fields=_FINANCE_BANK_TXN_BASELINE_FIELDS,
+                identity_field="txn_id",
+            ),
         })
         schema_version = FINANCE_BASELINE_SCHEMA_VERSION
     snapshot_hash = finance_baseline_hash(baseline_inputs)
@@ -324,6 +356,7 @@ def build_finance_baseline_snapshot(
         record_counts.update({
             "contracts": len(baseline_inputs["contracts"]),
             "invoices": len(baseline_inputs["invoices"]),
+            "bank_txn": len(baseline_inputs["bank_txn"]),
         })
 
     return {

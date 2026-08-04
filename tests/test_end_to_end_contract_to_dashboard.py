@@ -205,28 +205,42 @@ def test_risk_severity_survives_the_null_top_level_fields(scenario_id):
     assert resolved, "no field carries a severity; the dashboard would show nothing"
 
 
-def test_allocated_margin_rule_can_fire_on_a_crisis(scenario_id):
-    """RR-003 reads the contract's agreed margin, which a Crisis Card never moves.
+def test_the_margin_rule_reads_the_figure_a_cost_card_moves(scenario_id):
+    """RR-003 must score the recalculated margin, not the rate agreed at signing.
 
-    RR-008 exists so a collapse in the recalculated margin is still caught.
+    ``04_CONTRACTS.gross_margin`` is frozen for the life of the contract, so a
+    rule reading it would report an unchanged margin after a cost_change Crisis
+    Card while the dashboard shows the recalculated one collapsing. The rule
+    text and its 0.28 threshold stay exactly as 13_RISK_RULES ships them; only
+    the evidence it reads is scoped to the recalculated figure.
     """
-    from app.database.repository import query_db
-
-    rules = query_db(
-        "SELECT trigger_condition FROM public.risk_rule "
-        "WHERE trigger_condition LIKE %s",
-        ("allocated_order_estimated_margin_rate%",),
-    )
-    assert rules, "no rule evaluates the recalculated allocated-order margin"
+    # The stored Risk pack was written by whichever build was current when the
+    # scenario ran, so the evidence is resolved again here against the real
+    # Finance packs the comparison endpoint serves.
+    from app.schema.handoff_packs import FinanceFeaturePack
+    from app.tools.RiskAgent.BuildRiskReport import _margin_metric
 
     payload = client.get(f"/crisis/scenarios/{scenario_id}/comparison").json()
-    packs = (payload["after"]["finance_pack"] or {}).get("packs") or []
-    if not packs:
-        pytest.skip("scenario has no Finance pack")
-    allocation = (packs[0].get("finance_details") or {}).get("order_allocation") or {}
-    assert "allocated_order_margin_rate" in allocation, (
-        "the rule's metric must exist in the scenario pack"
-    )
+    resolved = {}
+    for side in ("before", "after"):
+        packs = (payload[side]["finance_pack"] or {}).get("packs") or []
+        if not packs:
+            pytest.skip(f"{side} has no Finance pack")
+        pack = FinanceFeaturePack.model_validate(packs[0])
+        if not ((pack.finance_details or {}).get("contract_margin") or {}).get("margin_pct"):
+            pytest.skip("no order covers this contract, so only the agreed rate exists")
+        resolved[side] = _margin_metric(pack, "gross_margin")
+
+    for side, evidence in resolved.items():
+        assert evidence.scope == "CONTRACT_RECALCULATED", side
+        assert evidence.paths == ["finance_details.contract_margin.margin_pct"], side
+        # The agreed rate stays beside it so the audit shows the move away from
+        # it rather than replacing it silently.
+        assert set(evidence.observed_metrics) == {
+            "recalculated_gross_margin_rate",
+            "expected_gross_margin_rate",
+        }, side
+        assert evidence.value == evidence.observed_metrics["recalculated_gross_margin_rate"]
 
 
 # --- One scenario per contract ------------------------------------------------

@@ -110,6 +110,57 @@ def _ticket_payloads(
     return [ticket.model_dump(mode="json") for ticket in tickets]
 
 
+async def _run_stage_once_with_retry(
+    session_id: int,
+    stage: Stage,
+    run_stage: Callable[
+        [int, Sequence[ChallengeTicket]],
+        Awaitable[Any],
+    ],
+    attempt: int,
+    feedback: Sequence[ChallengeTicket],
+) -> Any:
+    """Run one stage attempt, retrying a single time if it raises.
+
+    The Validator's rework loop answers a different question: it re-runs a stage
+    whose *output* it judged wrong. Nothing re-ran a stage that *crashed*, so one
+    transient model error ended the whole run — a Crisis Card entered on stage
+    would be lost to a hiccup that a second call clears. Every stage is safe to
+    repeat: Risk recomputes and overwrites its pack, and Decision's approval
+    requests are deduplicated by fingerprint.
+
+    Any exception is retried rather than only the ones that look transient.
+    Misjudging a transient error as permanent loses the run; misjudging the
+    reverse costs one call and lands on the same error, which the caller still
+    sees.
+    """
+
+    try:
+        return await run_stage(attempt, feedback)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        await event_bus.emit(
+            session_id,
+            {
+                "type": "stage_retry",
+                "agent": "Pipeline",
+                "target_agent": _STAGE_AGENT[stage],
+                "task": f"{_STAGE_AGENT[stage]} lỗi giữa chừng; chạy lại một lần",
+                "status": "warning",
+                "data": {
+                    "stage": stage,
+                    "attempt": attempt,
+                    "error": f"{type(exc).__name__}: {exc}",
+                },
+            },
+        )
+        print(
+            f"[pipeline] {stage} raised {type(exc).__name__}: {exc}; retrying once"
+        )
+        return await run_stage(attempt, feedback)
+
+
 async def _run_stage_with_rework(
     session_id: int,
     stage: Stage,
@@ -149,7 +200,13 @@ async def _run_stage_with_rework(
                 },
             },
         )
-        output = await run_stage(attempt, feedback)
+        output = await _run_stage_once_with_retry(
+            session_id,
+            stage,
+            run_stage,
+            attempt,
+            feedback,
+        )
         await event_bus.emit(
             session_id,
             {
@@ -246,7 +303,7 @@ async def _run_stage_without_validator(
             },
         },
     )
-    output = await run_stage(1, [])
+    output = await _run_stage_once_with_retry(session_id, stage, run_stage, 1, [])
     await event_bus.emit(
         session_id,
         {
@@ -705,20 +762,43 @@ async def run_validated_pipeline(
                 write_contract_calculation_graphs,
             )
 
-            graph_publication = await asyncio.to_thread(
-                write_contract_calculation_graphs,
-                session_id,
-            )
-            await event_bus.emit(
-                session_id,
-                {
-                    "type": "calculation_graph_published",
-                    "agent": "Pipeline",
-                    "task": "Calculation graph đã sẵn sàng cho Crisis Card",
-                    "status": "running",
-                    "data": graph_publication,
-                },
-            )
+            # The graph is a derived read-model on an external service. The three
+            # agent packs are already durable in public.context and Crisis replays
+            # them from an in-memory graph, so an unreachable Neo4j must degrade
+            # to a warning instead of failing a run that actually succeeded.
+            try:
+                graph_publication = await asyncio.to_thread(
+                    write_contract_calculation_graphs,
+                    session_id,
+                )
+            except Exception as exc:
+                await event_bus.emit(
+                    session_id,
+                    {
+                        "type": "calculation_graph_unavailable",
+                        "agent": "Pipeline",
+                        "task": (
+                            "Không xuất bản được calculation graph; "
+                            "quyết định và bằng chứng vẫn đầy đủ"
+                        ),
+                        "status": "warning",
+                        "data": {
+                            "contract_ids": contract_ids,
+                            "error": f"{type(exc).__name__}: {exc}",
+                        },
+                    },
+                )
+            else:
+                await event_bus.emit(
+                    session_id,
+                    {
+                        "type": "calculation_graph_published",
+                        "agent": "Pipeline",
+                        "task": "Calculation graph đã sẵn sàng cho Crisis Card",
+                        "status": "running",
+                        "data": graph_publication,
+                    },
+                )
 
         # ---- Tất cả cổng PASS → Final Decision Dashboard ----
         state = await get_approval_state(session_id)

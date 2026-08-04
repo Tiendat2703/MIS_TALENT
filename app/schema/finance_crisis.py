@@ -171,6 +171,9 @@ class FinanceAppliedChangeResult(StrictModel):
         "CASHFLOW_DIRECT_COST",
         "CONTRACT_PAYMENT_TERMS",
         "INVOICE_DUE_DATE",
+        # A customer paying only part of an open invoice: the receipt keeps its
+        # month, the amount landing in it shrinks.
+        "INVOICE_AMOUNT",
         "ORDER_DUE_DATE",
         "CONTRACT_END_DATE",
     ]

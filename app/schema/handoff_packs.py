@@ -40,6 +40,11 @@ class FinanceFeaturePack(StrictModel):
     requested_amount: float | None = None
     confidence_score: float | None = Field(default=None, ge=0, le=1)
     delivery_delay_days: int | None = Field(default=None, ge=0)
+    # What the Crisis Card actually pushed back. A penalty clause bites on the
+    # value of the late deliverable, so pricing it needs the record, not only the
+    # number of days.
+    delivery_slip_scope: Literal["CONTRACT", "ORDER"] | None = None
+    delivery_slip_record_ids: list[str] = Field(default_factory=list)
     funding_need_type: Literal[
         "PERFORMANCE_BOND",
         "TRADE_FINANCE",
@@ -121,6 +126,25 @@ class ObservedMetric(StrictModel):
     value: str | int | float | bool | None = None
 
 
+class StatedAssumption(StrictModel):
+    """One modelling assumption the founder must read before trusting a number.
+
+    The workbook leaves some facts unobservable, so a rule can only be scored by
+    assuming something. Recording that as data rather than burying it in prose
+    lets the dashboard list it, diff it before/after, and point at the exact rule
+    it governs.
+    """
+
+    assumption_id: str = Field(min_length=1)
+    statement: str = Field(min_length=1)
+    basis: str = Field(min_length=1, description="Dữ liệu nào thiếu nên phải giả định.")
+    affects: list[str] = Field(
+        default_factory=list,
+        description="Rule id hoặc tên chỉ số chịu ảnh hưởng của giả định này.",
+    )
+    source_sheets: list[str] = Field(default_factory=list)
+
+
 class RuleEvaluation(StrictModel):
     rule_id: str
     scope: Literal["CONTRACT", "PORTFOLIO"] = "CONTRACT"
@@ -146,6 +170,9 @@ class RuleEvaluation(StrictModel):
     comparison_operator: str | None = None
     comparison_value: str | None = None
     message: str = ""
+    # Repeated on the rule, not only on the pack, so the dashboard can mark the
+    # exact rule whose number rests on an assumption.
+    assumptions: list[StatedAssumption] = Field(default_factory=list)
 
 
 class RiskAlertMatch(StrictModel):
@@ -181,6 +208,39 @@ class MaskedDataSummary(StrictModel):
     masking_applied: bool = True
     masking_policy_source: str = "20_DATA_CLASS"
     masked_fields: list[MaskedField] = Field(default_factory=list)
+
+
+DELIVERY_ON_TIME_ASSUMPTION = StatedAssumption(
+    assumption_id="DELIVERY_ON_TIME_BASELINE",
+    statement=(
+        "06_ORDERS không ghi ngày giao thực tế. Hệ thống giả định các đơn giao "
+        "đúng hạn cam kết, nên độ trễ nền bằng 0; mọi độ trễ chỉ đến từ dữ kiện "
+        "được công bố trên Crisis Card."
+    ),
+    basis=(
+        "06_ORDERS chỉ có order_date, due_date và status; không có cột ngày giao "
+        "hay ngày nghiệm thu thực tế."
+    ),
+    affects=["RR-007", "delivery_delay_days"],
+    source_sheets=["06_ORDERS"],
+)
+
+PENALTY_RATE_ONE_OFF_ASSUMPTION = StatedAssumption(
+    assumption_id="PENALTY_RATE_ONE_OFF",
+    statement=(
+        "02_OPC_PROFILE cho tỷ lệ phạt chậm giao nhưng không quy định tính trên "
+        "cơ sở nào và theo đơn vị thời gian nào. Hệ thống áp một lần trên giá "
+        "trị của phần bị giao trễ, không nhân theo số ngày: doanh thu của các "
+        "đơn hàng bị dời, hoặc giá trị hợp đồng khi chính ngày kết thúc hợp "
+        "đồng bị dời."
+    ),
+    basis=(
+        "02_OPC_PROFILE.late_delivery_penalty_rate không kèm định nghĩa cơ sở "
+        "tính hay đơn vị thời gian."
+    ),
+    affects=["RR-007", "late_delivery_penalty_exposure"],
+    source_sheets=["02_OPC_PROFILE", "04_CONTRACTS", "06_ORDERS"],
+)
 
 
 class RiskPackSummary(StrictModel):
@@ -227,6 +287,9 @@ class RiskPack(StrictModel):
     # packs use the two unambiguous fields above.
     human_approval_required: SkipJsonSchema[bool] = Field(default=False, exclude=True)
     masked_data: MaskedDataSummary | None = None
+    # Only the assumptions this run actually relied on. An assumption that never
+    # governed a number must not appear, or the list stops meaning anything.
+    assumptions: list[StatedAssumption] = Field(default_factory=list)
     summary: RiskPackSummary | None = None
     handoff_summary: str
     decision_made_by_risk_agent: Literal[False] = False

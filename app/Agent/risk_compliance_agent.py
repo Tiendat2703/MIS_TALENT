@@ -26,6 +26,52 @@ AGENT_NAME = "Risk_Agent"
 _STANDALONE_AGENT: Agent[AppContext] | None = None
 
 
+def _report_echo_drift(
+    echoed: Any,
+    persisted: RiskBatchPack,
+) -> None:
+    """Log, never raise, when the agent's restatement differs from the pack.
+
+    ``process_risk_context`` computes the pack deterministically and is the only
+    writer of ``context.risk_pack``; this stage returns that persisted copy, so
+    whatever the model restates afterwards cannot reach Decision, the dashboard
+    or the database. Letting that restatement fail the run gave a hallucination
+    veto power over a correct result — and it did: the model dropped part of a
+    Vietnamese assumption sentence and a run whose numbers were right was thrown
+    away. Divergence is worth seeing, so it is logged with the rules that differ.
+    """
+
+    def verdicts(pack: Any) -> dict[str, tuple[Any, ...]]:
+        packs = getattr(pack, "packs", None)
+        if not packs:
+            return {}
+        return {
+            item.contract_id: (
+                item.risk_assessment_status,
+                tuple(sorted(item.triggered_rule_ids)),
+            )
+            for item in packs
+        }
+
+    echoed_verdicts, persisted_verdicts = verdicts(echoed), verdicts(persisted)
+    if echoed_verdicts == persisted_verdicts:
+        return
+    differing = sorted(
+        set(echoed_verdicts) | set(persisted_verdicts)
+        if not persisted_verdicts
+        else (
+            contract_id
+            for contract_id in persisted_verdicts
+            if echoed_verdicts.get(contract_id) != persisted_verdicts[contract_id]
+        )
+    )
+    print(
+        "[risk] Agent restated the pack differently from the persisted one for "
+        f"{', '.join(differing) or 'an unknown contract'}; the persisted pack is "
+        "authoritative and was used."
+    )
+
+
 def build_risk_agent(*, handoffs: Sequence[Any] = ()) -> Agent[AppContext]:
     from app.Agent.config import (
         OPENAI_MODEL,
@@ -114,12 +160,18 @@ async def main(
         context=context,
         max_turns=4,
     )
-    if not isinstance(result.final_output, RiskBatchPack):
-        raise TypeError("Risk Agent did not return a RiskBatchPack")
-
+    # Whether the tool ran is a fact about this process, not about anything the
+    # model wrote, so check that instead of reading its prose. Both markers are
+    # set by ``process_risk_context`` itself and by nothing else.
+    if context.finance_store.get("risk_pack") is None:
+        raise RuntimeError(
+            "Risk Agent finished without calling process_risk_context; no Risk "
+            "Pack was built for this run"
+        )
     persisted = load_pipeline_context(session_id).risk_pack
-    if persisted is None or persisted != result.final_output:
-        raise ValueError("Risk final output does not match persisted context.risk_pack")
+    if persisted is None:
+        raise ValueError("Risk stage did not persist a Risk Pack to context")
+    _report_echo_drift(result.final_output, persisted)
 
     await event_bus.emit(
         session_id,

@@ -374,6 +374,16 @@ vệ, rồi vẫn hoàn tất batch. Không sao chép danh sách dữ liệu thi
   luận từ payment terms và nội dung catalog; hai trường sản phẩm phải được chép đúng
   từ cùng một row mà `list_bank_products()` trả về, không được lấy từ Finance hoặc
   tự đặt.
+- RiskPack có thể kèm `assumptions`. Đó là những dữ kiện Team Pack không ghi nên hệ
+  thống phải giả định mới ra được con số. Với mỗi giả định đang chi phối một rule hay
+  một chỉ số mà bạn viện dẫn, phải nói rõ ngay trong lý do tương ứng rằng con số đó
+  dựa trên giả định nào, bằng lời của bạn chứ không chép nguyên câu. Không được tự
+  nghĩ ra giả định mới ngoài danh sách này, và cũng không được nêu giả định cho một
+  rule bạn không viện dẫn.
+- Khi so với kịch bản nền mà không có ngưỡng nào bị vượt và khuyến nghị giữ nguyên,
+  vẫn phải giải trình: dữ kiện nào đã đổi và đổi bao nhiêu, chỉ số nào dịch chuyển và
+  chỉ số nào đứng yên kèm số, ngưỡng nào chưa bị chạm nên kết luận không đổi, và điều
+  gì sẽ khiến kết luận đổi. Không được trả lời là không có gì thay đổi.
 - `external_api_submission_approval_status` là state machine, không phải boolean:
   `NOT_REQUESTED` không được diễn giải thành người dùng từ chối và không phản ánh
   quyết định nhận hợp đồng trong `accept_opportunity`.

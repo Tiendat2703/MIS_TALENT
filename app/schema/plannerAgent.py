@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from datetime import date, datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import Field, field_validator, model_validator
 
@@ -87,6 +88,21 @@ _CREDIT_PROFILE_FIELDS: frozenset[str] = frozenset(
 )
 
 
+_RECORD_ID_SHAPE = re.compile(
+    r"^(CON|ORD|INV|TXN|CUS|CR|ACC|SUP|BANKPROD)[\s\-_]*([0-9A-Za-z]+)$",
+    re.I,
+)
+
+
+def _normalize_record_id(value: str) -> str:
+    """Return a workbook record id in its canonical ``PREFIX-SUFFIX`` shape."""
+    text = " ".join(str(value).split()).strip()
+    match = _RECORD_ID_SHAPE.match(text)
+    if match is None:
+        return text
+    return f"{match.group(1).upper()}-{match.group(2).upper()}"
+
+
 class CrisisChange(StrictModel):
     change_id: str = Field(pattern=r"^change-[1-9][0-9]*$")
     category: ChangeCategory
@@ -104,7 +120,12 @@ class CrisisChange(StrictModel):
     @field_validator("target_record_ids")
     @classmethod
     def normalize_target_record_ids(cls, values: list[str]) -> list[str]:
-        normalized = [value.strip() for value in values]
+        # A judge reads a Crisis Card aloud and the operator types what they
+        # hear: "ORD 005", "ord-005", "ORD005". The workbook key is ORD-005, and
+        # downstream lookup is exact, so an unnormalised id fails at execution
+        # long after the chat looked correct. Only the shape is repaired here;
+        # an id that does not exist still fails, loudly, against the baseline.
+        normalized = [_normalize_record_id(value) for value in values]
         if any(not value for value in normalized):
             raise ValueError("target_record_ids must not contain blank values")
         if len(normalized) != len(set(normalized)):
@@ -226,6 +247,33 @@ class PlannerContractPayload(StrictModel):
     contract_confidence: float = Field(ge=0, le=1)
     changes: list[CrisisChange] = Field(default_factory=list)
     missing_fields: list[str] = Field(default_factory=list, max_length=8)
+
+    @model_validator(mode="before")
+    @classmethod
+    def default_source_text_to_the_matched_id(cls, data: Any) -> Any:
+        """Fill the audit quote from the matched id when the model omits it.
+
+        ``contract_source_text`` records which words picked the contract. It is
+        audit metadata, not a decision input, yet a missing one used to fail the
+        whole turn: in six live runs the model left it out twice, and the Crisis
+        Card entry returned 502. Failing the founder's card over a missing quote
+        is out of proportion when the id, the changes and the confidence all
+        arrived intact. ``contract_match_basis`` already states the id was the
+        match, so echoing it keeps the trail honest.
+        """
+        if not isinstance(data, dict):
+            return data
+        contract_id = data.get("contract_id")
+        if contract_id:
+            # The model normalises "CON 004" to CON-004 reliably today, but that
+            # is model behaviour, not a guarantee. Repeating it deterministically
+            # costs nothing and removes a way for the run to fail on shape.
+            contract_id = _normalize_record_id(str(contract_id))
+            data = {**data, "contract_id": contract_id}
+        source_text = data.get("contract_source_text")
+        if contract_id and not str(source_text or "").strip():
+            data = {**data, "contract_source_text": str(contract_id)}
+        return data
 
     @model_validator(mode="after")
     def validate_contract_payload(self) -> "PlannerContractPayload":

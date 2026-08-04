@@ -192,6 +192,21 @@ DERIVED_RISK_METRICS: dict[str, tuple[str, str | None]] = {
     "maximum_open_order_delay": ("Maximum Open Order Delay", "DAYS"),
 }
 
+# Evidence that marks a risk rule as one a moved delivery date can reach: the
+# workbook columns holding a commitment date, the metrics derived from them, and
+# the evidence scopes the Risk agent stamps when it resolves them. Matching on
+# evidence keeps the wiring independent of which rule ids 13_RISK_RULES ships.
+DELIVERY_DATE_EVIDENCE = {
+    "due_date",
+    "end_date",
+    "delivery_delay_days",
+    "late_delivery_penalty_exposure",
+    "announced_delivery_slip",
+    "on_time_delivery_assumption",
+    "max_open_order_delay",
+    "maximum_open_order_delay",
+}
+
 
 def _dig(value: Any, path: Iterable[str]) -> Any:
     current = value
@@ -261,6 +276,23 @@ def _path_text(root: str, path: Iterable[str]) -> str:
     return "$." + ".".join((root, *path))
 
 
+def _invoice_ids_for_order(
+    baseline_inputs: dict[str, Any],
+    order_id: str,
+) -> set[str]:
+    """Invoices 07_INVOICES bills against one order, by its explicit order_id."""
+    rows = baseline_inputs.get("invoices")
+    if not isinstance(rows, list):
+        return set()
+    return {
+        str(row.get("invoice_id") or "").strip()
+        for row in rows
+        if isinstance(row, dict)
+        and str(row.get("order_id") or "") == order_id
+        and row.get("invoice_id")
+    }
+
+
 def _node_id(
     graph_id: str,
     node_type: CalculationNodeType,
@@ -292,6 +324,28 @@ def _canonical_evidence_scope(value: Any) -> str | None:
     if canonical in {"", "contract", "portfolio"}:
         return None
     return canonical
+
+
+def _reads_delivery_date(node: Any) -> bool:
+    """Whether this risk-rule node was scored on a delivery date.
+
+    Reads the rule's own recorded evidence — the metric it observed and the
+    columns it cited — so the graph stays right when the rule set changes. Only
+    the column names come from the workbook; no rule id appears here.
+    """
+    payload = getattr(node, "value_json", None)
+    if not isinstance(payload, dict):
+        return False
+    tokens: set[str] = set()
+    for path in payload.get("evidence_paths") or []:
+        tokens.add(str(path).rsplit(".", 1)[-1].casefold())
+    for observed in payload.get("observed_metrics") or []:
+        if isinstance(observed, dict) and observed.get("metric"):
+            tokens.add(str(observed["metric"]).casefold())
+    scope = _canonical_evidence_scope(payload.get("evidence_scope"))
+    if scope:
+        tokens.add(scope)
+    return bool(tokens & DELIVERY_DATE_EVIDENCE)
 
 
 def _metric_display(metric_key: str) -> tuple[str, str | None]:
@@ -1413,6 +1467,20 @@ class CalculationGraphParser:
             if node.scope_type is CalculationScopeType.CONTRACT
             and node.scope_id == contract_id
         ]
+        # A moved date reaches only the rules that actually read a delivery date.
+        # Wiring it to every contract rule made the impact trace claim an end-date
+        # shift drives the document, amount and confidence rules, which it does
+        # not. Each rule carries the evidence it was scored on, so the edge is
+        # decided from that rather than from a rule id: a different rule set, or
+        # a rule rewritten to read another column, stays correct on its own.
+        delivery_risk_nodes = [
+            node for node in contract_risk_nodes if _reads_delivery_date(node)
+        ]
+        # No rule declaring delivery evidence means the pack cannot say which
+        # rules the date reaches. Keeping every edge is noisy but complete, and
+        # losing the whole chain would be worse than the noise.
+        if delivery_risk_nodes:
+            contract_risk_nodes = delivery_risk_nodes
 
         def bind(node: CalculationGraphNode) -> None:
             nodes[node.node_id] = node
@@ -1488,26 +1556,53 @@ class CalculationGraphParser:
             order_id = str(order.get("order_id") or "").strip()
             if not order_id or order.get("due_date") is None:
                 continue
-            bind(
-                self._make_node(
-                    graph_id,
-                    baseline_session_id,
-                    CalculationNodeType.INPUT,
-                    CalculationScopeType.CONTRACT,
-                    contract_id,
-                    f"order:{order_id}:due_date",
-                    f"{order_id} Order Due Date",
-                    contract_id=contract_id,
-                    value_json=order.get("due_date"),
-                    unit="DATE",
-                    owner_agent="FINANCE",
-                    source_stage="FINANCE",
-                    source_json_path=(
-                        f"{baseline_inputs_path}.orders"
-                        f"[{order_index}].due_date"
-                    ),
-                )
+            order_source_path = (
+                f"{baseline_inputs_path}.orders[{order_index}].due_date"
             )
+            delivery_node = self._make_node(
+                graph_id,
+                baseline_session_id,
+                CalculationNodeType.INPUT,
+                CalculationScopeType.CONTRACT,
+                contract_id,
+                f"order:{order_id}:due_date",
+                f"{order_id} Order Due Date",
+                contract_id=contract_id,
+                value_json=order.get("due_date"),
+                unit="DATE",
+                owner_agent="FINANCE",
+                source_stage="FINANCE",
+                source_json_path=order_source_path,
+            )
+            bind(delivery_node)
+            # 07_INVOICES bills an order once it is delivered, so the delivery
+            # date governs its receipt. The invoice node and its edge into the
+            # cashflow month already exist; without this link a deadline Crisis
+            # Card lights up the risk rules and none of the cash it moves, and
+            # the picture contradicts the figures the engine produces.
+            receipt_node = next(
+                (
+                    node
+                    for node in nodes.values()
+                    if node.canonical_key.startswith("invoice:")
+                    and node.canonical_key.endswith(":due_date")
+                    and node.canonical_key.split(":")[1] in _invoice_ids_for_order(
+                        baseline_inputs, order_id
+                    )
+                ),
+                None,
+            )
+            if receipt_node is not None:
+                self._add_edge(
+                    edges,
+                    graph_id,
+                    CalculationRelationType.INPUT_TO,
+                    delivery_node,
+                    receipt_node,
+                    formula_id="ORDER_DUE_DATE_TO_INVOICE_DUE_DATE",
+                    source_stage="FINANCE",
+                    source_json_path=order_source_path,
+                )
 
     def _bind_invoice_due_date_cashflow_edges(
         self,
@@ -1603,6 +1698,51 @@ class CalculationGraphParser:
                 formula_id="INVOICE_DUE_DATE_TO_EXPECTED_CASH_IN",
                 source_stage="FINANCE",
                 source_json_path=source_json_path,
+            )
+
+            # The due date says *when* the receipt lands; the amount says how
+            # much of it does. A customer paying short moves the second without
+            # touching the first, so it needs its own seed or a payment_change
+            # announcing a shortfall has no node to start from.
+            amount_json_path = (
+                f"{baseline_inputs_path}.invoices[{invoice_index}]"
+                ".invoice_amount"
+            )
+            amount_node = self._make_node(
+                graph_id,
+                baseline_session_id,
+                CalculationNodeType.INPUT,
+                CalculationScopeType.CONTRACT,
+                contract_id,
+                f"invoice:{invoice_id}:invoice_amount",
+                f"{invoice_id} Invoice Amount",
+                contract_id=contract_id,
+                value_json=invoice.get("invoice_amount"),
+                unit="VND",
+                owner_agent="FINANCE",
+                calculator="liquidity_funding",
+                source_stage="FINANCE",
+                source_json_path=amount_json_path,
+            )
+            nodes[amount_node.node_id] = amount_node
+            self._add_edge(
+                edges,
+                graph_id,
+                CalculationRelationType.HAS_INPUT,
+                contract_node,
+                amount_node,
+                source_stage="FINANCE",
+                source_json_path=amount_json_path,
+            )
+            self._add_edge(
+                edges,
+                graph_id,
+                CalculationRelationType.INPUT_TO,
+                amount_node,
+                expected_cash_in,
+                formula_id="INVOICE_AMOUNT_TO_EXPECTED_CASH_IN",
+                source_stage="FINANCE",
+                source_json_path=amount_json_path,
             )
 
     def _parse_team_inputs(

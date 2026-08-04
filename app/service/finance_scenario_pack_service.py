@@ -226,7 +226,31 @@ def _announced_delivery_slip(
 
     Returns the largest slip in days, or None when nothing moved.
     """
-    slips: list[int] = []
+    slips = [days for days, _scope, _record in _announced_delivery_slips(
+        changes,
+        contract_id=contract_id,
+        order_contracts=order_contracts,
+    )]
+    if not slips:
+        return None
+    # A pulled-in deadline is not a delay; only a push-back is.
+    largest = max(slips)
+    return largest if largest > 0 else None
+
+
+def _announced_delivery_slips(
+    changes: Sequence[Any],
+    *,
+    contract_id: str,
+    order_contracts: Mapping[str, str],
+) -> list[tuple[int, str, str]]:
+    """Every announced slip as ``(days, scope, record_id)``.
+
+    The record matters as much as the number: a penalty clause bites on the value
+    of what was delivered late. One order slipping is not the whole contract
+    slipping, so the caller must know which it was before pricing it.
+    """
+    slips: list[tuple[int, str, str]] = []
     for item in changes:
         kind = getattr(item, "target_kind", None)
         if kind not in {"ORDER_DUE_DATE", "CONTRACT_END_DATE"}:
@@ -250,12 +274,10 @@ def _announced_delivery_slip(
             after = date.fromisoformat(str(item.scenario_after))
         except (TypeError, ValueError):
             continue
-        slips.append((after - before).days)
-    if not slips:
-        return None
-    # A pulled-in deadline is not a delay; only a push-back is.
-    largest = max(slips)
-    return largest if largest > 0 else None
+        days = (after - before).days
+        if days > 0:
+            slips.append((days, kind, record_id))
+    return slips
 
 
 def _sync_contract_dates(
@@ -517,13 +539,26 @@ def build_scenario_finance_pack(
         else:
             details["portfolio_context"] = deepcopy(portfolio_context)
 
-        slip = _announced_delivery_slip(
+        announced = _announced_delivery_slips(
             finance_crisis_result.changes,
             contract_id=contract_id,
             order_contracts=order_contracts,
         )
-        if slip is not None:
-            pack["delivery_delay_days"] = slip
+        if announced:
+            pack["delivery_delay_days"] = max(days for days, _, _ in announced)
+            # Record what slipped, not just by how much: Risk prices the penalty
+            # on the value of the late deliverable, and one late order is not the
+            # whole contract running late.
+            pack["delivery_slip_scope"] = (
+                "CONTRACT"
+                if any(kind == "CONTRACT_END_DATE" for _, kind, _ in announced)
+                else "ORDER"
+            )
+            pack["delivery_slip_record_ids"] = sorted({
+                record
+                for _, kind, record in announced
+                if kind == "ORDER_DUE_DATE"
+            })
 
         contract = _contract_row(contract_rows, contract_id)
         if contract is not None:

@@ -24,6 +24,16 @@ export type PlannerSessionRecord = {
   title: string;
   updatedAt: string;
   messages: PlannerSessionMessage[];
+  /**
+   * The pipeline run that was live when this transcript started.
+   *
+   * A Crisis Card is measured against one Finance baseline, and the server binds
+   * the draft to it on confirm. The transcript survives tab switches and new
+   * runs, so without this the operator cannot tell whether the chat in front of
+   * them belongs to the baseline the dashboard is showing. Older stored sessions
+   * have no value here and simply show nothing.
+   */
+  baselineRunId: string | null;
 };
 
 export type PlannerSessionStore = {
@@ -85,6 +95,7 @@ function parseRecord(value: unknown): PlannerSessionRecord | null {
     title: asText(record.title) || plannerSessionTitle(messages, contractId),
     updatedAt: asText(record.updatedAt) || new Date(0).toISOString(),
     messages,
+    baselineRunId: asText(record.baselineRunId),
   };
 }
 
@@ -138,6 +149,9 @@ export function upsertPlannerSession(
     draftId: record.draftId ?? previous?.draftId ?? null,
     contractId: record.contractId ?? previous?.contractId ?? null,
     status: record.status ?? previous?.status ?? null,
+    // Stamped once, when the transcript begins. A later run must not silently
+    // re-label an existing conversation as belonging to it.
+    baselineRunId: previous?.baselineRunId ?? record.baselineRunId ?? null,
     messages: record.messages.slice(-MAX_STORED_MESSAGES),
   };
   const sessions = [

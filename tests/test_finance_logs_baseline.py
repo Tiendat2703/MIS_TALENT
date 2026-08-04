@@ -205,10 +205,11 @@ def test_finance_baseline_snapshot_is_minimal_typed_and_deterministic() -> None:
         "contracts",
         "invoices",
         "invoice_reference_date",
+        "bank_txn",
     }
 
     metadata = snapshot["baseline_metadata"]
-    assert metadata["schema_version"] == "finance-baseline-v2"
+    assert metadata["schema_version"] == "finance-baseline-v3"
     assert metadata["finance_formula_version"] == "finance-formulas-v1"
     assert metadata["source"] == "database"
     assert metadata["record_counts"] == {
@@ -216,6 +217,7 @@ def test_finance_baseline_snapshot_is_minimal_typed_and_deterministic() -> None:
         "cashflow": 2,
         "contracts": 1,
         "invoices": 1,
+        "bank_txn": 1,
     }
     assert metadata["source_snapshot_hash"].startswith("sha256:")
 
@@ -387,6 +389,7 @@ async def test_prepare_finance_handoff_persists_baseline_in_context_pack(
         "cashflow": 1,
         "contracts": 1,
         "invoices": 0,
+        "bank_txn": 0,
     }
     assert persisted.baseline_inputs["contracts"][0]["payment_terms"] == "Monthly"
     assert persisted.baseline_inputs["invoice_reference_date"] == "2026-07-30"
@@ -432,7 +435,7 @@ async def test_standalone_finance_run_persists_baseline_in_context_pack(
         "projected_closing_cash"
     ] == -160_000_000
     assert persisted.baseline_metadata["source"] == "test"
-    assert persisted.baseline_metadata["schema_version"] == "finance-baseline-v2"
+    assert persisted.baseline_metadata["schema_version"] == "finance-baseline-v3"
     assert persisted.baseline_inputs["contracts"][0]["payment_terms"] == "Monthly"
     assert persisted.baseline_inputs["invoice_reference_date"] == "2026-07-30"
     writeLogs.verify_finance_baseline_snapshot(

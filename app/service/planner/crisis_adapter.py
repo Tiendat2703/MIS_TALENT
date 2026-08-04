@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from datetime import date, datetime
 from typing import Any
 
 from app.schema.calculation_graph import ChangeOperation, CrisisField
@@ -25,6 +26,19 @@ _CLOSED_ORDER_STATUSES = {
     "closed",
 }
 _PAID_INVOICE_STATUSES = {"paid", "settled", "cancelled", "canceled"}
+# Units that make a payment card about *how much* arrives rather than *when*.
+_AMOUNT_UNITS = {"PERCENT", "VND"}
+
+
+def _as_date(value: Any, *, label: str) -> date:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    try:
+        return date.fromisoformat(str(value).strip())
+    except ValueError as exc:
+        raise ValueError(f"{label} is not an ISO date: {value!r}") from exc
 
 
 def _number(value: str | float, *, change_id: str) -> float:
@@ -373,12 +387,62 @@ def _invoice_due_date_changes(
     ]
 
 
+def _invoice_amount_changes(
+    change: CrisisChange,
+    *,
+    contract_id: str,
+    finance_pack: FinanceBatchPack,
+) -> list[FinanceCrisisChange]:
+    """A customer collecting short on the invoices still open.
+
+    ``allowed_change_type`` for ``payment_change`` includes a percentage, and the
+    only percentage 07_INVOICES can carry is the share of an invoiced amount that
+    actually arrives. The receipt keeps its month; what lands in it shrinks.
+    """
+    operation = _cost_operation(change)
+    value = _number(change.value, change_id=change.change_id)
+    if value < 0:
+        raise ValueError(
+            f"{change.change_id} invoice amount value cannot be negative"
+        )
+    return [
+        FinanceCrisisChange(
+            change_id=(
+                f"{change.change_id}::invoice:{invoice['invoice_id']}"
+                ":invoice_amount"
+            ),
+            planner_change_id=change.change_id,
+            target_key=f"invoice:{invoice['invoice_id']}:invoice_amount",
+            operation=operation,
+            value=value,
+            unit=change.unit,
+            crisis_field=CrisisField.PAYMENT,
+            source_text=change.source_text,
+            parse_confidence=change.confidence,
+        )
+        for invoice in _selected_payment_invoices(
+            change,
+            contract_id=contract_id,
+            finance_pack=finance_pack,
+        )
+    ]
+
+
 def _payment_changes(
     change: CrisisChange,
     *,
     contract_id: str,
     finance_pack: FinanceBatchPack,
 ) -> list[FinanceCrisisChange]:
+    # A percentage or an amount on a payment card is about how much of the
+    # invoice arrives; days and dates are about when. Route on the unit rather
+    # than on wording, so a new phrasing of the same fact still lands right.
+    if change.unit in _AMOUNT_UNITS:
+        return _invoice_amount_changes(
+            change,
+            contract_id=contract_id,
+            finance_pack=finance_pack,
+        )
     if (
         change.operation == "REPLACE_SCHEDULE"
         and change.unit in {"SCHEDULE", "TEXT"}
@@ -533,7 +597,87 @@ def _deadline_changes(
                 parse_confidence=change.confidence,
             )
         )
+        resolved.extend(
+            _receipt_follow_on(
+                change,
+                order_id=order_id,
+                order_due_date=order["due_date"],
+                operation=operation,
+                value=value,
+                unit=unit,
+                finance_pack=finance_pack,
+            )
+        )
     return resolved
+
+
+def _receipt_follow_on(
+    change: CrisisChange,
+    *,
+    order_id: str,
+    order_due_date: Any,
+    operation: ChangeOperation,
+    value: Any,
+    unit: str,
+    finance_pack: FinanceBatchPack,
+) -> list[FinanceCrisisChange]:
+    """Move the receipt that a delivery date governs, when one is identifiable.
+
+    07_INVOICES links an invoice to its order by ``order_id``, and for CON-004 the
+    monthly cash-in figures in 09_CASHFLOW equal those invoice amounts exactly, so
+    a later delivery genuinely bills later. Only an invoice still marked
+    ``Not issued`` moves: one already sent to the customer left OPC's control, and
+    a paid one is history. An order with no invoice row yields nothing here — the
+    scenario reports that its receipt effect could not be quantified rather than
+    inferring one from a matching amount.
+    """
+
+    invoices = [
+        row
+        for row in _baseline_rows(finance_pack, "invoices")
+        if str(row.get("order_id") or "") == order_id
+        and str(row.get("status") or "").strip().casefold() == "not issued"
+        and row.get("due_date") is not None
+        and row.get("invoice_id")
+    ]
+    follow_on: list[FinanceCrisisChange] = []
+    for invoice in invoices:
+        invoice_id = str(invoice["invoice_id"])
+        target_key = f"invoice:{invoice_id}:due_date"
+        follow_on.append(
+            FinanceCrisisChange(
+                change_id=f"{change.change_id}::{target_key}",
+                planner_change_id=change.change_id,
+                target_key=target_key,
+                operation=operation,
+                # A SET moves the delivery date to one exact day; the receipt has
+                # to keep the billing gap observed in the baseline instead of
+                # landing on that same day.
+                value=(
+                    value
+                    if operation is not ChangeOperation.SET
+                    else _shifted_receipt_date(order_due_date, invoice["due_date"], value)
+                ),
+                unit=unit,
+                crisis_field=CrisisField.DEADLINE,
+                source_text=change.source_text,
+                parse_confidence=change.confidence,
+            )
+        )
+    return follow_on
+
+
+def _shifted_receipt_date(
+    order_due_date: Any,
+    invoice_due_date: Any,
+    new_order_due_date: Any,
+) -> str:
+    """Keep the baseline billing gap when a delivery date is set to a fixed day."""
+
+    baseline_order = _as_date(order_due_date, label="order due_date")
+    baseline_invoice = _as_date(invoice_due_date, label="invoice due_date")
+    target = _as_date(new_order_due_date, label="deadline target date")
+    return (target + (baseline_invoice - baseline_order)).isoformat()
 
 
 def _condition_operation(change: CrisisChange) -> ChangeOperation:

@@ -33,6 +33,7 @@ _PREFIX_CLASSIFICATION = {
 _CONFIDENTIAL_FIELDS = {
     "projected_closing_cash", "closing_cash", "cash_reserve_minimum",
     "gross_margin", "expected_gross_margin_rate",
+    "recalculated_gross_margin_rate",
     "allocated_order_estimated_margin_rate", "actual_margin_rate",
     "requested_amount", "contract_value", "cashflow",
     "eligibility_score",

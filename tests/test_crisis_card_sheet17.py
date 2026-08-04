@@ -473,9 +473,14 @@ def test_deadline_change_moves_open_order_due_dates() -> None:
         record,
     )
 
+    # 07_INVOICES bills an order after it is delivered, so a later delivery bills
+    # later. The receipt move is derived from the order_id link, not asked for by
+    # the card, and it only applies to an invoice still marked "Not issued".
     assert [change.target_key for change in request.changes] == [
-        "order:ORD-007:due_date"
+        "order:ORD-007:due_date",
+        "invoice:INV-006:due_date",
     ]
+    assert {change.planner_change_id for change in request.changes} == {"change-1"}
     envelope = crisis_scenario_service.create_crisis_batch_scenario(
         request,
         context_record=record,
@@ -484,6 +489,11 @@ def test_deadline_change_moves_open_order_due_dates() -> None:
 
     assert _rows(envelope, "orders")[0]["due_date"] == "2026-09-25"
     assert _rows(envelope, "contracts")[0]["end_date"] == "2026-12-31"
+    invoice = next(
+        row for row in _rows(envelope, "invoices") if row["invoice_id"] == "INV-006"
+    )
+    # Baseline gap between delivery and receipt is preserved, not reset.
+    assert invoice["due_date"] == "2026-10-25"
 
 
 def test_cost_change_raises_estimated_cost_by_fifteen_percent() -> None:
@@ -643,15 +653,18 @@ def test_graph_exposes_a_seed_for_every_delivery_date() -> None:
     assert "order:ORD-007:due_date" in keys
 
     impact = get_impacted_nodes_from_pack(graph, "order:ORD-007:due_date")
-    # Sheet 17 routes deadline_change to Risk & Compliance, so the closure ends
-    # at risk rules and the decision, and requires no Finance calculator.
-    assert impact["required_calculators"] == []
-    assert {node["node_type"] for node in impact["impacted_nodes"]} <= {
-        "RISK_RULE",
-        "DECISION",
-        "EVIDENCE",
-        "METRIC",
-    }
+    reached = {node["canonical_key"] for node in impact["impacted_nodes"]}
+    # Sheet 17 routes deadline_change to Risk & Compliance, and the closure ends
+    # at the decision it informs.
+    assert "decision" in reached
+    # It also reaches the receipt. 07_INVOICES bills ORD-007 through INV-006 by
+    # order_id, and 09_CASHFLOW's October cash-in equals that invoice exactly, so
+    # delivering later bills later and the liquidity has to be recomputed. A
+    # graph that stopped at the rules would contradict the engine's own numbers.
+    assert "invoice:INV-006:due_date" in reached
+    assert "cashflow:2026-10:expected_cash_in" in reached
+    assert "funding_need" in reached
+    assert impact["required_calculators"] == ["liquidity_funding"]
 
 
 def test_scenario_orders_replace_the_rows_risk_scores() -> None:

@@ -399,11 +399,97 @@ const RISK_MESSAGE_PHRASES: Array<[string, string]> = [
   ["Resolved from the contract-scoped Finance funding need.", "Lấy từ nhu cầu vốn Finance ở phạm vi hợp đồng."],
   ["Resolved from the explicitly scoped execution-finance branch.", "Lấy từ nhánh execution-finance được chỉ định rõ."],
   ["No contract-linked transaction exists.", "Không có giao dịch nào gắn với hợp đồng này."],
+  ["No portfolio transaction exists.", "Không có giao dịch nào ở phạm vi danh mục."],
+  ["No partner-document release action exists in this run.", "Lần chạy này không có hành động gửi tài liệu ra đối tác."],
+  ["No contract-specific funding request exists.", "Không có yêu cầu cấp vốn riêng cho hợp đồng này."],
+  ["No banking recommendation has been generated.", "Chưa sinh khuyến nghị ngân hàng nào."],
+  // RR-007 before and after a deadline Crisis Card: the pair a judge reads
+  // side by side on the before/after dashboard.
+  [
+    "06_ORDERS provides due_date and status, but the governed data does not provide a reference_date for calculating delivery_delay_days.",
+    "06_ORDERS có ngày đến hạn và trạng thái, nhưng dữ liệu được quản trị chưa cung cấp mốc ngày đối chiếu để tính số ngày trễ.",
+  ],
+  ["Runtime/generated timestamps are not valid business evidence.", "Thời điểm do hệ thống tự sinh không được coi là bằng chứng nghiệp vụ."],
+  [
+    "Derived as the scenario's delivery date minus the baseline commitment.",
+    "Tính bằng ngày giao trong kịch bản trừ đi ngày cam kết ban đầu.",
+  ],
+  ["Derived from due_date and unfinished status as of", "Tính từ ngày đến hạn và trạng thái chưa hoàn tất, tính đến"],
+  ["No unfinished order was overdue as of", "Không có đơn hàng chưa hoàn tất nào quá hạn tính đến"],
   ["No order/progress row exists for this contract in 06_ORDERS.", "Không có dòng đơn hàng hoặc tiến độ nào của hợp đồng này trong 06_ORDERS."],
   ["The observed and comparison values are not comparable.", "Giá trị quan sát và giá trị so sánh không cùng loại."],
   ["The rule condition cannot be parsed safely.", "Không phân tích an toàn được điều kiện của rule."],
   ["The rule metric has no governed evidence-source mapping.", "Metric của rule chưa có nguồn bằng chứng được kiểm soát."],
 ];
+
+export function AssumptionTransition({
+  before,
+  after,
+}: {
+  before: RiskViewModel;
+  after: RiskViewModel;
+}) {
+  // PUB-006 asks the team to explain why a decision moved. Part of that answer
+  // is that the scenario had to assume something the baseline did not: pricing a
+  // penalty only becomes necessary once a delay exists.
+  //
+  // Only that one state is worth a badge. "Unchanged" is the ordinary case and
+  // labelling it adds noise; a dropped assumption said "no longer true", which
+  // was simply wrong — a run ceasing to lean on an assumption does not make the
+  // assumption false. Unlabelled therefore means "applies to both sides".
+  const beforeIds = new Set(before.assumptions.map((item) => item.id));
+  const afterIds = new Set(after.assumptions.map((item) => item.id));
+  const merged = [
+    ...after.assumptions,
+    ...before.assumptions.filter((item) => !afterIds.has(item.id)),
+  ];
+  if (merged.length === 0) return null;
+
+  return (
+    <section className="rounded-xl border border-amber-400/25 bg-amber-400/[0.035] p-4">
+      <p className="text-[11px] font-semibold uppercase tracking-[0.1em] text-amber-300">
+        Giả định trước và sau
+      </p>
+      <ul className="mt-3 space-y-2">
+        {merged.map((assumption) => {
+          const isNew = !beforeIds.has(assumption.id) && afterIds.has(assumption.id);
+          return (
+            <li key={assumption.id} className="rounded-lg border border-[var(--fin-soft-border)] bg-[var(--fin-bg)] p-3">
+              <div className="flex items-start justify-between gap-3">
+                <p className="text-xs leading-5 text-[var(--fin-text)]">{assumption.statement}</p>
+                {isNew ? (
+                  <span className="shrink-0 rounded border border-orange-400/35 px-1.5 py-0.5 font-mono text-[9px] text-orange-200">
+                    phát sinh từ dữ kiện mới
+                  </span>
+                ) : null}
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
+function AssumptionMarker({
+  ruleId,
+  assumedRuleIds,
+}: {
+  ruleId: string;
+  assumedRuleIds: Set<string>;
+}) {
+  // A judge reading "0 days late" asks why on the spot. Answering next to the
+  // rule beats making them hunt for the assumption list further down.
+  if (!assumedRuleIds.has(ruleId)) return null;
+  return (
+    <a
+      href="#gia-dinh"
+      className="mt-2.5 inline-flex items-center gap-1 rounded border border-amber-400/30 px-1.5 py-0.5 font-mono text-[9px] text-amber-200/90 transition hover:bg-amber-400/10"
+    >
+      dựa trên giả định
+    </a>
+  );
+}
 
 function localizeRiskMessage(message: string): string {
   let output = message;
@@ -542,8 +628,80 @@ export function RiskAnalysisCard({ risk }: { risk: RiskViewModel }) {
         <ShieldAlert className="mt-0.5 size-4 shrink-0 text-amber-300" aria-hidden="true" />
         <span>{risk.humanReviewRequired === null ? "Chưa có kết luận human review." : risk.humanReviewRequired ? "RiskPack yêu cầu human review." : "RiskPack không yêu cầu human review."}</span>
       </div>
-      {risk.actions.length ? <ul className="mt-3 space-y-2 text-[11px] leading-5 text-[var(--fin-muted)]">{risk.actions.slice(0, 3).map((action) => <li key={action}>• {action}</li>)}</ul> : null}
+      <RequiredActionList risk={risk} />
     </section>
+  );
+}
+
+/**
+ * 13_RISK_RULES states each rule's required action in English. A founder and a
+ * panel of judges read Vietnamese, so the translation leads — but the original
+ * stays underneath, because this column is the organizer's data and a screen
+ * that shows only a paraphrase cannot be checked against the sheet. Showing both
+ * makes the panel readable *and* auditable.
+ *
+ * An action the map does not know is shown as it came, never dropped.
+ */
+const REQUIRED_ACTION_VI: Record<string, string> = {
+  "Temporarily hold transaction and require founder approval":
+    "Tạm giữ giao dịch và yêu cầu nhà sáng lập phê duyệt",
+  "Recommend working capital option or phase delivery":
+    "Đề xuất phương án vốn lưu động hoặc chia giai đoạn giao hàng",
+  "Flag pricing/cost review": "Đánh dấu cần rà soát giá bán và chi phí",
+  "Human approval required": "Bắt buộc có người phê duyệt",
+  "Ask for missing data or provide no-recommendation":
+    "Yêu cầu bổ sung dữ liệu còn thiếu, hoặc không đưa khuyến nghị",
+  "Escalate operations plan and penalty exposure":
+    "Chuyển kế hoạch vận hành và khoản phạt có thể phải chịu lên cấp cao hơn",
+};
+
+function RequiredActionList({ risk }: { risk: RiskViewModel }) {
+  // Prefer the per-rule form: "who must do what, because of which rule" is the
+  // question sheet 17 calls recalculating the approval condition. Fall back to
+  // the pack's flat list when a pack predates that field.
+  const rows = risk.ruleActions.length
+    ? risk.ruleActions
+    : risk.actions.map((action) => ({
+        ruleId: "",
+        scope: "CONTRACT" as const,
+        action,
+        severity: null,
+      }));
+  if (!rows.length) return null;
+  return (
+    <div className="mt-4">
+      <p className="text-[10px] font-semibold uppercase tracking-[0.1em] text-emerald-300">
+        Hành động bắt buộc theo rule
+      </p>
+      <ul className="mt-2.5 space-y-2">
+        {rows.map((row, index) => {
+          const translated = REQUIRED_ACTION_VI[row.action];
+          return (
+            <li
+              key={`${row.ruleId}-${index}`}
+              className="rounded-lg bg-white/[0.03] p-2.5 ring-1 ring-inset ring-white/[0.05]"
+            >
+              <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+                {row.ruleId ? (
+                  <span className="rounded border border-[var(--fin-soft-border)] px-1.5 py-0.5 font-mono text-[9px] text-[var(--fin-muted)]">
+                    {row.ruleId}
+                    {row.scope === "PORTFOLIO" ? " · danh mục" : ""}
+                  </span>
+                ) : null}
+                <span className="text-[11px] leading-5 text-[var(--fin-text)]">
+                  {translated ?? row.action}
+                </span>
+              </div>
+              {translated ? (
+                <p className="mt-1 font-mono text-[9px] leading-4 text-[var(--fin-muted)]">
+                  nguyên văn 13_RISK_RULES: {row.action}
+                </p>
+              ) : null}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
   );
 }
 
@@ -1013,6 +1171,7 @@ export function DecisionCard({
   identitySlot,
   infoSlot,
   actionsSlot,
+  showAssumptions = true,
 }: {
   decision: DecisionViewModel;
   risk?: RiskViewModel;
@@ -1022,11 +1181,23 @@ export function DecisionCard({
   actionsSlot?: ReactNode;
   baselineReasons?: string[];
   baselineRisk?: RiskViewModel;
+  /**
+   * Compare mode sets this false. Two cards side by side would each repeat the
+   * same assumption list, and the panel above them already says which ones the
+   * scenario added — three copies of one fact on one screen. On a single view
+   * there is nothing above to say it, so the card keeps its own.
+   */
+  showAssumptions?: boolean;
 }) {
   // The Decision card answers "what is wrong with this contract"; a portfolio
   // hit is company-wide evidence it merely inherits.
   const contractRules = (risk?.triggeredRules ?? []).filter((rule) => rule.scope === "CONTRACT");
   const portfolioRules = (risk?.triggeredRules ?? []).filter((rule) => rule.scope === "PORTFOLIO");
+  const evidenceGapRules = risk?.evidenceGapRules ?? [];
+  const assumptions = risk?.assumptions ?? [];
+  const assumedRuleIds = new Set(
+    assumptions.flatMap((assumption) => assumption.affects),
+  );
   const presentedReasons = decision.reasons.map(presentDecisionReason);
   const presentedBaselineReasons = (baselineReasons ?? []).map(presentDecisionReason);
   const baselineFigures = numericTokens(presentedBaselineReasons);
@@ -1116,11 +1287,49 @@ export function DecisionCard({
         </ol>
       </section>
 
+      {/* The exam asks the Decision Card to state the limits of its own
+          recommendation. These are those limits: facts the workbook does not
+          record, which the run had to assume before it could produce a number.
+          Reading them straight after the reasons is the point — the founder sees
+          the conclusion and what it rests on together. */}
+      {showAssumptions && assumptions.length > 0 ? (
+        <section id="gia-dinh" className="mt-6 border-t border-[var(--fin-soft-border)] pt-5">
+          <div className="flex items-center justify-between gap-3">
+            <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-[var(--fin-muted)]">Giả định và giới hạn của phương án</p>
+            <span className="font-mono text-[10px] text-[var(--fin-muted)]">{assumptions.length} mục</span>
+          </div>
+          <ul className="mt-3 space-y-2">
+            {assumptions.map((assumption) => (
+              <li key={assumption.id} className="rounded-lg border border-amber-400/20 bg-amber-400/[0.045] p-3.5">
+                <p className="text-sm leading-6 text-[var(--fin-text)]">{assumption.statement}</p>
+                <p className="mt-2 text-xs leading-5 text-[var(--fin-muted)]">{assumption.basis}</p>
+                <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                  {assumption.affects.map((item) => (
+                    <span key={`${assumption.id}-a-${item}`} className="rounded border border-amber-400/25 px-1.5 py-0.5 font-mono text-[9px] text-amber-200/90">
+                      chi phối {item}
+                    </span>
+                  ))}
+                  {assumption.sourceSheets.map((item) => (
+                    <span key={`${assumption.id}-s-${item}`} className="rounded border border-[var(--fin-soft-border)] px-1.5 py-0.5 font-mono text-[9px] text-[var(--fin-muted)]">
+                      {item}
+                    </span>
+                  ))}
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
+
       {risk ? (
         <section className="mt-6 border-t border-[var(--fin-soft-border)] pt-5">
           <div className="flex items-center justify-between gap-3">
             <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-[var(--fin-muted)]">Rule rủi ro của hợp đồng</p>
-            <span className="font-mono text-[10px] text-[var(--fin-muted)]">{risk.available ? `${contractRules.length} items` : "NO RISK PACK"}</span>
+            <span className="font-mono text-[10px] text-[var(--fin-muted)]">
+              {risk.available
+                ? `${contractRules.length} kích hoạt${evidenceGapRules.length ? ` · ${evidenceGapRules.length} chờ bằng chứng` : ""}`
+                : "NO RISK PACK"}
+            </span>
           </div>
           {risk.available ? (
             <div className="mt-3 space-y-2">
@@ -1134,9 +1343,10 @@ export function DecisionCard({
                     <DecisionRuleStatusBadge status={rule.status} />
                   </div>
                   <p className="mt-3 text-xs leading-5 text-[var(--fin-muted)]">{localizeRiskMessage(rule.description)}</p>
+                  <AssumptionMarker ruleId={rule.ruleId} assumedRuleIds={assumedRuleIds} />
                 </article>
               ))}
-              {contractRules.length === 0 && (
+              {contractRules.length === 0 && evidenceGapRules.length === 0 && (
                 <div className="flex items-start gap-3 rounded-lg border border-emerald-400/20 bg-emerald-400/[0.055] p-4">
                   <Check className="mt-0.5 size-4 shrink-0 text-emerald-300" strokeWidth={2} aria-hidden="true" />
                   <div>
@@ -1145,6 +1355,27 @@ export function DecisionCard({
                   </div>
                 </div>
               )}
+
+              {/* An undecided rule is amber, never red: it is a gap in the
+                  assessment, not a risk that fired. The Decision card names
+                  these rules in its protective condition, so hiding them would
+                  leave the founder unable to find what they were told to check. */}
+              {evidenceGapRules.map((rule, index) => (
+                <article key={`${rule.ruleId}-gap-${index}`} className="rounded-lg border border-amber-400/25 bg-amber-400/[0.06] p-3.5">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <h4 className="text-sm font-semibold text-amber-100">{rule.ruleId}</h4>
+                      <p className="mt-1 font-mono text-[9px] uppercase tracking-[0.08em] text-[var(--fin-muted)]">{riskStatusLabel(rule.status)}</p>
+                    </div>
+                    <DecisionRuleStatusBadge status={rule.status} />
+                  </div>
+                  <p className="mt-3 text-xs leading-5 text-[var(--fin-muted)]">{localizeRiskMessage(rule.description)}</p>
+                  <p className="mt-2 text-[11px] leading-5 text-amber-200/80">
+                    Chưa kết luận được, không tính vào mức rủi ro của hợp đồng.
+                  </p>
+                  <AssumptionMarker ruleId={rule.ruleId} assumedRuleIds={assumedRuleIds} />
+                </article>
+              ))}
 
               {portfolioRules.length > 0 ? (
                 <details className="group rounded-lg border border-[var(--fin-soft-border)] bg-white/[0.02]">

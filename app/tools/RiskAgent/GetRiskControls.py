@@ -157,6 +157,22 @@ def get_alerts_impl() -> list[RiskAlert]:
     ]
 
 
+def get_late_delivery_penalty_rate_impl() -> float | None:
+    """Read the organizer's penalty rate from 02_OPC_PROFILE, or None if absent.
+
+    Sheet 17 expects a deadline Crisis Card to move "penalty exposure", and this
+    is the only governed rate available for it. A missing row is not an error:
+    the rule still reports the delay, it just cannot price it.
+    """
+    rows = query_db(
+        "SELECT late_delivery_penalty_rate FROM company ORDER BY company_id LIMIT 1"
+    ) or []
+    if not rows:
+        return None
+    value = rows[0].get("late_delivery_penalty_rate")
+    return float(value) if value is not None else None
+
+
 def get_data_classes_impl() -> list[DataClassRule]:
     rows = query_db(
         """

@@ -51,6 +51,7 @@ _CASHFLOW_COST_TARGET = re.compile(
 )
 _CONTRACT_PAYMENT_TARGET = re.compile(r"^contract:([^:]+):payment_terms$")
 _INVOICE_DUE_DATE_TARGET = re.compile(r"^invoice:([^:]+):due_date$")
+_INVOICE_AMOUNT_TARGET = re.compile(r"^invoice:([^:]+):invoice_amount$")
 _ORDER_DUE_DATE_TARGET = re.compile(r"^order:([^:]+):due_date$")
 _CONTRACT_END_DATE_TARGET = re.compile(r"^contract:([^:]+):end_date$")
 _DELIVERY_DATE_KINDS = {"ORDER_DUE_DATE", "CONTRACT_END_DATE"}
@@ -356,6 +357,36 @@ def _resolve_target(
             before_value=before,
         )
 
+    invoice_amount_match = _INVOICE_AMOUNT_TARGET.fullmatch(target_key)
+    if invoice_amount_match:
+        invoice_id = invoice_amount_match.group(1)
+        invoices = _record_list(inputs, "invoices")
+        index, invoice = _unique_record(
+            invoices,
+            id_field="invoice_id",
+            record_id=invoice_id,
+            collection="invoices",
+        )
+        if not _invoice_is_unpaid(invoice):
+            raise ValueError(
+                f"Invoice {invoice_id!r} is already paid or closed"
+            )
+        before_amount = _number(
+            invoice.get("invoice_amount"),
+            label=f"invoices[{invoice_id}].invoice_amount",
+        )
+        if before_amount <= 0:
+            raise ValueError(
+                f"Invoice {invoice_id!r} has no positive invoice_amount to collect"
+            )
+        return _ResolvedTarget(
+            kind="INVOICE_AMOUNT",
+            record_id=invoice_id,
+            field="invoice_amount",
+            record_index=index,
+            before_value=before_amount,
+        )
+
     order_due_match = _ORDER_DUE_DATE_TARGET.fullmatch(target_key)
     if order_due_match:
         order_id = order_due_match.group(1)
@@ -426,7 +457,8 @@ def _resolve_target(
     raise ValueError(
         "Unsupported target_key. Expected order:{id}:estimated_cost or "
         "cashflow:{YYYY-MM}:direct_cost or "
-        "invoice:{id}:due_date or contract:{id}:payment_terms or "
+        "invoice:{id}:due_date or invoice:{id}:invoice_amount or "
+        "contract:{id}:payment_terms or "
         "order:{id}:due_date or contract:{id}:end_date"
     )
 
@@ -469,9 +501,14 @@ def _validate_invoice_due_date_change(
     change: FinanceCrisisChange,
     target: _ResolvedTarget,
 ) -> str:
-    if change.crisis_field is not CrisisField.PAYMENT:
+    # A payment card moves a receipt directly. A deadline card moves it through
+    # the order it bills: 07_INVOICES links the two by order_id, so billing a
+    # later delivery later is derived evidence, not a second announced fact. The
+    # crisis_field stays DEADLINE so the audit trail names the card that caused it.
+    if change.crisis_field not in {CrisisField.PAYMENT, CrisisField.DEADLINE}:
         raise ValueError(
-            "Invoice due-date scenario requires crisis_field=payment_change"
+            "Invoice due-date scenario requires crisis_field=payment_change "
+            "or a deadline_change that governs the invoiced order"
         )
     normalized_unit = _unit_key(change.unit)
     if change.operation is ChangeOperation.SHIFT_DATE:
@@ -503,7 +540,13 @@ def _invoice_due_date_recalculation(
     after_due_date: str,
     *,
     cashflow_months: set[str],
+    amount_override: float | None = None,
 ) -> InvoiceDueDateRecalculation:
+    """Move a forecast receipt to a new month.
+
+    ``amount_override`` is the collected figure when the same batch also says
+    the customer pays short: only that much travels to the new month.
+    """
     invoice = _record_list(inputs, "invoices")[target.record_index]
     before_due_date = _iso_date(
         target.before_value,
@@ -513,9 +556,13 @@ def _invoice_due_date_recalculation(
         after_due_date,
         label="invoice due-date after value",
     ).isoformat()
-    invoice_amount = _number(
-        invoice.get("invoice_amount"),
-        label=f"invoices[{target.record_id}].invoice_amount",
+    invoice_amount = (
+        amount_override
+        if amount_override is not None
+        else _number(
+            invoice.get("invoice_amount"),
+            label=f"invoices[{target.record_id}].invoice_amount",
+        )
     )
     old_month = before_due_date[:7]
     new_month = normalized_after[:7]
@@ -575,9 +622,54 @@ def _validate_change_for_target(
         return _validate_finance_payment_change(change)
     if target.kind == "INVOICE_DUE_DATE":
         return _validate_invoice_due_date_change(change, target)
+    if target.kind == "INVOICE_AMOUNT":
+        return _validate_invoice_amount_change(change, target)
     if target.kind in _DELIVERY_DATE_KINDS:
         return _validate_delivery_date_change(change, target)
     return _validate_finance_cost_change(change)
+
+
+def _validate_invoice_amount_change(
+    change: FinanceCrisisChange,
+    target: _ResolvedTarget,
+) -> float:
+    """Validate a short collection announced against an open invoice.
+
+    ``payment_change`` covers a customer paying late; it also covers a customer
+    paying only part of what is due. 07_INVOICES holds one row per order with
+    the whole amount, so the shortfall is expressed on that amount rather than
+    by inventing instalment rows the workbook does not have.
+    """
+
+    if change.crisis_field is not CrisisField.PAYMENT:
+        raise ValueError(
+            "An invoice amount target requires crisis_field=payment_change"
+        )
+    if change.operation in {ChangeOperation.SHIFT_DATE, ChangeOperation.REPLACE}:
+        raise ValueError(
+            f"{change.operation.value} cannot be applied to an invoice amount"
+        )
+    collected = _number(
+        apply_change_value(
+            target.before_value,
+            change.operation,
+            change.value,
+            change.unit,
+        ),
+        label=f"{change.target_key} after change",
+    )
+    if collected < 0:
+        raise ValueError("collected invoice amount cannot be negative")
+    if collected > target.before_value:
+        raise ValueError(
+            "an invoice cannot collect more than its invoiced amount; "
+            f"{target.record_id} is invoiced at {target.before_value}"
+        )
+    if collected == target.before_value:
+        raise ValueError(
+            f"{change.change_id} does not change invoice {target.record_id}"
+        )
+    return collected
 
 
 def _month_range(start: Any, end: Any) -> list[str]:
@@ -995,6 +1087,20 @@ def _plan_batch_changes(
             _validate_delivery_date_change(change, due_target)
         )
 
+    # The same reasoning for a receipt: when a batch says the customer pays
+    # short *and* pays late, the amount that moves months is the reduced one.
+    # Reading the invoiced figure for the date move would take the shortfall out
+    # of the old month and carry the full amount to the new one, so the receipt
+    # is counted twice.
+    scenario_invoice_amounts: dict[str, float] = {}
+    for change in request.changes:
+        if _INVOICE_AMOUNT_TARGET.fullmatch(change.target_key) is None:
+            continue
+        amount_target = _resolve_target(scenario_inputs, change.target_key)
+        scenario_invoice_amounts[amount_target.record_id] = (
+            _validate_invoice_amount_change(change, amount_target)
+        )
+
     planned: list[_PlannedBatchChange] = []
     for change in request.changes:
         target = _resolve_target(scenario_inputs, change.target_key)
@@ -1055,6 +1161,7 @@ def _plan_batch_changes(
                 target,
                 changed_value,
                 cashflow_months=cashflow_months,
+                amount_override=scenario_invoice_amounts.get(target.record_id),
             )
             planned.append(
                 _PlannedBatchChange(
@@ -1067,6 +1174,34 @@ def _plan_batch_changes(
                     allocation=None,
                     payment_terms=None,
                     invoice_due_date=invoice_due_date,
+                )
+            )
+            continue
+
+        if target.kind == "INVOICE_AMOUNT":
+            invoice = _record_list(scenario_inputs, "invoices")[
+                target.record_index
+            ]
+            due_month = _iso_date(
+                invoice.get("due_date"),
+                label=f"invoices[{target.record_id}].due_date",
+            ).isoformat()[:7]
+            shortfall = round(validated_value - target.before_value, 2)
+            planned.append(
+                _PlannedBatchChange(
+                    change=change,
+                    target=target,
+                    changed_value=validated_value,
+                    delta=shortfall,
+                    cost_by_month={},
+                    # The uncollected part leaves the month it was forecast in.
+                    # It is not re-booked anywhere: the Crisis Card says the
+                    # customer paid short, not when the rest arrives, and
+                    # placing it in a later month would invent a date.
+                    income_by_month={due_month: shortfall},
+                    allocation=None,
+                    payment_terms=None,
+                    invoice_due_date=None,
                 )
             )
             continue
@@ -1166,12 +1301,21 @@ def _sum_cost_deltas(
     return derived, explicit, combined
 
 
+_INVOICE_INCOME_KINDS = {"INVOICE_DUE_DATE", "INVOICE_AMOUNT"}
+
+
 def _sum_invoice_income_deltas(
     planned: list[_PlannedBatchChange],
 ) -> dict[str, float]:
+    """Combine every forecast receipt movement the batch produced.
+
+    A moved due date shifts an amount between two months; a short collection
+    removes part of one. Both land on ``expected_cash_in``, so they add up in
+    the same place and a card carrying both nets out correctly.
+    """
     combined: dict[str, float] = {}
     for item in planned:
-        if item.target.kind != "INVOICE_DUE_DATE":
+        if item.target.kind not in _INVOICE_INCOME_KINDS:
             continue
         for month, delta in item.income_by_month.items():
             combined[month] = round(combined.get(month, 0.0) + delta, 2)
@@ -1935,6 +2079,16 @@ def recalculate_finance_crisis_batch(
                 item.target.field
             ] = item.changed_value
 
+    invoice_amount_plans = [
+        item for item in planned if item.target.kind == "INVOICE_AMOUNT"
+    ]
+    if invoice_amount_plans:
+        invoices = _record_list(scenario_inputs, "invoices")
+        for item in invoice_amount_plans:
+            invoices[item.target.record_index][
+                item.target.field
+            ] = item.changed_value
+
     delivery_date_plans = [
         item
         for item in planned
@@ -1986,7 +2140,7 @@ def recalculate_finance_crisis_batch(
             inputs={"cost_by_month": combined_costs},
             outputs={"affected_months": _cashflow_trace(cashflow_details)},
         )
-    if invoice_due_date_plans:
+    if combined_invoice_income:
         cashflow_income_details = _overlay_invoice_income_deltas(
             scenario_inputs,
             combined_invoice_income,
@@ -2161,6 +2315,7 @@ def recalculate_finance_crisis_batch(
                     "ORDER_ESTIMATED_COST",
                     "CONTRACT_PAYMENT_TERMS",
                     "INVOICE_DUE_DATE",
+                    "INVOICE_AMOUNT",
                     *_DELIVERY_DATE_KINDS,
                 }
                 else _number(

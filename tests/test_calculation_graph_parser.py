@@ -768,3 +768,91 @@ def test_parser_rejects_contract_mismatch_between_stage_logs() -> None:
 
     with pytest.raises(ValueError, match="Risk contracts do not match"):
         CalculationGraphParser().parse(82, finance, risk, decision)
+
+
+def _delivery_baseline():
+    """A contract with an end date, one order, and no cashflow to distract."""
+    finance, risk, decision = _baseline_logs()
+    finance["baseline_inputs"] = {
+        "contracts": [{
+            "contract_id": "CON-005",
+            "end_date": "2027-03-31",
+        }],
+        "orders": [{
+            "order_id": "ORD-007",
+            "contract_id": "CON-005",
+            "order_date": "2026-08-01",
+            "due_date": "2026-10-31",
+            "estimated_cost": 568_000_000,
+        }],
+        "profile": {"target_gross_margin": 0.28},
+    }
+    return finance, risk, decision
+
+
+def test_a_moved_delivery_date_only_reaches_rules_scored_on_a_delivery_date():
+    """RR-007 cites 06_ORDERS.due_date; the margin and transaction rules do not.
+
+    Wiring the date to every contract rule made the impact trace claim an end-date
+    shift drives them all, which turned the Analyze causal chain into a flat list
+    of every rule in the workbook.
+    """
+    finance, risk, decision = _delivery_baseline()
+    pack = CalculationGraphParser().parse(82, finance, risk, decision)
+
+    for seed in ("contract:CON-005:end_date", "order:ORD-007:due_date"):
+        result = get_impacted_nodes_from_pack(pack, seed, scope_id="CON-005")
+        rules = sorted(
+            item["canonical_key"]
+            for item in result["impacted_nodes"]
+            if item["node_type"] == CalculationNodeType.RISK_RULE.value
+        )
+        assert rules == ["RR-007"], seed
+        # The decision still hears about the move; only the rule fan-out narrowed.
+        assert "decision" in {
+            item["canonical_key"] for item in result["impacted_nodes"]
+        }, seed
+
+
+def test_narrowing_the_delivery_edges_cannot_change_which_calculators_run():
+    """The recompute guard compares graph-required calculators against what ran.
+
+    Rule nodes carry no calculator, so the fan-out never contributed one. This
+    pins that, because a regression here would make a Crisis Card skip a
+    calculator or fail the coverage check outright.
+    """
+    finance, risk, decision = _delivery_baseline()
+    pack = CalculationGraphParser().parse(82, finance, risk, decision)
+
+    for seed in ("contract:CON-005:end_date", "order:ORD-007:due_date"):
+        result = get_impacted_nodes_from_pack(pack, seed, scope_id="CON-005")
+        assert [
+            item["canonical_key"]
+            for item in result["impacted_nodes"]
+            if item["node_type"] == CalculationNodeType.RISK_RULE.value
+            and item.get("calculator")
+        ] == [], seed
+
+
+def test_delivery_edges_stay_complete_when_no_rule_declares_delivery_evidence():
+    """A rule set that never cites a delivery date must not lose the chain.
+
+    Dropping every edge would leave a deadline card with nothing downstream, which
+    is worse than the noise it replaces, so the wiring falls back to all rules.
+    """
+    finance, risk, decision = _delivery_baseline()
+    for evaluation in risk["response"]["packs"][0]["rule_evaluations"]:
+        if evaluation["rule_id"] == "RR-007":
+            evaluation["evidence_paths"] = ["13_RISK_RULES.trigger_condition"]
+            evaluation.pop("evidence_scope", None)
+
+    pack = CalculationGraphParser().parse(82, finance, risk, decision)
+    result = get_impacted_nodes_from_pack(
+        pack, "contract:CON-005:end_date", scope_id="CON-005"
+    )
+    rules = {
+        item["canonical_key"]
+        for item in result["impacted_nodes"]
+        if item["node_type"] == CalculationNodeType.RISK_RULE.value
+    }
+    assert {"RR-001", "RR-003", "RR-007"} <= rules

@@ -242,6 +242,124 @@ async def test_default_budget_blocks_at_the_first_failed_verdict(
     assert [ticket.ticket_id for ticket in report.challenge_tickets] == ["FIN-1-01"]
 
 
+def _patch_validator_run(monkeypatch, outcomes: list) -> list[str]:
+    """Drive validate_stage's Runner with a scripted list of outcomes."""
+    import agents
+
+    from app.Agent import validatorAgent
+
+    inputs: list[str] = []
+
+    class _Result:
+        def __init__(self, final_output):
+            self.final_output = final_output
+
+    async def fake_run(_agent, *, input, context, max_turns):
+        inputs.append(input)
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return _Result(outcome)
+
+    monkeypatch.setattr(agents.Runner, "run", staticmethod(fake_run))
+    monkeypatch.setattr(validatorAgent, "get_validator_agent", lambda: object())
+    return inputs
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_report_is_repaired_on_the_second_try(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    """Session 149 died because the validator answered PASS with ten tickets.
+
+    The stage itself was fine — the Finance pack was already persisted — so a
+    malformed QC report must cost one more validator call, not the whole run.
+    """
+    from agents.exceptions import ModelBehaviorError
+
+    from app.Agent import validatorAgent
+
+    bus = AgentEventBus(log_dir=tmp_path)
+    monkeypatch.setattr(validatorAgent, "event_bus", bus)
+    inputs = _patch_validator_run(
+        monkeypatch,
+        [
+            ModelBehaviorError("PASS verdict must not carry challenge tickets"),
+            _validation_report("PASS", 1),
+        ],
+    )
+
+    report = await validatorAgent.validate_stage(
+        77,
+        "finance",
+        context=AppContext(
+            document_id="BATCH-77",
+            original_input="{}",
+            run_id=77,
+            contract_ids=["CON-005"],
+        ),
+    )
+
+    assert report.verdict == "PASS"
+    assert report.challenge_tickets == []
+    assert len(inputs) == 2
+    assert "repair_instruction" not in inputs[0]
+    assert "challenge_tickets phải là mảng rỗng" in inputs[1]
+    types = [event["type"] for event in bus.get_snapshot(77)["events"]]
+    assert types.count("validation_report_invalid") == 1
+    assert types[-1] == "validation_finished"
+
+
+@pytest.mark.asyncio
+async def test_two_rejected_reports_block_the_stage_instead_of_killing_the_run(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    from agents.exceptions import ModelBehaviorError
+
+    from app.Agent import validatorAgent
+
+    bus = AgentEventBus(log_dir=tmp_path)
+    monkeypatch.setattr(validatorAgent, "event_bus", bus)
+    _patch_validator_run(
+        monkeypatch,
+        [
+            ModelBehaviorError("PASS verdict must not carry challenge tickets"),
+            ModelBehaviorError("PASS verdict must not carry challenge tickets"),
+        ],
+    )
+
+    report = await validatorAgent.validate_stage(
+        78,
+        "risk",
+        context=AppContext(
+            document_id="BATCH-78",
+            original_input="{}",
+            run_id=78,
+            contract_ids=["CON-005"],
+        ),
+    )
+
+    # A blocked stage, not a crash — and never an assumed PASS.
+    assert report.verdict == "NEED_CLARIFICATION"
+    assert not report.passed
+    assert report.validated_agent == "Risk_Agent"
+    assert [ticket.ticket_id for ticket in report.challenge_tickets] == ["QC-78-risk-01"]
+    assert "PASS verdict must not carry" in report.challenge_tickets[0].evidence
+    types = [event["type"] for event in bus.get_snapshot(78)["events"]]
+    assert types.count("validation_report_invalid") == 2
+    assert types[-1] == "validation_challenge"
+
+
+def test_the_prompt_reserves_challenge_tickets_for_failed_items() -> None:
+    prompt = PROMPT_PATH.read_text(encoding="utf-8")
+
+    assert "`challenge_tickets` là mảng RỖNG `[]`" in prompt
+    assert "chỉ dành cho mục KHÔNG đạt" in prompt
+    assert "không phải chỗ ghi biên bản" in prompt
+
+
 @pytest.mark.asyncio
 async def test_stage_skip_runs_once_without_calling_validator(
     monkeypatch,

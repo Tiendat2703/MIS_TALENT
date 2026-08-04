@@ -23,7 +23,13 @@ from typing import Any
 from app.Agent.bus import event_bus
 from app.Agent.hooks import AppContext
 from app.Agent.prompt_loader import load_prompt
-from app.schema.validatorAgent import STAGE_AGENT, Stage, ValidationReport
+from app.schema.validatorAgent import (
+    STAGE_AGENT,
+    ChallengeTicket,
+    ChecklistItemResult,
+    Stage,
+    ValidationReport,
+)
 
 PROMPT_PATH = Path(__file__).resolve().parents[1] / "skills" / "validatorAgent.md"
 AGENT_NAME = "Validator_Agent"
@@ -116,6 +122,71 @@ def persist_validator_reports(
         print(f"[validator] Could not persist ValidatorLogs: {type(exc).__name__}: {exc}")
 
 
+_REPAIR_INSTRUCTION = (
+    "Báo cáo bạn vừa trả bị schema từ chối: {error}. Sửa đúng lỗi đó rồi trả lại "
+    "ValidationReport. Nhắc lại: PASS thì challenge_tickets phải là mảng rỗng, "
+    "ticket chỉ dành cho mục passed=false, và verdict trong ticket phải trùng verdict "
+    "của báo cáo."
+)
+
+
+def _unverified_report(
+    session_id: int,
+    stage: Stage,
+    attempt: int,
+    error: str,
+) -> ValidationReport:
+    """Báo cáo thay thế khi validator không trả nổi một report hợp lệ.
+
+    Phiên 149 chết vì validator ghi mười ticket "Đạt" kèm verdict PASS, schema từ
+    chối, và ngoại lệ đó thoát lên tận pipeline. Cổng QC được phép chặn, nhưng không
+    được làm sập cả lượt chạy: nhập liệu và pack của ba agent vẫn còn nguyên. Ở đây
+    ta chặn stage với NEED_CLARIFICATION và nói thẳng lỗi, thay vì giả vờ PASS.
+    """
+    return ValidationReport(
+        session_id=session_id,
+        stage=stage,
+        attempt=attempt,
+        validated_agent=STAGE_AGENT[stage],
+        verdict="NEED_CLARIFICATION",
+        checklist_results=[
+            ChecklistItemResult(
+                item_id="QC-00",
+                description="Validator trả được ValidationReport hợp lệ.",
+                category="PROCESS",
+                passed=False,
+                evidence=error,
+                note="Sinh bởi orchestrator, không phải phán quyết của validator.",
+            )
+        ],
+        challenge_tickets=[
+            ChallengeTicket(
+                ticket_id=f"QC-{session_id}-{stage}-01",
+                stage=stage,
+                target_agent=STAGE_AGENT[stage],
+                category="PROCESS",
+                checklist_item="Báo cáo QC hợp lệ",
+                severity="HIGH",
+                verdict="NEED_CLARIFICATION",
+                finding=(
+                    "Validator không trả được ValidationReport hợp lệ sau hai lần, "
+                    f"nên chưa có kết luận QC nào cho stage {stage}."
+                ),
+                evidence=error,
+                required_action=(
+                    f"Chạy lại QC cho stage {stage}. Pack của {STAGE_AGENT[stage]} vẫn "
+                    "còn trong context nên không cần chạy lại agent. Nếu lỗi lặp lại, "
+                    "kiểm prompt và schema của validator."
+                ),
+            )
+        ],
+        summary=(
+            f"Chưa kết luận được QC cho stage {stage}: validator trả báo cáo sai "
+            "schema hai lần. Chặn tại đây để người kiểm tra, không suy ra PASS."
+        ),
+    )
+
+
 async def validate_stage(
     session_id: int,
     stage: Stage,
@@ -126,6 +197,8 @@ async def validate_stage(
 ) -> ValidationReport:
     """Chạy Validate Agent cho đúng một stage và trả về ValidationReport (gate)."""
     from agents import Runner
+    from agents.exceptions import ModelBehaviorError
+    from pydantic import ValidationError
 
     if stage not in _VALID_STAGES:
         raise ValueError(f"Unknown validation stage: {stage!r}")
@@ -141,19 +214,16 @@ async def validate_stage(
     if context.run_id != session_id:
         raise ValueError("Validator context.run_id must equal session_id")
 
-    validator_input = json.dumps(
-        {
-            "session_id": session_id,
-            "stage": stage,
-            "attempt": attempt,
-            "instruction": (
-                f"Kiểm tra {_STAGE_AGENT[stage]}. Gọi load_validation_evidence đúng một "
-                f"lần với session_id={session_id}, stage={stage!r}, chấm checklist của "
-                f"stage cho lần chạy attempt={attempt} rồi trả ValidationReport."
-            ),
-        },
-        ensure_ascii=False,
-    )
+    payload: dict[str, Any] = {
+        "session_id": session_id,
+        "stage": stage,
+        "attempt": attempt,
+        "instruction": (
+            f"Kiểm tra {_STAGE_AGENT[stage]}. Gọi load_validation_evidence đúng một "
+            f"lần với session_id={session_id}, stage={stage!r}, chấm checklist của "
+            f"stage cho lần chạy attempt={attempt} rồi trả ValidationReport."
+        ),
+    }
 
     await event_bus.emit(
         session_id,
@@ -166,16 +236,49 @@ async def validate_stage(
         },
     )
 
-    result = await Runner.run(
-        get_validator_agent(),
-        input=validator_input,
-        context=context,
-        max_turns=max_turns,
-    )
-    if not isinstance(result.final_output, ValidationReport):
-        raise TypeError("Validator did not return a ValidationReport")
+    # Một báo cáo sai schema là lỗi của validator, không phải của stage vừa chạy.
+    # Cho nó đọc đúng lỗi rồi tự sửa một lần; hết hai lần thì chặn stage bằng
+    # _unverified_report thay vì để ngoại lệ giết cả lượt chạy.
+    report: ValidationReport | None = None
+    last_error = ""
+    for qc_try in (1, 2):
+        try:
+            result = await Runner.run(
+                get_validator_agent(),
+                input=json.dumps(payload, ensure_ascii=False),
+                context=context,
+                max_turns=max_turns,
+            )
+            if not isinstance(result.final_output, ValidationReport):
+                raise TypeError("Validator did not return a ValidationReport")
+            report = _normalize_report(result.final_output, session_id, stage, attempt)
+            break
+        except (ModelBehaviorError, ValidationError, TypeError) as exc:
+            last_error = f"{type(exc).__name__}: {exc}"[:1500]
+            print(f"[validator] {stage} report rejected on try {qc_try}: {last_error}")
+            await event_bus.emit(
+                session_id,
+                {
+                    "type": "validation_report_invalid",
+                    "agent": AGENT_NAME,
+                    "target_agent": _STAGE_AGENT[stage],
+                    "task": (
+                        f"Báo cáo QC cho {_STAGE_AGENT[stage]} sai schema "
+                        f"(lần thử {qc_try}/2)"
+                    ),
+                    "status": "warning",
+                    "data": {
+                        "stage": stage,
+                        "attempt": attempt,
+                        "qc_try": qc_try,
+                        "error": last_error,
+                    },
+                },
+            )
+            payload["repair_instruction"] = _REPAIR_INSTRUCTION.format(error=last_error)
 
-    report = _normalize_report(result.final_output, session_id, stage, attempt)
+    if report is None:
+        report = _unverified_report(session_id, stage, attempt, last_error)
 
     await event_bus.emit(
         session_id,

@@ -16,9 +16,17 @@ bạn trả `PASS` thì pipeline mới được chạy stage kế tiếp.
   - `REWORK_REQUIRED` — sai/thiếu bước; agent trước phải chạy lại phần sai.
   - `BLOCK_NEXT_STAGE` — lỗi nghiêm trọng, không cho sang stage sau.
   - `BLOCK_FINAL_DECISION` — CHỈ dùng ở stage decision, chặn ra quyết định cuối.
-- `PASS` phải **sạch**: không kèm challenge ticket nào. Mọi verdict khác **bắt buộc**
-  kèm ít nhất một challenge ticket có `finding`, `evidence` (trích từ log/pack) và
-  `required_action`.
+- `PASS` phải **sạch**: `challenge_tickets` là mảng RỖNG `[]`. Mọi verdict khác **bắt
+  buộc** kèm ít nhất một challenge ticket có `finding`, `evidence` (trích từ log/pack)
+  và `required_action`.
+- Challenge ticket **chỉ dành cho mục KHÔNG đạt**. Nó không phải chỗ ghi biên bản
+  chấm điểm. Tuyệt đối không tạo ticket cho mục đã đạt, không viết ticket có
+  `finding` kiểu "Đạt" hay `required_action` kiểm "Không cần hành động", và không
+  tạo một ticket cho mỗi mục checklist. Bằng chứng của mục đạt nằm ở
+  `checklist_results[].evidence` và `note`, không nằm ở ticket.
+- Số ticket luôn nhỏ hơn hoặc bằng số mục `passed=false`. Mọi mục đều đạt thì
+  `verdict="PASS"` và `challenge_tickets=[]`; báo cáo vừa PASS vừa có ticket sẽ bị
+  schema từ chối và lượt QC phải làm lại.
 
 ## Quy trình bắt buộc mỗi lần được gọi
 
@@ -74,7 +82,7 @@ khớp stage. Nếu thiếu bằng chứng log cần thiết, dùng `NEED_CLARIF
 
 ## Quy tắc kết luận verdict
 
-- Không có mục fail → `PASS`.
+- Không có mục fail → `PASS`, kèm `challenge_tickets=[]`.
 - Có mục fail nhưng chỉ do thiếu bằng chứng / mô tả không rõ → `NEED_CLARIFICATION`.
 - Có bước quy trình bị bỏ, tính sai, hoặc thiếu tool bắt buộc → `REWORK_REQUIRED`.
 - Có vi phạm nghiêm trọng làm stage sau không an toàn (sai nguồn dữ liệu cốt lõi, output

@@ -32,9 +32,10 @@ import type {
   RunPackResponse,
   ScenarioComparisonResponse,
 } from "./scenario-dashboard-types";
+import type { RiskLevel } from "./contract-risk-scope";
+import { normalizeRiskLevel, resolveRiskLevel } from "./contract-risk-scope";
 
 type ApprovalStatus = "pending" | "approved" | "review" | "rejected";
-type RiskLevel = "low" | "medium" | "high" | "critical";
 type RiskScope = "CONTRACT" | "PORTFOLIO";
 type ContractLifecycle = "ACTIVE" | "NON_ACTIVE";
 type FilterStatus = "all" | "active" | ApprovalStatus;
@@ -401,33 +402,8 @@ const filters: { value: FilterStatus; label: string }[] = [
   { value: "rejected", label: "Từ chối" },
 ];
 
-/**
- * Returns null for anything off the scale. Defaulting to "low" turned a missing
- * severity into a reassuring badge, which is the worst direction to guess in:
- * the real packs leave the contract-level fields null and carry the value in
- * summary.highest_severity.
- */
-function normalizeRiskLevel(value?: string | null): RiskLevel | null {
-  const normalized = value?.toLowerCase();
-  if (normalized === "critical" || normalized === "high" || normalized === "medium" || normalized === "low") {
-    return normalized;
-  }
-  return null;
-}
-
-function resolveRiskLevel(
-  decisionLevel?: string | null,
-  risk?: { highest_contract_triggered_severity?: string | null; highest_severity?: string | null; review_priority?: string | null; highest_portfolio_triggered_severity?: string | null; overall_risk_level?: string | null } | null,
-): RiskLevel | null {
-  return (
-    normalizeRiskLevel(decisionLevel)
-    ?? normalizeRiskLevel(risk?.highest_contract_triggered_severity)
-    ?? normalizeRiskLevel(risk?.overall_risk_level)
-    ?? normalizeRiskLevel(risk?.highest_severity)
-    ?? normalizeRiskLevel(risk?.highest_portfolio_triggered_severity)
-    ?? normalizeRiskLevel(risk?.review_priority)
-  );
-}
+/* normalizeRiskLevel and resolveRiskLevel live in ./contract-risk-scope so the
+ * contract-versus-portfolio rule can be tested without rendering the workspace. */
 
 function normalizeRiskScope(value?: string | null): RiskScope {
   return value?.toUpperCase() === "PORTFOLIO" ? "PORTFOLIO" : "CONTRACT";
@@ -736,6 +712,22 @@ function RiskBadge({ level }: { level: RiskLevel }) {
     critical: "border-red-500/45 bg-red-500/20 text-red-200",
   };
   return <span className={`rounded border px-2 py-1 text-[10px] font-semibold ${styles[level]}`}>{riskLabels[level]}</span>;
+}
+
+/**
+ * Deliberately quieter than RiskBadge and always carrying the word "Danh mục":
+ * a company-wide hit the contract merely sits inside must never read as the
+ * contract's own severity.
+ */
+function PortfolioRiskBadge({ level }: { level: RiskLevel }) {
+  return (
+    <span
+      className="rounded border border-sky-400/25 bg-sky-400/[0.07] px-2 py-1 text-[10px] font-medium text-sky-200"
+      title="Rủi ro ở phạm vi danh mục, không phải của riêng hợp đồng này"
+    >
+      Danh mục: {riskLabels[level]}
+    </span>
+  );
 }
 
 function Metric({
@@ -1715,7 +1707,9 @@ export function ContractApprovalWorkspace() {
                   requiresFounderConfirmation: decision.requires_founder_confirmation ?? false,
                 }
               : item.bankPrecheck,
-            riskLevel: risk ? resolveRiskLevel(null, risk) ?? item.riskLevel : item.riskLevel,
+            // A fresh pack decides on its own. Falling back to the previous level
+            // would keep a stale severity alive after a rerun cleared it.
+            riskLevel: risk ? resolveRiskLevel(null, risk) : item.riskLevel,
             agentRisk: risk
               ? {
                   available: true,
@@ -2136,7 +2130,7 @@ export function ContractApprovalWorkspace() {
         <Metric icon={FileText} label="Tổng hợp đồng" value={String(counts.total).padStart(2, "0")} note="Trong hàng chờ hiện tại" />
         <Metric icon={Clock3} label="Cần quyết định" value={String(counts.awaiting).padStart(2, "0")} note="Bao gồm hồ sơ cần xem xét" />
         <Metric icon={CircleDollarSign} label="Tổng giá trị" value={formatCompactCurrency(counts.value)} note="Giá trị danh nghĩa của danh mục" />
-        <Metric icon={AlertTriangle} label="Rủi ro cao" value={String(counts.highRisk).padStart(2, "0")} note="High hoặc critical" />
+        <Metric icon={AlertTriangle} label="Rủi ro cao" value={String(counts.highRisk).padStart(2, "0")} note="Cấp hợp đồng, High hoặc Critical" />
       </section>
 
       <div className="mt-5">
@@ -2231,11 +2225,16 @@ export function ContractApprovalWorkspace() {
                           <span className="min-w-0">
                             <span className="flex flex-wrap items-center gap-1.5">
                               <span className="font-mono text-[11px] font-semibold text-emerald-300">{item.id}</span>
-                              {item.agentRisk.available && item.riskLevel ? (
+                              {!item.agentRisk.available ? (
+                                <span className="rounded border border-[var(--fin-soft-border)] px-2 py-1 text-[9px] font-medium text-[var(--fin-muted)]">Chưa có RiskPack</span>
+                              ) : item.riskLevel ? (
                                 <RiskBadge level={item.riskLevel} />
                               ) : (
-                                <span className="rounded border border-[var(--fin-soft-border)] px-2 py-1 text-[9px] font-medium text-[var(--fin-muted)]">Chưa có RiskPack</span>
+                                <span className="rounded border border-[var(--fin-soft-border)] px-2 py-1 text-[9px] font-medium text-[var(--fin-muted)]">Không có rủi ro hợp đồng</span>
                               )}
+                              {item.agentRisk.available && item.agentRisk.highestPortfolioRiskLevel ? (
+                                <PortfolioRiskBadge level={item.agentRisk.highestPortfolioRiskLevel} />
+                              ) : null}
                             </span>
                             <span className="mt-1 block break-words text-xs font-semibold leading-5 text-[var(--fin-text)]">{item.title}</span>
                             <span className="mt-1 block break-words text-[11px] leading-4 text-[var(--fin-muted)]">{item.counterparty}</span>

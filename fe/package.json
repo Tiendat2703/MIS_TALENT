@@ -7,6 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
+    "test": "node --experimental-strip-types --test \"tests/**/*.test.mjs\"",
     "test:reason-presentation": "node --experimental-strip-types --test tests/decision-reason-presentation.test.mjs"
   },
   "dependencies": {

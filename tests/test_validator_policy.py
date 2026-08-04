@@ -2,6 +2,7 @@ import pytest
 
 from app.Agent import validated_pipeline
 from app.Agent.config import pipeline_skip_validator
+from app.Agent.validatorAgent import PROMPT_PATH
 from app.Agent.bus import AgentEventBus
 from app.Agent.hooks import AppContext
 from app.schema.validatorAgent import (
@@ -30,6 +31,35 @@ def test_risk_validator_prompt_does_not_force_rr_005_inactive() -> None:
 
     assert "RR-005 là rule hoạt động" in evaluation_note
     assert "không được ép thành RULE_INACTIVE" in evaluation_note
+
+
+def test_finance_policy_separates_contract_scope_from_portfolio_scope() -> None:
+    """Session 148 blocked CON-005 for numbers that were right.
+
+    Its only invoice, INV-006, was still Not issued, so every collected and open
+    figure was 0 — and the validator called that a contradiction of the portfolio's
+    635m overdue and 45m confirmed cash, which belong to other contracts.
+    """
+    scope_note = STAGE_POLICY["finance"]["scope_note"]
+
+    assert "packs[] là phạm vi contract" in scope_note
+    assert "tuyệt đối không đối chiếu với tổng danh mục" in scope_note
+    assert "Not issued" in scope_note
+    assert "không được ra challenge ticket" in scope_note
+
+
+def test_finance_checklist_states_the_two_scopes_rule() -> None:
+    checklist = PROMPT_PATH.read_text(encoding="utf-8")
+
+    two_scopes = checklist.split("Hai phạm vi số liệu, áp cho MỌI vòng đời hợp đồng:")
+    assert len(two_scopes) == 2, "Finance checklist lost its two-scopes rule"
+    rule = two_scopes[1].split("## ")[0]
+    # The rule must sit outside the ACTIVE-only gates, which follow it.
+    assert rule.index("Không được") < rule.index("contract_lifecycle=ACTIVE")
+    assert "overdue_total" in rule and "confirmed_cash_total" in rule
+    assert "chưa phát hành" in rule
+    # Item 3 is a presence check, not a magnitude check.
+    assert "không phải kiểm tra độ" in checklist
 
 
 @pytest.mark.parametrize("value", ["1", "true", "YES", "on"])

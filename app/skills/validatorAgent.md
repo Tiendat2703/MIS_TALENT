@@ -95,6 +95,9 @@ và `run_log`:
 2. (PROCESS) Có reconcile invoice ↔ bank transaction không (`bank_reconciliation_summary`
    / `confirmed_cash_total` có mặt)?
 3. (PROCESS) Có phân biệt open receivable và cash thực nhận không (open vs confirmed)?
+   Đây là kiểm tra sự HIỆN DIỆN của hai đại lượng tách rời, không phải kiểm tra độ
+   lớn của chúng. Có `open_receivable_total` và `confirmed_collection_total` riêng
+   biệt là đạt.
 4. (PROCESS) Có tính liquidity gap so với cash reserve minimum không (`max_reserve_gap`,
    `months_below_reserve`)?
 5. (PROCESS) Có kiểm tra invoice chưa phát hành không (`not_issued_total`)?
@@ -105,6 +108,22 @@ và `run_log`:
    rủi ro không? (`metadata.final_decision_allowed` phải là false; không có Decision Card.)
 10. (TOOL_DATA_SOURCE) Có gọi nhầm tool/API của Decision hay Risk không
     (`policy.forbidden_tools`)?
+
+Hai phạm vi số liệu, áp cho MỌI vòng đời hợp đồng:
+
+- `packs[]` là phạm vi hợp đồng, `portfolio_analysis` là phạm vi danh mục. Số cấp
+  hợp đồng chỉ được đối chiếu với hoá đơn và giao dịch của chính hợp đồng đó
+  (`receivable_list`, `source_record_ids`, `invoice_metrics.invoice_count`).
+- **Không được** đem số cấp hợp đồng so với tổng danh mục như `overdue_total`,
+  `confirmed_cash_total` hay `not_issued_total` rồi gọi là mâu thuẫn. Hai phạm vi
+  lệch nhau là chuyện bình thường vì danh mục gồm cả hợp đồng khác. Ví dụ tiền đã
+  xác nhận của danh mục khớp `INV-001` không nói được gì về một hợp đồng không sở
+  hữu `INV-001`.
+- Khi mọi hoá đơn của hợp đồng còn ở trạng thái chưa phát hành thì `paid`,
+  `open_receivable`, `overdue`, `confirmed_collection` bằng 0 và `matched_invoice_ids`
+  rỗng là ĐÚNG, không phải thiếu dữ liệu. Trường hợp này chỉ cần
+  `not_issued_invoice_total` khớp giá trị hoá đơn chưa phát hành của hợp đồng. Không
+  ra challenge ticket, không hạ verdict.
 
 Nếu pack có `finance_details.contract_lifecycle=ACTIVE`, kiểm thêm các cổng bắt
 buộc sau:

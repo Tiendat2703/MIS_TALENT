@@ -50,6 +50,20 @@ STAGE_POLICY: dict[str, dict[str, Any]] = {
             "ar_analysis", "margin_analysis", "funding_need_estimation",
             "finance_feature_pack_generation",
         ],
+        # CON-005 bị đánh trượt oan ở phiên 148: hoá đơn duy nhất của nó còn ở
+        # trạng thái Not issued nên mọi số thu và công nợ mở đều bằng 0, nhưng
+        # validator đem các số 0 đó so với tổng quá hạn và tiền đã xác nhận của
+        # danh mục rồi gọi là mâu thuẫn. Hai phạm vi này không so được với nhau.
+        "scope_note": (
+            "packs[] là phạm vi contract, portfolio_analysis là phạm vi danh mục. "
+            "Số cấp hợp đồng chỉ được đối chiếu với hoá đơn và giao dịch CỦA CHÍNH "
+            "hợp đồng đó, tuyệt đối không đối chiếu với tổng danh mục "
+            "(overdue_total, confirmed_cash_total, not_issued_total) cho mọi vòng "
+            "đời hợp đồng. Chênh lệch giữa hai phạm vi là bình thường, không phải "
+            "mâu thuẫn. Khi mọi hoá đơn của hợp đồng còn Not issued thì paid, open "
+            "receivable, overdue, confirmed collection và matched IDs bằng 0/rỗng "
+            "là ĐÚNG, không phải thiếu dữ liệu và không được ra challenge ticket."
+        ),
         "expected_output": "FinanceBatchPack / Finance Feature Pack (chỉ SỐ LIỆU)",
         "forbidden_output": [
             "Final Decision Card", "accept/reject cuối cùng",
